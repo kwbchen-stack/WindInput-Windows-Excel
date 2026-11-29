@@ -1,0 +1,105 @@
+# 在 GitHub 的 Windows 构建机上，基于清风输入法官方某个版本的源码，
+# 套用「Excel 码表」补丁，编译出 wind_input.exe，打包成可直接替换的压缩包。
+#
+# 用法：仓库页面 → Actions → 「构建 Excel 码表版核心程序」→ Run workflow，
+#       填入与你电脑上已安装的清风输入法相同的版本标签（如 v0.133.0）。
+name: 构建 Excel 码表版核心程序
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "官方版本标签，须与已安装的版本一致（如 v0.133.0）"
+        required: true
+        default: "v0.133.0"
+
+jobs:
+  build:
+    name: wind_input.exe (x64, MSVC)
+    # 与作者发布流程同款构建机：原生 MSVC，产物与官方安装包里的同一套工具链
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      # Windows 构建机默认把换行转成 CRLF，会让补丁的上下文对不上，先关掉。
+      - name: 关闭换行符自动转换
+        run: git config --global core.autocrlf false
+
+      - name: 检出本仓库（补丁与安装脚本）
+        uses: actions/checkout@v4
+        with:
+          path: kit
+
+      - name: 检出清风输入法官方源码 ${{ inputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: huanfeng/WindInput
+          ref: ${{ inputs.tag }}
+          path: WindInput
+
+      - name: 套用 Excel 码表补丁
+        working-directory: WindInput
+        shell: pwsh
+        run: |
+          git apply --check ../kit/patches/excel-codetable.patch
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::补丁无法套用到 ${{ inputs.tag }}。该版本的相关代码已变化，需要按《修改说明》重新移植。"
+            exit 1
+          }
+          git apply ../kit/patches/excel-codetable.patch
+          git status --short
+
+      # 官方发布流程同样是用标签覆盖 docs/VERSION 再构建（仓库里的值只是开发占位）。
+      # 这决定了 exe 的版本号，替换脚本靠它核对与已安装版本是否一致。
+      - name: 写入版本号
+        shell: pwsh
+        run: |
+          $v = "${{ inputs.tag }}".TrimStart('v')
+          [IO.File]::WriteAllText("$PWD\WindInput\docs\VERSION", $v)
+          Write-Host "版本号：$v"
+
+      - name: 检查安装脚本语法
+        shell: pwsh
+        run: |
+          $bad = $false
+          foreach ($f in @(Get-ChildItem kit\install\*.ps1) + @(Get-ChildItem kit\patches\*.ps1)) {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errs)
+            if ($errs) { $bad = $true; $errs | ForEach-Object { Write-Host "::error::$($f.Name): $_" } }
+          }
+          if ($bad) { exit 1 }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: WindInput/wind_input
+          key: ${{ inputs.tag }}
+
+      # 与 dev.ps1 一致：静态链接 C 运行库，目标机无需装 VC++ 运行库。
+      # 测试与构建用同一组 RUSTFLAGS，依赖只编译一遍。
+      # 具体跑哪些测试写在 patches/ci.ps1 里（改它不必改本文件）。
+      - name: 运行补丁相关测试
+        working-directory: WindInput/wind_input
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: ../../kit/patches/ci.ps1 test
+
+      - name: 编译 wind_input.exe
+        working-directory: WindInput/wind_input
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release -p wind_service
+
+      - name: 汇总产物
+        shell: pwsh
+        run: |
+          $target = (cargo metadata --format-version 1 --no-deps --manifest-path WindInput/wind_input/Cargo.toml | ConvertFrom-Json).target_directory
+          ./kit/patches/ci.ps1 pack -Exe "$target\release\wind_input.exe" -Out out
+
+      - name: 上传
+        uses: actions/upload-artifact@v4
+        with:
+          name: WindInput-Excel码表-核心程序-${{ inputs.tag }}
+          path: out/
+          retention-days: 30

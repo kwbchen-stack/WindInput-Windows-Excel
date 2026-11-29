@@ -1,0 +1,65 @@
+# 用户版五笔86方案：放到 %APPDATA%\WindInput\schemas\wubi86.schema.toml
+# （便携版放到便携用户配置目录下的 schemas\ 里），整份替代内置方案。基于 0.133.0 内置方案。
+# 与内置版的区别：① 主词库 path 指向你自己文件夹里的 Excel 表格（保存后自动重新读取）；
+# ② 只加载这一个主码表，不加载扩展词库、Emoji、行政区域、白霜高频补充四个附加词库；
+# ③ 关掉「目录自动发现词库」（下面这行，必须写在文件最前面），保证只读你的主码表。
+dictionary_dirs = []
+
+[schema]
+id = "wubi86"
+name = "五笔"
+icon_label = "五"
+version = "1.0"
+author = "内置"
+description = "五笔86版输入方案"
+
+[engine]
+type = "codetable"
+
+[engine.chaizi]
+db_path = "wubi86/wubi86_chaizi.txt"
+font_path = "wubi86/HeiTiZiGen.ttf"
+font_family = "黑体字根"
+
+# 引擎固定参数。行为、调频、造词、临时拼音等用户可配项在全局 [schema.codetable]，
+# 用户也可在设置页给单个方案单独设（落在 schema_overrides/）。
+#
+# 本段里写的值**优先于全局**，所以内置方案只放引擎必需的参数，其余一律跟随全局，
+# 用户在设置页改什么就是什么。第三方方案可以在这里声明用户可配项——那属于方案定义的
+# 一部分，用户会看到它标着「方案自带」，取消勾选回到这里写的值而不是全局值。
+[engine.codetable]
+max_code_length = 4
+base_sort = "weight"
+
+[[dictionaries]]
+id = "wubi86_main"
+label = "小兵五笔86（Excel）"
+description = "直接读取 Excel 码表，保存后自动生效"
+# ↓ 主词库直接读取你自己文件夹里的 Excel 表格（写完整路径，单引号里原样照抄）。
+#   在 Excel 里保存后，输入法会在几秒内自动重新读取，不用做任何操作。
+#   表格里「词库全表」后面可以再建同格式的工作表（A 列「编码」、B 列起「候选1…」），
+#   同一编码下的候选会接在「词库全表」的候选后面。
+#   以后要换位置或改文件名，只改这一行，然后重启电脑（或重启输入法服务）。
+path = 'C:\协同文件\09 码表\清风输入法\小兵五笔86（完整）.xlsx'
+type = "rime_codetable"
+default = true
+base_order = 0
+
+# 只加载自己的五笔主码表（用户决定）：内置的「扩展词库」「Emoji 表情」「行政区域」「白霜高频补充」
+# 四个附加词库不加载——它们的权重与主码表不在同一量级，混在一起会打乱候选顺序。需要其中的词时，直接加进主码表。
+# 想恢复时，从官方安装目录 data\schemas\wubi86.schema.toml 里把对应的 [[dictionaries]] 段抄回来。
+
+[encoder]
+max_word_length = 10
+
+[[encoder.rules]]
+length_equal = 2
+formula = "AaAbBaBb"
+
+[[encoder.rules]]
+length_equal = 3
+formula = "AaBaCaCb"
+
+[[encoder.rules]]
+length_in_range = [4, 10]
+formula = "AaBaCaZa"

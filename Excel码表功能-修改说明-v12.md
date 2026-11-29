@@ -1,0 +1,519 @@
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v12
+
+> **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
+> 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
+> `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
+> 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v12 变更（2026-11-29：一个 Excel 里多个工作表合并）
+
+**需求**：同一个码表 Excel 里可以再建第 2、3……张工作表，格式与「词库全表」一样
+（A 列「编码」，B 列起「候选1、候选2…」）。**同一编码下，第 2 张表的候选接在第 1 张的候选后面**，
+第 3 张再接在第 2 张后面，顺着往下排（第 1 张是 1～5，第 2 张就是 6、7…）。
+
+**用户确认的规则**：
+1. **哪些表参与合并**：主表（规则不变：第一个按表头认出「编码 + 候选」的可见工作表）**之后**的可见工作表里，
+   表头编码列文字与主表相同（都叫「编码」，前后空格不计）、且权重列有无与主表一致的，按标签页从左到右依次合并。
+   候选列个数、表头里的序号（写「候选1…」还是「候选11…」）都不要求一致——顺序只看列的位置和工作表的位置。
+   「修改记录」的编码列叫「原编码」，自然排除。主表是按内容推断出来的（无表头）时不合并其他表。
+2. **排序**：名次跨表接着数，权重仍是 `11 − 名次`、最低 1（只有一张表时与原来逐字节一致）。连起来超过 10 个时，
+   第 10 个起权重都是 1，先后靠「同权按出现顺序」：渲染时主表在前、各表依次在后，解析器
+   （`sort_by(weight 降, order 升)`）、wdat 缓存与候选排序（`better`：weight → base_order → natural_order）
+   都按出现顺序排同权条目。已有端到端测试覆盖（12 个候选，走内存与 wdat+mmap 两条路径）。
+   （曾考虑的另一做法是把权重放大成 `31 − 名次`，打字效果相同，但单表时权重会变、与宏导出不再一致，未采用。）
+3. **重复词**：第 2 张起，与前面已有的「同码同词」完全相同的跳过，不占名次。主表内部不去重（保证单表结果不变）。
+4. **只在后面工作表出现的编码**：照常收录（名次从 1 起，即权重 10）。
+5. **隐藏工作表**：跳过（规则不变）。工作表张数不限。
+
+**代码改动**（只在 wind-dict，自动重载不用改——改哪张表都是保存同一个文件）：
+- `sheet_source.rs`：新增 `pick_tables()`（主表 + 要合并的表）、`extract_all()`（跨表名次 + 去重 + 每表统计 `SheetCount`）；
+  `pick_table()` / `extract_entries()` 保留为单表的薄封装；`to_rime_text()` 改用多表接口，日志逐表记表名、列号、
+  收录条数、跳过的重复条数（不记词条内容）；3 个新单元测试。
+- `tests/sheet_dict.rs`：新增多工作表端到端测试 `xlsx_later_sheets_append_after_main_sheet`。
+- `cache_fp.rs`：`PARSE_SEMANTICS_VERSION` 6 → 7（防止「先在旧版下加了第 2 张表、再升级」时复用只含第 1 张的旧缓存）。
+  代价：升级后首次启动所有词库缓存重建一次。
+
+**验证状态**：选表、合并、权重、渲染这部分逻辑已在本机单独编译，11 个单元测试全过；用用户真实表格
+（39.6 万行、11.66 万条）回归：单表输出与旧规则**逐条一致**；模拟加第 2 张表，合并结果符合上述规则。
+补丁可干净套用到原版 0.133.0，`rustfmt --check` 通过。完整编译与 `ci.ps1 test` 以云端构建为准。
+
+**用法**：在「词库全表」后面新建工作表（名字随意），第一行复制「词库全表」的表头，往下填编码和候选即可。
+不想让某张表生效时，把它隐藏，或把它的 A1 改成别的字。
+
+---
+
+## v11 变更（2026-11-29：移植到官方 0.133.0）
+
+功能与设计约束（第 3 节）不变，只按 0.133.0 的代码结构做了适配：
+
+| 项 | v10（0.124.x） | v11（0.133.0） |
+|---|---|---|
+| 词条转义函数 | `wind_store::wdict::escape_text_field` | `wind_wdict::escape_text_field`（上游拆出 `wind-wdict` crate，wind-dict 直接依赖它；仍与解析侧 `unescape_text_field` 互逆） |
+| 方案里写绝对路径 | 本补丁在 `resolve_dict_file_in` 开头加判断 | **上游已自带**（为「用户分库」加的），本补丁不再改这个函数 |
+| 已加载方案列表 | 新增 `loaded_schema_ids()` | 改用上游已有的 `loaded_schemas()`，不再新增 |
+| 重载后「再建一遍」的判据 | `cache_is_fresh(槽位)` | 上游缓存改为**内容寻址**（文件名带指纹，重建写新文件、不覆盖旧引擎正映射的那份），槽位文件本身恒不存在。改为判「当前指纹对应的缓存文件是否已落盘」（`resolve_slot_fp` + `slot_content_path`）；正常情况第一遍就落盘，不再白建两遍 |
+| 原位替换 | 直接放入新引擎 | 上游新增引擎代次 `engines_gen`、闲置淘汰（`LoadedEngine.last_used`）、用户分库指纹（`user_dicts_seen`）。替换照 `ensure_loaded` 的规矩：构建前记代次，构建期间或替换前别处失效过就丢弃结果、改由下次取用时懒加载；放入时包成 `LoadedEngine` 并登记用户分库指纹；活跃方案替换后调 `warm_disabled_dicts_async` |
+| `build_engine_now` | 从 `ensure_loaded` 抽出 | 同样抽出；新版 `build_engine` 多了 `pinyin_hint / correction / misread` 三个参数，一并搬入 |
+| 线程挂载点 | 紧接后台预热线程之后 | 同；在新增的「闲置清扫」`spawn_idle_sweeper()` 之前 |
+| 集成测试 `sheet_dict.rs` | 断言槽位 `wdat` 文件存在 | 按内容寻址改为断言指纹文件存在，并断言走 mmap |
+| 用户版 `wubi86.schema.toml` | 删 3 个附加词库 | 0.133 内置方案多了「白霜高频补充」，**4 个附加词库全删**；文件开头加 `dictionary_dirs = []`，关掉 0.133 新增的「目录自动发现词库」 |
+
+**新版已知但不处理**：设置程序新增的「系统词库查看」（`manager/dict_view.rs`）只读文本词库，
+Excel 码表在那里显示为空，不影响打字（用户确认暂不做）。
+
+**验证状态**：补丁可干净套用到原版 0.133.0；`rustfmt --check` 通过；新代码引用的全部符号已逐个
+核对存在且签名一致；`sheet_watch` 5 个单元测试已单独编译通过。**完整编译与 `ci.ps1 test` 须以云端
+构建为准**（编写环境离线，取不到依赖）。
+
+---
+
+## 0. 基线信息
+
+| 项 | 值 |
+|---|---|
+| 上游仓库 | https://github.com/huanfeng/WindInput |
+| 开发基线 | **v11：官方 `0.133.0` 源码包**（`docs/VERSION` = `0.133.0`）；v10 及以前：`main` 分支 `df6f966`（`0.124.1-beta`） |
+| 已验证可直接套用补丁的版本 | v11 补丁：`0.133.0`。（v10 补丁：`v0.124.0`、`df6f966`，不能用于 0.133） |
+| 涉及模块 | 仅 Rust 核心服务 `wind_input.exe`（包名 `wind_service`；crate `wind-dict`、`wind-engine`、`wind-coordinator`）；TSF 组件、设置程序、安装器均不涉及 |
+| 平台 | 只需要 Windows x64 版本 |
+| 修改日期 | 2026-10-04（Excel 读取）；2026-10-05（绝对路径 + 保存后自动重载；v6 改为系统通知，不轮询）；2026-11-29（v11 移植到 0.133.0） |
+
+---
+
+## 1. 需求
+
+用户自己维护一份五笔 86 码表 Excel 文件（「小兵五笔86（完整）vN.xlsx」），以前要用 Excel 宏
+「导出码表TXT」先导出成 `wubi86_jidian.dict.yaml`，再让输入法读取。
+**目标：输入法直接读取 Excel 文件**，省掉中间的导出步骤。
+
+**v5 追加的两项需求**：
+- 表格固定放在用户自己的文件夹：`C:\协同文件\09 码表\清风输入法\小兵五笔86（完整）.xlsx`
+  （该文件夹由同步盘管理），方案里直接写这个**完整路径**；
+- 在 Excel 里**保存后自动生效**，不需要重启服务、切方案或运行任何脚本；
+  且不能明显占用内存/CPU（用户明确关心这一点）。
+- **用户明确要求事件驱动、不接受定时轮询**：v5 曾用「每 2 秒查一次修改时间」，用户不接受；
+  比选手动触发 / 定时轮询 / 打字时检查 / 系统通知 / Excel 宏推送 / 通知+兜底六种方案后，
+  用户选定**系统文件变动通知**，并确认以「每次启动时的内容指纹校验」作为漏通知的兜底。
+  **移植时不得改回轮询。**
+
+### 1.1 用户的 Excel 格式（真实样本，务必兼容）
+
+工作簿有两个工作表：
+
+**工作表 1「词库全表」**（97,790 行数据 + 1 行表头）——**一码多词横排**格式：
+
+| 编码 | 候选1 | 候选2 | 候选3 | 候选4 | 候选5 | 候选6 | … | 候选10 |
+|---|---|---|---|---|---|---|---|---|
+| a | 工 | 七 | 戈 | 弋 | 廿 | | | |
+| aa | 式 | 戒 | | | | | | |
+| aaaa | 工 | 恭恭敬敬 | 花花草草 | 劳斯莱斯 | | | | |
+| aaad | 工期 | | | | | | | |
+
+- 每个编码只占一行，没有重复编码；候选从左到右连续填写，没有中间留空。
+- 所有单元格都是文本，没有权重列。
+
+**工作表 2「修改记录」**（1,896 行）——修订日志，表头是
+`原编码 | 原词条 | 原位置 | 改为 | 正确词编码 | 正确词位置／删除后该编码候选 | 处理方式 | 批次`。
+**这张表绝不能读进词库**（它的表头也能被识别成「编码 + 词条」，这是一个陷阱）。
+
+### 1.2 期望输出（与旧的宏导出结果逐字节一致）
+
+宏导出的 `wubi86_jidian.dict.yaml` 格式如下（每行 `编码⇥词条⇥权重`）：
+
+```
+---
+name: wubi86_jidian
+version: "2026-10-05"
+columns:
+  - code
+  - text
+  - weight
+...
+a	工	10
+a	七	9
+a	戈	8
+a	弋	7
+a	廿	6
+aa	式	10
+aa	戒	9
+```
+
+**权重规则**：同一编码下，第 k 个候选（从 1 数起）的权重为 `11 − k`，即 10、9、8…，最低 1。
+共 116,322 条。
+
+---
+
+## 2. 项目里词库的加载链路（改动前）
+
+1. 方案文件 `data/schemas/wubi86.schema.toml` 的 `[[dictionaries]]` 声明词库，
+   `path = "wubi86/wubi86_jidian.dict.yaml"`，`type = "rime_codetable"`。
+2. `wind-engine/src/manager.rs` 用 `resolve_dict_file()` 把相对路径解析成绝对路径
+   （用户目录 `%APPDATA%\WindInput\schemas\` 优先于安装目录 `data\schemas\`），**对文件名不做任何假设**。
+3. 加载入口 `wind-dict/src/cached.rs` 的 `CachedDict::load_at_with()`：
+   - 用 `cache_fp.rs` 对**源文件字节**算内容指纹，判断 `.wdat` 缓存是否新鲜；
+   - 不新鲜就调 `CodetableDict::load()` 解析源文件，写出 `.wdat`，再 mmap 打开。
+4. 真正的文本解析在 `wind-dict/src/codetable.rs`，**有 4 个入口各自 `fs::read_to_string(path)` 读源文件**：
+   - `CodetableDict::load_impl()` —— 主加载
+   - `scan_weight_values()` —— 方案级权重归一化取数
+   - `scan_weight_stats()` —— 权重体检
+   - `parse_rime_entries_parallel()` —— 大词库并行解析
+
+---
+
+## 3. 设计（移植时不得改变的约束）
+
+### 3.1 核心思路：把表格转成 rime 文本，交回原解析器
+
+**不另写一套词库解析。** 新模块 `sheet_source.rs` 只负责把 Excel 读出来，渲染成与
+`.dict.yaml` 逐字等价的文本：
+
+```
+# Rime dictionary（由表格词库自动转换，仅存在于内存）
+# 来源：<文件名> / <工作表名>
+---
+name: "<文件名去扩展名>"
+version: "sheet"
+columns:
+  - code
+  - text
+  - weight
+...
+# no comment
+a	工	10
+a	七	9
+…
+```
+
+然后 `codetable.rs` 的 4 个入口都改成经由一个 `read_source(path)` 读源文件：表格走转换，其余照旧读文本。
+这样列判定、权重诊断、反转义、wdat 缓存、权重归一化**全部原样复用**。
+
+- `columns:` 显式声明列序，避免原解析器去猜列。
+- 正文首行 `# no comment` 是 librime 的指令：其后以 `#` 开头的行按**数据**读（表格里没有「注释行」，
+  每一行都是数据；否则以 `#` 开头的词条会被吞掉）。
+- 词条文本用 `wind_wdict::escape_text_field` 转义（它与解析侧的 `wind_wdict::unescape_text_field` 互逆；
+  0.124 时代写作 `wind_store::wdict::…`，是同一个函数的别名）。以函数参数注入，`sheet_source.rs` 本身不依赖它。
+
+### 3.2 缓存失效：无需任何额外机制
+
+`cache_fp.rs` 按源文件**字节**算指纹，Excel 一保存字节就变，下次加载自动重建 `.wdat`。
+缓存命中时完全不读 Excel，所以转换耗时（约 1 秒，11.6 万条）只在表格改动后的首次加载发生。
+
+### 3.3 不引入新的第三方依赖
+
+xlsx = zip 包 + XML。用到的两个库**都已经在工作区 `Cargo.lock` 里**：
+
+- `zip = "2"`（wind-transfer、wind-webdata 在用）—— 开启 `default-features = false, features = ["deflate"]`
+- `roxmltree = "0.20"`（SVG 渲染链在用）
+
+没有用 `calamine` 等完整表格库：会带来新依赖树；而 xlsx 的结构很规整，200 行代码就能读。
+**代价**：不支持老式 `.xls`（BIFF 二进制）、WPS `.et`、`.ods`——这些格式会给出明确报错，提示「另存为 .xlsx」。
+
+### 3.4 工作表与列的选取规则
+
+1. **工作表**：按标签页顺序，取**第一个**能识别出「编码列 + 至少一个词条列」的**可见**工作表为主表。
+   先按表头找（所有工作表都找一遍），都没有表头再按内容推断。隐藏工作表跳过。
+   → 用户表格里「词库全表」在前，「修改记录」被忽略。
+   **v12**：主表之后、表头编码列与主表同名且权重列有无相同的工作表，按标签页顺序接在主表后面合并
+   （`pick_tables`，详见最上面 v12 变更）。
+2. **表头识别**（前 20 行内，首个同时有编码和词条角色的行）。单元格去空格/括号后小写，按顺序判定：
+   - 含 `权重/词频/字频/频率/频度/排序/优先/weight/freq/rank` → 权重列（**先判**，因为「词频」含「词」）
+   - 含 `编码/代码/码/code/key` → 编码列（取第一个）
+   - 含 `词条/词组/词语/字词/文字/汉字/文本/候选/text/word/phrase/字/词` → 词条列（**全部收下**，按列号排序）
+3. **无表头时按内容推断**（采样前 2000 个非空行）：
+   - 编码列：≥90% 的值是「纯 ASCII、无空白、含字母、≤32 字节」，且过半行有值；
+   - 词条列：以非 ASCII 字符为主（≥50%），至少有一列过半行有值；横排表靠后的候选列大多是空的，不要求过半；
+   - 权重列：≥90% 是整数、过半行有值。
+4. **两种排法**：「一行一词」（`编码 | 词条 | 权重`）和「一码多词横排」（`编码 | 候选1 | … | 候选N`）都支持。
+   横排时每行按词条列**从左到右**展开成多条。
+
+### 3.5 权重规则
+
+- 有权重列：原样使用（非整数也照传，由原解析器计入「异常权重」诊断）。
+- 无权重列：**同一编码按展开顺序**依次给 10、9、8…，最低 1。
+  - 空单元格不占名次（删掉中间一个候选，后面的自动顶上，不会断档）。
+  - 同一编码分散在多行时，名次接着数。
+  - **v12**：多工作表合并时名次**跨表**接着数；第 2 张起与前面「同码同词」重复的跳过、不占名次；
+    排到 1 以后同为 1，靠出现顺序（主表在前）保持先后。
+
+### 3.6 单元格读取细节
+
+- 共享字符串（`t="s"`）、内联字符串（`inlineStr`）、公式字符串结果（`str`）、数值、布尔都支持；错误值（`#N/A`）当空。
+- 富文本按段拼接；拼音注音 `<rPh>` 排除。
+- OOXML 转义 `_xHHHH_`（如 `_x000D_`）解码。
+- 整数值的数值单元格去掉小数部分（`10.0` → `10`）。
+- 行号/列号以 `r` 属性为准（Excel 会省略空单元格）。
+- 关系目标支持相对路径（`worksheets/sheet1.xml`，基于 `xl/`）和包内绝对路径（`/xl/...`）。
+- 编码去首尾空白；词条只去 `\r` 和首尾换行，内部空格保留。编码含制表符/换行的行跳过并告警。
+
+### 3.7 日志
+
+只在 `info!` 里记录文件路径、工作表名、列号、条目数，**不得记录词条内容**（项目日志规范的硬约束）。
+
+### 3.8 方案里用完整路径引用表格
+
+`EngineManager::resolve_dict_file_in()` 对**绝对路径原样返回**，不参与「用户目录 / 定制层 / 安装目录」的分层覆盖。
+0.124 时由本补丁加这个判断；**0.133 起上游已自带**（为「用户分库」加的），本补丁不再改动该函数。
+移植到更新版本时只需确认这个判断仍在。
+
+缓存命名空间（`cache_ns::schema_namespace`）对不在 `schemas` 下的路径取父目录名，
+`C:\协同文件\09 码表\清风输入法\x.xlsx` 的缓存落在 `<缓存根>\清风输入法\x.wdat`，无需改动。
+
+### 3.9 保存后自动重新加载（系统通知，不轮询）
+
+**机制**：
+
+1. 协调器生产构造器 `Coordinator::new`（`construct.rs`，仅桌面版）在 Windows 上调用
+   `sheet_reload_windows::spawn()`，启动后台线程 `sheet-dict-watch`：
+   - 启动时算一次要盯的表格：`EngineManager::sheet_dict_sources()`（可切换方案 + 已加载方案，
+     含混输成员；只含 `.xlsx/.xlsm`，文本词库不受影响）。**清单为空则线程立即退出**；
+   - 对各表格的父文件夹调用 `FindFirstChangeNotificationW`（不含子文件夹，
+     过滤 `LAST_WRITE | FILE_NAME | SIZE`），然后阻塞在 `WaitForMultipleObjects(INFINITE)`——**平时零 CPU、零检查**；
+   - 收到通知后 `FindNextChangeNotification` 重新登记，并以 1 秒超时继续等待，直到**静默 1 秒**
+     （`sheet_watch::QUIET_MS`），把 Excel/WPS「写临时文件再改名」、同步盘回写的一串通知合并为一次；
+   - 用 `sheet_watch::ChangeTracker` 比对表格的修改时间 + 大小（一次文件属性查询，不打开文件）。
+     同文件夹里其他文件（如 Excel 的 `~$` 锁文件）引起的通知到此为止；首次见到只记基线；文件暂时缺失跳过。
+2. 表格真变了，且引用它的方案**已加载** → `EngineManager::reload_sheet_schema(id)`；未加载的方案不动
+   （下次加载时缓存指纹校验会读到新内容）：
+   - **先在后台建好新引擎，再原位替换**（`rebuild_schema_live`）：构建期间旧引擎照常服务；
+     持有与 `ensure_loaded` 同一把 single-flight 构建锁，替换空档里的按键线程会等锁后命中新引擎；
+   - 新引擎建不出来（主词库读取失败 → `build_engine` 返回 `None`）时**保留旧引擎**并告警；
+   - 替换前调用 `invalidate_schema()` 清派生缓存并摘掉捧着旧成员的混输方案；
+   - 与 `ensure_loaded` 同一套代次规矩：构建前记 `engines_gen`，构建期间或替换前别处失效过
+     （改了设置、方案文件等）就丢弃这次结果，改由下次取用时懒加载，避免放入按旧配置建的引擎；
+   - 0.133 起缓存是内容寻址的（文件名带指纹），重建写**新文件**，不覆盖旧引擎正映射的那份，第一遍
+     通常就能落盘并 mmap。万一没落盘（缓存目录写失败、解析期间表格又被保存 → 本次退化为常驻内存），
+     替换后检查「当前指纹对应的缓存文件是否存在」，**不存在就再建一遍**，让内存回到 mmap 水平。
+3. 重建完调用 `Coordinator::prewarm_indexes()`，把反查索引等派生数据在后台建好。
+4. **兜底**：漏通知（个别同步软件的特殊替换方式、网络盘）时，服务下次启动按源文件内容指纹
+   （`cache_fp`）校验缓存，内容一变必定重读。
+5. 「盯哪些文件」只在启动时算一次；改了方案文件里的路径需重启服务。表格所在文件夹启动时必须存在。
+
+**开销**：平时为零（线程阻塞在系统等待上）；保存后后台解析一次表格（11.6 万条约 1 秒，偶尔两次），
+内存在替换完成后回到原水平。
+
+---
+
+## 4. 修改清单
+
+| 文件 | 改动 |
+|---|---|
+| `wind_input/crates/wind-dict/src/sheet_source.rs` | **新增**（约 1100 行，含 12 个单元测试）。表格读取 + 列判定 + 多工作表合并（v12）+ 渲染 rime 文本 |
+| `wind_input/crates/wind-dict/src/cache_fp.rs` | v12：`PARSE_SEMANTICS_VERSION` 6 → 7 |
+| `wind_input/crates/wind-dict/src/codetable.rs` | 新增 `read_source()`；4 处 `fs::read_to_string(path)?` 改成 `read_source(path)?` |
+| `wind_input/crates/wind-dict/src/lib.rs` | 加一行 `pub mod sheet_source;` |
+| `wind_input/crates/wind-dict/Cargo.toml` | 加 `zip`、`roxmltree` 两个依赖 |
+| `wind_input/Cargo.lock` | `wind-dict` 的依赖列表加 `"roxmltree"`、`"zip"` 两行（两个包本身已在锁文件里） |
+| `wind_input/crates/wind-dict/tests/sheet_dict.rs` | **新增**集成测试：现场写出一个横排 xlsx，走 `CodetableDict::load` / `CachedDict::load_at` / `scan_weight_stats` 三条真实路径；另测 `.xls` 报错（v11：缓存断言按内容寻址改写） |
+| `wind_input/crates/wind-engine/src/manager.rs` | 从 `ensure_loaded` 抽出 `build_engine_now`；新增 `sheet_dict_sources`、`reload_sheet_schema`、`rebuild_schema_live`、`sheet_caches_fresh`（v11：绝对路径上游已自带；已加载列表用上游 `loaded_schemas`） |
+| `wind_input/crates/wind-engine/src/sheet_watch.rs` | **新增** `ChangeTracker`（收到通知后比对修改时间 + 大小）、`watch_dirs`、`QUIET_MS`，5 个单元测试 |
+| `wind_input/crates/wind-engine/src/lib.rs` | 加 `pub mod sheet_watch;` |
+| `wind_input/crates/wind-engine/Cargo.toml` | dev-dependencies 加 `zip`（测试里写 xlsx）；`Cargo.lock` 的 wind-engine 依赖列表加 `"zip"` |
+| `wind_input/crates/wind-engine/tests/sheet_reload.rs` | **新增**集成测试：绝对路径方案 → 改表格重载生效 → 坏文件保留旧词库 → 修好再生效 |
+| `wind_input/crates/wind-coordinator/src/sheet_reload_windows.rs` | **新增**（仅 Windows）系统文件变动通知线程 |
+| `wind_input/crates/wind-coordinator/src/lib.rs` | `#[cfg(all(windows, feature = "desktop-ui"))] mod sheet_reload_windows;` |
+| `wind_input/crates/wind-coordinator/src/construct.rs` | `Coordinator::new` 里 `#[cfg(windows)] crate::sheet_reload_windows::spawn(&coordinator);`（紧接后台预热线程之后、闲置清扫之前） |
+| `docs/architecture/rime-dict-loading.md` | 补「表格词库」一段说明 |
+| `docs/architecture/user-override.md` | 资源矩阵的词库一行加 `*.xlsx` |
+
+### 4.1 `codetable.rs` 的接入代码（全部改动就这些）
+
+```rust
+/// 读取词库源文件的全文（rime 文本）。
+///
+/// 表格词库（`.xlsx` / `.xlsm`）先经 [`crate::sheet_source`] 转换成等价的 rime 文本，
+/// 其余一律按 UTF-8 文本读取。**本文件内所有解析入口都必须经由这里读源文件**——
+/// 漏掉一处，那条路径（如权重归一化扫描）对表格词库就会读出乱码或报错。
+fn read_source(path: &Path) -> anyhow::Result<String> {
+    if crate::sheet_source::is_sheet_path(path) {
+        return Ok(crate::sheet_source::to_rime_text(
+            path,
+            wind_wdict::escape_text_field, // 0.124 时代为 wind_store::wdict::escape_text_field
+        )?);
+    }
+    Ok(fs::read_to_string(path)?)
+}
+```
+
+然后把文件里 4 处 `let content = fs::read_to_string(path)?;` 改成 `let content = read_source(path)?;`。
+
+### 4.2 `Cargo.toml`（wind-dict）
+
+```toml
+# 表格词库（.xlsx）：xlsx = zip 包 + XML。两者均已在工作区锁文件中（zip 供 wind-transfer、
+# roxmltree 供 SVG 渲染链），这里不引入任何新的第三方 crate。
+zip = { version = "2", default-features = false, features = ["deflate"] }
+roxmltree = "0.20"
+```
+
+### 4.3 `sheet_source.rs` 的对外接口
+
+```rust
+pub fn is_sheet_path(path: &Path) -> bool;            // 按扩展名：xlsx/xlsm（可读），xls/xlsb/et/ods（认得但报错）
+pub fn to_rime_text(path: &Path, escape_text: fn(&str) -> String) -> io::Result<String>;
+// 内部分层（均为 pub，便于测试）：
+pub fn read_workbook(path) -> io::Result<Vec<Sheet>>;  // zip + XML → 各可见工作表的二维字符串表
+pub fn pick_table(&[Sheet]) -> Option<Table>;          // 选工作表 + 判定 Layout { code, texts: Vec<usize>, weight }
+pub fn extract_entries(&Table) -> Vec<Entry>;          // 展开横排、生成权重
+pub fn render_rime(name, source_file, sheet, &[Entry], escape) -> String;
+```
+
+---
+
+## 5. 使用方法（用户侧配置）
+
+主词库换成 Excel 不改内置方案，而是用项目自带的「用户目录同名文件整体覆盖」机制：
+
+1. 表格放在用户自己的文件夹：`C:\协同文件\09 码表\清风输入法\小兵五笔86（完整）.xlsx`。
+2. 把 `install\wubi86.schema.toml` 放到用户配置目录的 `schemas\` 下
+   （标准安装为 `%APPDATA%\WindInput\schemas\wubi86.schema.toml`；替换脚本会自动判断便携版与自定义数据目录）。
+   它是内置方案的副本，只改了主词库一项：
+   ```toml
+   [[dictionaries]]
+   id = "wubi86_main"
+   label = "小兵五笔86（Excel）"
+   path = 'C:\协同文件\09 码表\清风输入法\小兵五笔86（完整）.xlsx'   # 单引号：TOML 字面量，反斜杠原样
+   type = "rime_codetable"
+   default = true
+   base_order = 0
+   ```
+   （`schema_overrides/` 里的词库项只接受 `enabled` 字段，改不了 `path`，所以必须整份覆盖方案文件。）
+   **用户版方案只加载主码表这一个词库**（v10，用户明确决定）：不加载内置的扩展词库、Emoji、行政区域
+   三个附加词库（v11：0.133 内置方案新增的「白霜高频补充」同样不加，共删 4 个）。用户的理由：附加词库的权重（扩展词库多在 950 左右）与主码表（10、9、8…）不在同一量级，
+   混在一起会打乱候选顺序；需要其中的词时，用户自己加进主码表。**以后移植、升级时都不要再加回这三个词库。**
+   做法是在用户版方案里直接删掉这三个 `[[dictionaries]]` 段（不是设 `default_enabled = false`），
+   防止设置页的开关（`schema_overrides` 的 `enabled`）把它们重新打开。词库文件本身不删不改。
+   v11 起文件**最前面**另写一行 `dictionary_dirs = []`：关掉 0.133 新增的「目录自动发现词库」
+   （否则主词库目录下 `ext/` 里的 `.dict.yaml` 会被自动登记成扩展库，可在设置页打开）。
+3. 之后直接在 Excel 里编辑、保存，一两秒内自动生效。改了方案文件本身（如换路径）需重启服务。
+
+---
+
+## 6. 在新版本上重新实现的步骤（给 AI 的操作指引）
+
+### 6.0 教训：以**用户安装的正式版**为基线核对
+
+v6 的补丁基于开发版 `df6f966` 编写，能干净套到 `v0.124.0` 上，却在云端编译时报错：新代码调用的
+`warm_disabled_dicts_async` 只存在于开发版。**「补丁能套上」不等于「能编译」**——补丁里新增的代码引用的
+函数、字段，必须在目标版本里逐一确认存在（v7 已去掉该调用）。移植到新版本时同理：先在目标标签上
+`git apply`，再用 `grep` 核对新代码引用的每个 `self.xxx` / 类型 / 模块是否存在，最后以云端编译为准。
+
+### 6.1 先试直接套补丁
+
+```bash
+cd WindInput                         # 新版本源码根目录
+git apply --check path/to/excel-codetable.patch && git apply path/to/excel-codetable.patch
+```
+
+能套上就跳到 6.3 验证。
+
+### 6.2 套不上时手工移植
+
+1. **原样复制** `sheet_source.rs` 和 `tests/sheet_dict.rs`（从补丁里取出），它们是自包含的。
+2. 在 `wind-dict/src/lib.rs` 加 `pub mod sheet_source;`。
+3. 在 `wind-dict/Cargo.toml` 加两个依赖（见 4.2）。如果新版本的 `Cargo.lock` 里已经没有
+   `zip` 2.x 或 `roxmltree` 0.20，就用锁文件里现有的版本号（API 基本稳定），或让 cargo 正常解析。
+4. **找出新版本里所有读取词库源文件的位置**——这一步决定成败：
+   ```bash
+   grep -rn "read_to_string\|File::open" wind_input/crates/wind-dict/src/codetable.rs
+   grep -rn "CodetableDict::load\|scan_weight\|parse_rime_entries" wind_input/crates --include=*.rs
+   ```
+   凡是读 `[[dictionaries]]` 词库源文件**正文**的地方，都要改成经由 `read_source()`。
+   上游若把解析拆到了新文件、或新增了解析入口，也要一并接上。
+   以下几处**不用改**（读表格时安全退化，不影响功能）：
+   - `wind-engine/src/manager.rs` 的 `read_dict_head()`：只读 YAML 头取 `name:`，遇到二进制直接返回空；
+   - `wind-engine/src/manager.rs` 的 `rime_source_paths()`：只对 `rime_pinyin` 类型展开 `import_tables`；
+   - `wind-reverse/src/lib.rs` 的注释库读取：表格不声明 `comment` 列，判定为「无注释」。
+5. 检查以下机制在新版本里没有变（变了就要相应调整）：
+   - `cached.rs` 的缓存有效性仍是按**源文件内容指纹**（`cache_fp`）判断；
+   - `resolve_dict_file()` 仍不限定扩展名；
+   - `wdat_sibling()` 对非 `.yaml` 结尾的路径返回 `None`（表格词库不会误入 wdat-only 分支）；
+   - 解析器仍认 `columns:` 声明和 `# no comment` 指令；
+   - `wind_wdict::escape_text_field` 仍存在（若改名，换成新的「词条文本转义」函数，必须与解析侧的反转义互逆）；
+   - `resolve_dict_file_in` 仍对绝对路径原样返回（0.133 起上游自带）；
+   - 缓存仍是内容寻址（`cache_fp::resolve_slot_fp` / `slot_content_path`）——`sheet_caches_fresh` 依赖它；
+   - `ensure_loaded` 的代次 / `LoadedEngine` / 用户分库指纹若有变，`rebuild_schema_live` 的放入步骤要同步。
+6. **自动重载的移植要点**（必须保持「系统通知、不轮询」）：
+   - `ensure_loaded` 里「收集全局配置 + 调 `build_engine`」那段若有变化，`build_engine_now` 要跟着同步——
+     两处必须用同一套参数构建；
+   - 上游若新增了「方案失效时要清的缓存」，`invalidate_schema` 里会有，`rebuild_schema_live` 调的就是它，自动覆盖；
+   - 后台线程挂在 `Coordinator::new`（桌面版生产构造器）里，紧挨着「后台预热」那个线程之后；
+   - 若上游升级了 `windows` crate 版本，核对 `FindFirstChangeNotificationW` / `WaitForMultipleObjects`
+     的签名（0.58：返回 `Result<HANDLE>` / `WAIT_EVENT`，`BOOL` 参数传 `BOOL(0)`）；所需 feature
+     `Win32_Storage_FileSystem`、`Win32_System_Threading`、`Win32_Foundation` 工作区已开启。
+7. 若上游以后自己实现了表格词库支持或词库热重载，优先用上游的，本补丁相应部分作废。
+
+### 6.3 验证（缺一不可）
+
+```bash
+cd wind_input
+cargo test -p wind-dict                      # 含 sheet_source 单元测试 + sheet_dict 集成测试
+cargo test -p wind-engine --lib sheet_watch  # 自动重载判定
+cargo test -p wind-engine --test sheet_reload  # 原位替换 / 失败保留旧词库 / 绝对路径
+cargo fmt                                    # 项目强制要求
+```
+
+**用真实表格做对照**：把用户的 xlsx 转换结果与宏导出的 `.dict.yaml` 正文比对，必须逐字节一致
+（本次基线结果：116,322 条完全一致）。可在测试或临时程序里调用：
+
+```rust
+let text = wind_dict::sheet_source::to_rime_text(path, wind_wdict::escape_text_field)?;
+// 取 "# no comment\n" 之后的正文，与 .dict.yaml 中 "..." 行之后的正文比较
+```
+
+### 6.4 改动输出语义时
+
+如果修改了列选取、权重生成、转义等**影响输出内容**的逻辑，必须把 `wind-dict/src/cache_fp.rs`
+里的 `PARSE_SEMANTICS_VERSION` 加 1，否则用户机器上的旧 `.wdat` 缓存会被静默复用。
+
+---
+
+## 7. 构建与部署（不重装、只换一个文件）
+
+本功能只改动 `wind_input.exe`。作者的完整安装包里，设置程序 `wind_setting.exe` 来自作者的**私有仓库**，
+自己构建的安装包会缺少设置程序，所以采用**只替换核心程序**的方式：
+
+1. 构建：用本构建包的 `.github/workflows/build.yml`（测试与打包的具体命令在 `patches/ci.ps1`，
+   以后增删测试/安装文件只改它，因为 GitHub 网页上传会跳过 `.github` 文件夹），在 GitHub 的 Windows 构建机上
+   （`windows-2022`，原生 MSVC，与官方同一套工具链）检出官方指定标签 → 套补丁 → 写入版本号 →
+   `patches/ci.ps1 test`（wind-dict 全部测试 + wind-engine 的 sheet_watch / sheet_reload）→ `cargo build --release -p wind_service`（`RUSTFLAGS=-C target-feature=+crt-static`）。
+   - **不要用 Linux 交叉编译**：项目文档明确说明交叉编译的产物在部分宿主里有兼容问题。
+   - 构建所用的标签**必须与已安装版本一致**：核心程序与 TSF 组件、设置程序之间有通讯协议。
+2. 部署：`install\install.ps1`（双击 `双击-替换核心程序.bat`）
+   - 自动定位安装目录（运行中的进程 → 卸载注册表 → `C:\Program Files\WindInput`）；
+   - 核对版本号，不一致时警告；
+   - 备份原版为 `wind_input.exe.原版-<版本>.bak`；
+   - 运行中的 exe 先改名让路再复制（Windows 允许改名但不允许覆盖在用文件），然后结束旧进程，
+     TSF 组件会在下次打字时自动拉起新程序；
+   - 自动判断用户配置目录（便携版 `安装目录\userdata`；`%LOCALAPPDATA%\WindInput\datadir.conf` 指定的目录；
+     否则 `%APPDATA%\WindInput`），放置用户版 `wubi86.schema.toml`；
+   - 从方案文件里读出表格路径，检查文件是否存在。
+   - 安装目录自动找不到时（非默认位置），弹出文件夹选择框让用户选。
+3. 还原：`双击-还原原版.bat`（同时删除用户版方案文件，因为原版程序读不了 .xlsx）。
+4. 官方发布新版本后：先装官方新版本 → 用新标签重新跑一次构建 → 再替换。
+   如果补丁套不上，构建会在「套用 Excel 码表补丁」一步报错，这时让 AI 按第 6 节移植。
+
+---
+
+## 8. 已知局限
+
+- 只支持 `.xlsx` / `.xlsm`；`.xls` / `.et` / `.ods` 需另存为 `.xlsx`。
+- 设置程序的「系统词库查看」（0.133 新增）看不到 Excel 码表的内容（显示为空），不影响打字。
+- 主表是第一个能识别的工作表。如果以后在「词库全表」前面插入了另一张带「编码/词条」表头的工作表，
+  它会变成主表——保持「词库全表」在最前面即可。v12 起，排在主表后面、表头 A 列也叫「编码」的可见工作表都会合并进来；
+  草稿表想不生效，就隐藏它或改掉它的 A1。
+- 方案文件里的 Excel 路径和文件名是固定的；想保留版本，改之前另存一份备份，平时始终编辑同一个文件。
+- 自动重载只针对表格词库；文本词库仍是重启服务 / 切方案生效。改了方案文件本身（如 path）也需要重启服务。
+- 自动重载在保存后约 2 秒生效（静默 1 秒 + 解析约 1 秒）。依赖系统文件通知：网络盘或个别同步软件
+  可能漏通知，此时下次启动（开机/重启服务）时由内容指纹校验兜底读到新内容。
+- 用户版 `wubi86.schema.toml` 是内置方案的整份副本：官方以后若修改内置五笔方案（如编码规则），
+  需要拿新版内置文件重新做一次「只改主词库 path」的副本。
+
+---
+
+## 9. 一句话提示词（升级时直接发给 AI）
+
+> 这是清风输入法 vX.Y.Z 的源码和《Excel码表功能-修改说明》。请按说明在这个版本上重新实现
+> Excel 码表读取（含多工作表合并）、完整路径引用、保存后自动重载三项功能：先尝试套用 `patches/excel-codetable.patch`，套不上就按第 6 节手工移植，
+> 遵守第 3 节的设计约束；完成后跑 `patches/ci.ps1` 里列出的测试，并更新构建包里的补丁文件。
