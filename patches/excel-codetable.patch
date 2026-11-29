@@ -1553,10 +1553,10 @@ index 0000000..054a333
 +}
 diff --git a/wind_input/crates/wind-dict/tests/sheet_dict.rs b/wind_input/crates/wind-dict/tests/sheet_dict.rs
 new file mode 100644
-index 0000000..47bf9cc
+index 0000000..1aafc5a
 --- /dev/null
 +++ b/wind_input/crates/wind-dict/tests/sheet_dict.rs
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,290 @@
 +//! 表格词库（.xlsx）端到端：现场写出一个最小 xlsx，走真实加载路径
 +//! （`CodetableDict::load` / `CachedDict::load_at` / `scan_weight_stats`）。
 +//!
@@ -1818,7 +1818,8 @@ index 0000000..47bf9cc
 +
 +    // ① 内存解析路径
 +    let d = CodetableDict::load(&xlsx).unwrap();
-+    assert_eq!(d.len(), 10 + 2 + 2 + 1, "重复的「五」不收；修改记录不混入");
++    // 词库全表 10 + 2；补充表 4（十一、十二、甲、丙）。重复的「五」不收，修改记录不混入。
++    assert_eq!(d.len(), 10 + 2 + 4, "重复的「五」不收；修改记录不混入");
 +    assert_eq!(texts(d.search("a")), want_a);
 +    assert_eq!(texts(d.search("aa")), want_aa);
 +    assert_eq!(texts(d.search("xyz")), vec![("丙".into(), 10)]);
