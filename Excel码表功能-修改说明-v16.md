@@ -1,9 +1,23 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v15
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v16
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v16 变更（2026-11-30：状态条字号可由主题设置）
+
+**需求**：王码界面 v10 把状态条整体放大约 1.2 倍——格子 24→28，格里的字和图标也要跟着放大。
+原先格内字号写死 15px（`Toolbar::FONT_PX`），主题只能放大格子。
+
+**做法**：
+- `wind-theme`：`[toolbar]` 新增 `font_size`（逻辑像素），解析到 `RvViews.toolbar_font_size`；未配 = None。单测补「未配 = None、18 = 18」。
+- `wind-ui/src/toolbar.rs`：`ToolbarDims.font_size` + `font_px()`（未配 / 非正 / 非数 = 15，否则限 8～48）；
+  `set_theme` 末尾按 `font_px() × scale` 重设字号，`ensure_scale`（换屏换 DPI）同样改用 `font_px()`。
+  图标边长本来就按实测字高算（`font_h × 0.8`），随之放大；无方块中英格宽按实测字宽，也随之变宽。
+  设置端预览仍用默认 15。新增单测 `toolbar_font_px_from_theme_value`。
 
 ---
 
