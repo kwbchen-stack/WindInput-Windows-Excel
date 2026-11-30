@@ -24,6 +24,9 @@ if ($Step -eq 'test') {
     # 自动重载：判定逻辑单元测试 + 引擎原位替换 / 失败保留旧词库 / 绝对路径
     Run 'cargo test -p wind-engine --lib sheet_watch'
     Run 'cargo test -p wind-engine --test sheet_reload'
+    # 经典状态条（王码界面）：主题开关解析 + 状态条排布 / 画法（含原有工具栏测试）
+    Run 'cargo test -p wind-theme --lib toolbar'
+    Run 'cargo test -p wind-ui --lib toolbar'
     exit 0
 }
 
