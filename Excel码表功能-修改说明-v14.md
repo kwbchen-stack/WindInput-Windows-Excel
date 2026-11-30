@@ -1,9 +1,32 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v13
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v14
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v14 变更（2026-11-29：经典状态条可不画方块图标）
+
+**需求**：王码界面 v5——状态条首格不画白底方块，中文态只写「中」，英文态写「英」（大写锁定写「A」），
+黑字、工具栏常规字号；末尾「清」按钮去掉（改用快捷键切换，纯主题 / 配置侧）。
+
+**做法**（只动界面，Excel 码表功能不变）：
+- `wind-theme`：`[toolbar]` 新增 `classic_icon`（bool，None / true = 画方块，原行为）；
+  `false` 解析到 `RvViews.toolbar_classic_no_icon`。单测补「未配 = 画、false = 不画」。
+- `wind-ui/src/toolbar.rs`：`ToolbarDims.classic_no_icon`；`render` 无方块时用常规字号量
+  「标题」与「状态字」取较宽者定格宽（中英切换格子不跳）；`toolbar_frame_classic` 无方块时中英格宽 =
+  `2×内边距 + 字宽`，至少一个普通格；`paint_toolbar_classic` 加参数 `no_icon`，为真时整格居中写一段字：
+  中文态写标题（标题空则写状态字），否则写状态字，颜色 `skin.fg`。**有方块的画法一行未改**。
+  新增单测 `classic_no_icon_mode_cell_is_plain_width`。
+
+主题侧（`王码经典界面-v5`，独立交付）：`classic_title = "中"`、`classic_icon = false`、
+`[behavior] pager_align = "right"`；切王码时 `min_window_width_vertical = 180`、`per_page = 10`，
+切回恢复 0 / 7；状态条去掉「清」；安装脚本用 `config set keys.key_actions '<JSON>'` 写入
+Ctrl+Alt+Q（导入 wangma-off.toml）/ Ctrl+Alt+W（导入 wangma-on.toml），卸载写 `{}`。
+注意：`config import` 会把表拆成逐键导入，`keys.key_actions.<键>` 不是登记键会使整份导入失败，
+所以快捷键只能 `config set` 整份写。
 
 ---
 
