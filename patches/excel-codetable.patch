@@ -2539,19 +2539,20 @@ index 0000000..bf8bf36
 +    assert_eq!(texts(&m, "aaaa"), ["弋"]);
 +}
 diff --git a/wind_input/crates/wind-theme/src/resolve.rs b/wind_input/crates/wind-theme/src/resolve.rs
-index bfc899c..9028509 100644
+index bfc899c..a1035ff 100644
 --- a/wind_input/crates/wind-theme/src/resolve.rs
 +++ b/wind_input/crates/wind-theme/src/resolve.rs
-@@ -651,6 +651,8 @@ fn resolve_views(v: &Views, palette: &HashMap<String, Rgba>, is_dark: bool) -> R
+@@ -651,6 +651,9 @@ fn resolve_views(v: &Views, palette: &HashMap<String, Rgba>, is_dark: bool) -> R
          // 主题写了不生效（渲染层硬编码 h×0.30 与 1dp）。
          rv.toolbar_border_radius = tb.border.radius;
          rv.toolbar_border_width = tb.border.width;
 +        rv.toolbar_classic = tb.classic.unwrap_or(false);
 +        rv.toolbar_classic_title = tb.classic_title.clone().unwrap_or_default();
++        rv.toolbar_classic_no_icon = tb.classic_icon == Some(false);
      }
  
      rv
-@@ -1225,6 +1227,23 @@ border = { color = \"#888888\" }
+@@ -1225,6 +1228,38 @@ border = { color = \"#888888\" }
  
      /// 工具栏整条外框圆角/线宽：此前只提取了 border.color，radius/width 解析到
      /// schema 就断了 —— 编辑器把两个控件都开放着，实机却毫无变化。
@@ -2570,16 +2571,31 @@ index bfc899c..9028509 100644
 +        let r2 = resolve(&t2, false, &[data_dir()]);
 +        assert!(!r2.views.toolbar_classic);
 +        assert!(r2.views.toolbar_classic_title.is_empty());
++        assert!(
++            !r2.views.toolbar_classic_no_icon,
++            "未配 classic_icon = 画方块"
++        );
++
++        let no_icon: toml::Value =
++            toml::from_str("[toolbar]\nclassic = true\nclassic_icon = false\n").unwrap();
++        let t3: Theme = crate::normalize::normalize_theme(no_icon)
++            .try_into()
++            .unwrap();
++        assert!(
++            resolve(&t3, false, &[data_dir()])
++                .views
++                .toolbar_classic_no_icon
++        );
 +    }
 +
      #[test]
      fn test_toolbar_border_radius_and_width_extracted() {
          let text = "\
 diff --git a/wind_input/crates/wind-theme/src/rvnode.rs b/wind_input/crates/wind-theme/src/rvnode.rs
-index e556400..3dcb105 100644
+index e556400..c920129 100644
 --- a/wind_input/crates/wind-theme/src/rvnode.rs
 +++ b/wind_input/crates/wind-theme/src/rvnode.rs
-@@ -264,6 +264,10 @@ pub struct RvViews {
+@@ -264,6 +264,12 @@ pub struct RvViews {
      /// None→toolbar.rs 内置默认（圆角 = 条高×0.30，线宽 = 1dp）。
      pub toolbar_border_radius: Option<Dim>,
      pub toolbar_border_width: Option<Dim>,
@@ -2587,14 +2603,16 @@ index e556400..3dcb105 100644
 +    pub toolbar_classic: bool,
 +    /// 经典状态条中英格的标题（[toolbar] classic_title）；空 = 只画图标。
 +    pub toolbar_classic_title: String,
++    /// 经典状态条不画方块图标（[toolbar] classic_icon = false）。默认 false = 画。
++    pub toolbar_classic_no_icon: bool,
  }
  
  impl RvViews {
 diff --git a/wind_input/crates/wind-theme/src/schema.rs b/wind_input/crates/wind-theme/src/schema.rs
-index cc9d6ff..1840db8 100644
+index cc9d6ff..9fa008c 100644
 --- a/wind_input/crates/wind-theme/src/schema.rs
 +++ b/wind_input/crates/wind-theme/src/schema.rs
-@@ -386,6 +386,11 @@ pub struct ToolbarViews {
+@@ -386,6 +386,14 @@ pub struct ToolbarViews {
      pub button_width: Option<Dim>,
      pub button_padding: Option<Dim>,
      pub button_radius: Option<Dim>,
@@ -2603,11 +2621,14 @@ index cc9d6ff..1840db8 100644
 +    pub classic: Option<bool>,
 +    /// 经典状态条中英格的标题文字（如「清风五笔」）；空 = 只画方块图标。
 +    pub classic_title: Option<String>,
++    /// 经典状态条中英格画不画白底方块图标。None / true = 画（「方块 + 标题」）；
++    /// false = 不画，格里只写一段字：中文态写标题（标题空则写状态字），否则写状态字（如「英」）。
++    pub classic_icon: Option<bool>,
      #[serde(default)]
      pub grip: ViewNode,
      #[serde(default)]
 diff --git a/wind_input/crates/wind-ui/src/toolbar.rs b/wind_input/crates/wind-ui/src/toolbar.rs
-index 73654c8..feeeccc 100644
+index 73654c8..5d46de8 100644
 --- a/wind_input/crates/wind-ui/src/toolbar.rs
 +++ b/wind_input/crates/wind-ui/src/toolbar.rs
 @@ -91,6 +91,9 @@ pub struct Toolbar {
@@ -2620,25 +2641,28 @@ index 73654c8..feeeccc 100644
  }
  
  /// 整条工具栏的几何：窗口尺寸 + 每格矩形（设备像素，相对窗口左上角）。
-@@ -237,6 +240,9 @@ pub(crate) struct ToolbarDims {
+@@ -237,6 +240,11 @@ pub(crate) struct ToolbarDims {
      /// 整条外框圆角 / 线宽（[toolbar] border.radius / .width）。
      pub border_radius: Option<Dim>,
      pub border_width: Option<Dim>,
 +    /// 经典状态条（[toolbar] classic）：立体按钮 + 中英宽格。仅横条生效，见
 +    /// [`toolbar_frame_classic`] / [`paint_toolbar_classic`]。
 +    pub classic: bool,
++    /// 经典状态条中英格不画方块（[toolbar] classic_icon = false），只写一段字。
++    pub classic_no_icon: bool,
  }
  
  impl ToolbarDims {
-@@ -258,6 +264,7 @@ impl ToolbarDims {
+@@ -258,6 +266,8 @@ impl ToolbarDims {
              button_radius: v.toolbar_button_radius,
              border_radius: v.toolbar_border_radius,
              border_width: v.toolbar_border_width,
 +            classic: v.toolbar_classic,
++            classic_no_icon: v.toolbar_classic_no_icon,
          }
      }
  }
-@@ -382,6 +389,7 @@ impl Toolbar {
+@@ -382,6 +392,7 @@ impl Toolbar {
              layout: wind_ui_types::DEFAULT_TOOLBAR_ITEMS.to_vec(),
              pending_corner: None,
              drag_rect: Rect::default(),
@@ -2646,7 +2670,7 @@ index 73654c8..feeeccc 100644
          })
      }
  
-@@ -392,6 +400,7 @@ impl Toolbar {
+@@ -392,6 +403,7 @@ impl Toolbar {
          // 预览用同一份（不复制第二处）。
          self.skin = ToolbarSkin::from_theme(theme);
          self.dims = ToolbarDims::from_theme(theme);
@@ -2654,7 +2678,7 @@ index 73654c8..feeeccc 100644
      }
  
      /// 配置纵向排列（`ui.toolbar.vertical`，经 SetToolbarVertical 下发）。
-@@ -848,7 +857,20 @@ impl Toolbar {
+@@ -848,7 +860,31 @@ impl Toolbar {
          self.ensure_scale(at);
          let s = self.scale;
          let cells = self.cells(state);
@@ -2662,7 +2686,18 @@ index 73654c8..feeeccc 100644
 +        // 经典状态条只做横条：纵条下中英宽格无处安放，照旧走扁平画法。
 +        let classic = self.dims.classic && !self.vertical;
 +        let frame = if classic {
-+            let title_w = if self.classic_title.is_empty() {
++            let title_w = if self.dims.classic_no_icon {
++                // 无方块：格里写标题或状态字，用工具栏常规字号，取两者较宽者定格宽，
++                // 中英切换时格子不跳。
++                let state_w = cells
++                    .iter()
++                    .find(|c| matches!(c.action, ToolbarAction::ToggleMode))
++                    .map_or(0.0, |c| self.renderer.measure_text(&c.text).width);
++                self.renderer
++                    .measure_text(&self.classic_title)
++                    .width
++                    .max(state_w)
++            } else if self.classic_title.is_empty() {
 +                0.0
 +            } else {
 +                self.renderer
@@ -2676,7 +2711,7 @@ index 73654c8..feeeccc 100644
          let w = frame.w;
          let h = frame.h;
          self.window.resize(w, h);
-@@ -857,18 +879,32 @@ impl Toolbar {
+@@ -857,18 +893,33 @@ impl Toolbar {
          #[cfg(all(target_os = "linux", ext_presenter))]
          self.window.set_drag_regions(self.drag_regions());
          // 背景整幅由 paint_toolbar 重画（含透明底），无需先清。
@@ -2703,6 +2738,7 @@ index 73654c8..feeeccc 100644
 +                state,
 +                &self.renderer,
 +                &self.classic_title,
++                self.dims.classic_no_icon,
 +            )
 +        } else {
 +            paint_toolbar(
@@ -2721,7 +2757,7 @@ index 73654c8..feeeccc 100644
          if let Err(e) = self.window.update() {
              tracing::warn!("Toolbar update failed: {}", e);
          }
-@@ -1548,6 +1584,318 @@ impl WindowMouse for ToolbarMouse {
+@@ -1548,6 +1599,343 @@ impl WindowMouse for ToolbarMouse {
      }
  }
  
@@ -2811,7 +2847,12 @@ index 73654c8..feeeccc 100644
 +        .iter()
 +        .map(|c| {
 +            if matches!(c.action, ToolbarAction::ToggleMode) {
-+                classic_mode_len(cell_len, thickness, title_w, scale)
++                if dims.classic_no_icon {
++                    // 无方块：内边距 + 字宽，至少一个普通格。
++                    (2.0 * CLASSIC_PAD * scale + title_w).ceil().max(cell_len)
++                } else {
++                    classic_mode_len(cell_len, thickness, title_w, scale)
++                }
 +            } else {
 +                cell_len
 +            }
@@ -2881,6 +2922,7 @@ index 73654c8..feeeccc 100644
 +    state: &ToolbarState,
 +    renderer: &TextRenderer,
 +    title: &str,
++    no_icon: bool,
 +) -> Vec<(ToolbarAction, Rect)> {
 +    debug_assert_eq!(frame.layout.cells.len(), cells.len());
 +    let s = frame.scale;
@@ -2943,6 +2985,25 @@ index 73654c8..feeeccc 100644
 +        // 凹下时内容右下挪 1 层边，跟经典按钮按下去的观感一致。
 +        let push = if sunken { t } else { 0.0 };
 +
++        if is_mode && no_icon {
++            // 无方块：整格居中写一段字——中文态写标题（标题空则写状态字），否则写状态字。
++            let text: &str = if effective_chinese && !title.is_empty() {
++                title
++            } else {
++                &c.text
++            };
++            let m = renderer.measure_text(text);
++            let _ = renderer.draw_text(
++                buf,
++                w,
++                h,
++                (b.x + (b.w - m.width) * 0.5).max(b.x),
++                (b.y + (b.h - font_h) * 0.5).max(b.y),
++                text,
++                skin.fg,
++            );
++            continue;
++        }
 +        if is_mode {
 +            // 方块：白底凹边，里面一个字——中文态取标题首字（蓝），否则取协调器给的
 +            // 状态字（如「英」，灰）。无标题时方块居中、字恒取状态字。
@@ -3040,7 +3101,7 @@ index 73654c8..feeeccc 100644
  /// 圆角填充：复用 view 的抗锯齿 + 预乘混合实现，保持各窗口圆角一致。
  /// 参数形状与 `view::fill_rounded` 一一对应（转发用），故同样豁免参数数量检查。
  #[allow(clippy::too_many_arguments)]
-@@ -2203,4 +2551,122 @@ mod cell_anchor_tests {
+@@ -2203,4 +2591,160 @@ mod cell_anchor_tests {
          let a = m.cell_menu_anchor(5.0, 20.0); // 拖动柄区
          assert_eq!(a.x, 1000, "应退回整条起点");
      }
@@ -3136,7 +3197,7 @@ index 73654c8..feeeccc 100644
 +            ..Default::default()
 +        };
 +        let hits = paint_toolbar_classic(
-+            &mut buf, f.w, f.h, &f, &cells, &skin, &state, &renderer, title,
++            &mut buf, f.w, f.h, &f, &cells, &skin, &state, &renderer, title, false,
 +        );
 +        assert_eq!(hits.len(), 3);
 +        for ((a, r), c) in hits.iter().zip(&cells) {
@@ -3161,5 +3222,43 @@ index 73654c8..feeeccc 100644
 +            [0x80, 0x80, 0x80],
 +            "凹下左边应是阴影"
 +        );
++    }
++
++    /// 无方块（classic_icon = false）：单字标题时中英格就是普通格宽；整条照常画完。
++    #[test]
++    fn classic_no_icon_mode_cell_is_plain_width() {
++        let dims = ToolbarDims {
++            height: Some(Dim::Dp(24.0)),
++            grip_width: Some(Dim::Dp(12.0)),
++            button_width: Some(Dim::Dp(24.0)),
++            classic: true,
++            classic_no_icon: true,
++            ..Default::default()
++        };
++        let cells = vec![
++            classic_cell(ToolbarAction::ToggleMode, "英", false),
++            classic_cell(ToolbarAction::ToggleWidth, "", false),
++        ];
++        // 单字宽远小于一格：格宽 = 普通格宽。
++        let f = toolbar_frame_classic(&dims, 1.0, &cells, 12.0);
++        assert!(f.layout.cells.iter().all(|r| r.w == 24.0));
++        // 长标题撑宽中英格。
++        let wide = toolbar_frame_classic(&dims, 1.0, &cells, 60.0);
++        assert!(wide.layout.cells[0].w >= 60.0 + 2.0 * CLASSIC_PAD);
++
++        let renderer = TextRenderer::new(FONT_FAMILY, Toolbar::FONT_PX).expect("mock renderer");
++        let skin = ToolbarSkin::default();
++        let mut buf = vec![0u8; (f.w * f.h * 4) as usize];
++        for chinese in [true, false] {
++            let state = ToolbarState {
++                chinese_mode: chinese,
++                icon_label: if chinese { "五" } else { "英" }.to_string(),
++                ..Default::default()
++            };
++            let hits = paint_toolbar_classic(
++                &mut buf, f.w, f.h, &f, &cells, &skin, &state, &renderer, "中", true,
++            );
++            assert_eq!(hits.len(), 2);
++        }
 +    }
  }
