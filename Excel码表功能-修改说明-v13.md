@@ -1,9 +1,36 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v12
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v13
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v13 变更（2026-11-29：经典状态条，配合「王码经典界面」主题）
+
+**需求**：王码 / 念青五笔那样的状态条——Windows 经典立体凸起按钮，首格「图标 + 输入法名」
+（用户定名「清风五笔」），后面月亮（全/半角）、「。，」（标点）、键盘（软键盘）。
+只在王码主题下生效，点「清」切回清风主题即恢复原样。
+
+**做法**（只动界面两处，Excel 码表功能不变）：
+- `wind-theme`：`[toolbar]` 新增 `classic`（bool）与 `classic_title`（字符串），解析到
+  `RvViews.toolbar_classic` / `toolbar_classic_title`；未配 = 关，行为不变。附单测。
+- `wind-ui/src/toolbar.rs`：`ToolbarDims.classic`；`Toolbar.classic_title`；`render` 在
+  `classic && 横条` 时改走新增的 `toolbar_frame_classic`（中英格按「内边距 + 方块 + 间隔 + 标题」
+  拉宽，其余格不变，`bar_layout_lens` 变长排布）与 `paint_toolbar_classic`（每格立体边：凸起=左上
+  高光 / 右下暗边 + 内层阴影，激活格凹下；中英格 = 白底凹边方块里一个字——中文态取标题首字（蓝，
+  `toolbar_mode_chinese_bg`），否则取协调器的状态字如「英」（灰）——加 12px 标题；拖动柄 = 两道凸起
+  竖条；不画悬停）。**原扁平画法一行未改**；纵条、设置端预览仍走扁平画法。附 4 个单测（变长排布、
+  只拉宽中英格、宽格随 DPI 缩放、mock 后端整条绘制 + 立体边像素）。
+- `patches/ci.ps1`：测试步骤加 `cargo test -p wind-theme --lib toolbar` 与 `-p wind-ui --lib toolbar`。
+
+主题侧（`王码经典界面-v3`，独立交付）：`[toolbar] classic = true`、`classic_title = "清风五笔"`、
+条高 / 格宽 24；「王」开关同时把状态条顺序设成 `mode, full_width, punct, soft_keyboard, custom:qingfeng`，
+「清」恢复出厂顺序 + 「王」「清」两格。旧程序不认 `classic`，照旧画扁平状态条。
+
+**移植要点**：上游若重写 `toolbar.rs` 的排布 / 绘制（`bar_layout`、`toolbar_frame`、`paint_toolbar`），
+按上述两个新函数 + `render` 分叉重接即可；`Cell`、`ToolbarAction`、`draw_svg_icon` 与四个 SVG 常量是依赖点。
 
 ---
 
