@@ -2628,7 +2628,7 @@ index cc9d6ff..9fa008c 100644
      pub grip: ViewNode,
      #[serde(default)]
 diff --git a/wind_input/crates/wind-ui/src/toolbar.rs b/wind_input/crates/wind-ui/src/toolbar.rs
-index 73654c8..5d46de8 100644
+index 73654c8..78b5043 100644
 --- a/wind_input/crates/wind-ui/src/toolbar.rs
 +++ b/wind_input/crates/wind-ui/src/toolbar.rs
 @@ -91,6 +91,9 @@ pub struct Toolbar {
@@ -2946,8 +2946,8 @@ index 73654c8..5d46de8 100644
 +        frame.radius as f32,
 +        frame.border_w,
 +    );
-+    // 拖动柄：两道凸起竖条。
-+    {
++    // 拖动柄：两道凸起竖条。主题 grip_width = 0（无拖动区）时不画，否则竖条会压到首格上。
++    if layout.grip.w > 0.0 && layout.grip.h > 0.0 {
 +        let g = &layout.grip;
 +        let bar_w = 3.0 * t;
 +        let cx = g.x + g.w / 2.0;
@@ -3101,7 +3101,7 @@ index 73654c8..5d46de8 100644
  /// 圆角填充：复用 view 的抗锯齿 + 预乘混合实现，保持各窗口圆角一致。
  /// 参数形状与 `view::fill_rounded` 一一对应（转发用），故同样豁免参数数量检查。
  #[allow(clippy::too_many_arguments)]
-@@ -2203,4 +2591,160 @@ mod cell_anchor_tests {
+@@ -2203,4 +2591,201 @@ mod cell_anchor_tests {
          let a = m.cell_menu_anchor(5.0, 20.0); // 拖动柄区
          assert_eq!(a.x, 1000, "应退回整条起点");
      }
@@ -3259,6 +3259,47 @@ index 73654c8..5d46de8 100644
 +                &mut buf, f.w, f.h, &f, &cells, &skin, &state, &renderer, "中", true,
 +            );
 +            assert_eq!(hits.len(), 2);
++        }
++    }
++
++    /// 拖动柄宽 0：首格从 x=0 起，且不画竖条——首格左缘外侧（拖动柄原位置）不被涂成竖条色。
++    #[test]
++    fn classic_zero_grip_draws_no_bars() {
++        let dims = ToolbarDims {
++            height: Some(Dim::Dp(24.0)),
++            grip_width: Some(Dim::Dp(0.0)),
++            button_width: Some(Dim::Dp(24.0)),
++            classic: true,
++            classic_no_icon: true,
++            ..Default::default()
++        };
++        let cells = vec![
++            classic_cell(ToolbarAction::ToggleMode, "中", false),
++            classic_cell(ToolbarAction::ToggleWidth, "", false),
++        ];
++        let f = toolbar_frame_classic(&dims, 1.0, &cells, 12.0);
++        assert_eq!(f.layout.grip.w, 0.0);
++        assert_eq!(grip_region(&f.layout.grip), None, "无拖动区");
++
++        let renderer = TextRenderer::new(FONT_FAMILY, Toolbar::FONT_PX).expect("mock renderer");
++        let skin = ToolbarSkin {
++            sep: [1, 2, 3, 255],
++            ..Default::default()
++        };
++        let state = ToolbarState {
++            chinese_mode: true,
++            ..Default::default()
++        };
++        let mut buf = vec![0u8; (f.w * f.h * 4) as usize];
++        paint_toolbar_classic(
++            &mut buf, f.w, f.h, &f, &cells, &skin, &state, &renderer, "中", true,
++        );
++        // 原竖条位置（首格内、左缘往里约 2～4px、纵向中部）不得出现竖条暗边色。
++        let first = f.layout.cells[0];
++        let y = (first.y + first.h / 2.0) as u32;
++        for x in (first.x as u32 + 2)..(first.x as u32 + 6) {
++            let i = ((y * f.w + x) * 4) as usize;
++            assert_ne!(&buf[i..i + 4], &skin.sep[..], "x={x} 出现竖条暗边");
 +        }
 +    }
  }
