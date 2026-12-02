@@ -1,0 +1,15 @@
+# 「王」按钮：切到王码经典界面（主题 + 放不进主题的三项）
+[ui.theme]
+name = "wangma"
+
+[ui.candidate]
+layout = "vertical"
+preedit_display = "candidate_top"
+pager_in_preedit = true
+min_window_width_vertical = 180   # 候选框最小宽度（候选短时不至于太窄）
+per_page = 10                     # 每页 10 个候选（序号 1～9、0）
+
+# 状态条顺序照念青：[中] [月亮] [。，] [键盘]。切回清风用快捷键 Ctrl+Alt+Q。
+# 「设置」不放：右键状态条任意位置照样弹设置菜单。
+[ui.toolbar]
+items = ["mode", "full_width", "punct", "soft_keyboard"]

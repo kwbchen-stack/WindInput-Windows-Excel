@@ -1,0 +1,149 @@
+# 王码经典界面（v11：顶部输入字母加粗；v10：状态条整体放大约 1.2 倍（格 28、字号 18），需 Excel 补丁 v16 的程序；v9：去掉状态条前的拖动竖杠（状态条不能再用鼠标拖）、高亮行序号也变蓝、翻页箭头加大加粗，需 Excel 补丁 v15 的程序；v8：高亮候选字变蓝；v7：序号加粗、序号与候选字间隔 3px；v6：候选字加粗、翻页按钮与候选字同大并紧挨；v5：状态条首格只写「中 / 英」不画方块、翻页栏落底时靠右，需 Excel 补丁 v14 的程序；v4：黑字、立体外框 / 顶部栏 / 翻页按钮、状态条名「小兵」；v3：经典状态条——立体按钮 + 「清 清风五笔」宽格；需 Excel 补丁 v13 及以上的 wind_input.exe）：仿王码五笔 / 念青五笔的 Windows 经典风格候选窗。
+#
+# 灰底 #C0C0C0、直角、细深灰边框、无阴影、深蓝候选字、宋体、序号「1:」、翻页按钮常显。
+# 只有一套颜色（不写 light/dark 双值）：系统切到深色时外观不变，王码本来就没有深色。
+#
+# 放不进主题的三项（竖排 / 编码显示在候选窗顶部 / 翻页按钮并到编码行）由同目录的
+# wangma-on.toml、wangma-off.toml 随「王」「清」两个工具栏按钮一起切换。
+#
+# 注意：顶层标量键 base 必须在任何 [table] 之前。
+base = "_base"
+
+[meta]
+name = "王码经典"
+version = "11"
+author = "自制"
+order = 90
+
+# 立体边框图（九宫格）与翻页按钮图，与本文件同目录
+[resources]
+frame = "frame.png"        # 候选框外框：两层凸起
+titlebar = "titlebar.png"  # 顶部栏：一层凸起
+btn_prev = "btn_prev.png"  # 上一页：凸起小方块 + 黑三角
+btn_next = "btn_next.png"  # 下一页
+
+[behavior]
+always_show_pager = true    # 只有一页也显示翻页按钮（王码的标题栏右侧一直有）
+show_page_number = false
+pager_align = "right"       # 翻页栏落到候选框底部单独一行时靠右
+
+[colors]
+primary = "#000080"         # 经典深蓝：强调色、菜单高亮都用它
+
+bg = "#C0C0C0"              # 经典灰
+surface = "#C0C0C0"
+border = "#808080"          # 深灰边框
+text = "#000000"            # 候选字黑色（照念青）
+text_dim = "#000000"
+text_hint = "#404040"
+accent = "#000080"
+on_accent = "#FFFFFF"
+shadow = "#00000000"        # 不要阴影
+
+selection = "#A8A8A8"       # 选中项：底色加深一档，字色不变
+selection_text = "#000000"
+hover = "#B4B4B4"
+
+menu_bg = "#C0C0C0"
+menu_border = "#808080"
+menu_text = "#000000"
+menu_disabled = "#808080"
+menu_hover_bg = "#000080"
+menu_hover_text = "#FFFFFF"
+menu_separator = "#808080"
+
+# 状态条（工具栏）：经典灰
+toolbar_background = "#C0C0C0"
+toolbar_border = "#808080"
+toolbar_grip = "#808080"
+toolbar_mode_chinese_bg = "#000080"
+toolbar_mode_english_bg = "#808080"
+toolbar_mode_text = "#FFFFFF"
+toolbar_full_width_off_bg = "#C0C0C0"
+toolbar_full_width_off_text = "#000000"
+toolbar_punct_english_bg = "#C0C0C0"
+toolbar_punct_english_text = "#000000"
+toolbar_settings_bg = "#C0C0C0"
+toolbar_settings_icon = "#000000"
+toolbar_settings_hole = "#C0C0C0"
+
+[window]
+padding = [3, 3]            # 留出 2px 立体边
+radius = 0
+border = { width = "0px", color = "${border}" }   # 平边框关掉，由立体边框图代替
+background = { color = "${bg}", image = { ref = "frame", mode = "nine_slice", slice = 2 } }
+shadow = { offset = [0, 0], blur = 0, color = "${shadow}" }
+
+# 顶部栏：左边是正在输入的编码，右边是翻页按钮（翻页并入编码行由 wangma-on.toml 打开）
+[preedit_bar]
+padding = [2, 4]
+background = { color = "${bg}", image = { ref = "titlebar", mode = "nine_slice", slice = 1 } }
+color = "#000000"
+font_family = "SimSun"
+font_weight = 700           # 顶部输入的编码字母加粗（与候选字一致）
+
+# 顶部栏与候选之间的分隔线
+[divider]
+background = "#00000000"    # 不要分隔线：顶部栏的立体边自然分开
+
+[item]
+padding = [0, 3]
+radius = 0
+font_family = "SimSun"
+
+[item.selected]
+background = "${selection}"
+color = "${selection_text}"
+
+[item.hover]
+background = "${hover}"
+
+[index]
+color = "#000000"
+shape = "none"
+font_size = 0
+padding = { left = 0, right = 3 }   # 冒号后留 3px 再接候选字
+font_family = "SimSun"
+font_weight = 700                   # 序号加粗，与候选字一致
+labels = ["1:", "2:", "3:", "4:", "5:", "6:", "7:", "8:", "9:", "0:"]
+
+[index.selected]
+color = "#0000FF"           # 高亮行的序号也变蓝
+
+[text]
+margin = { left = 0 }
+color = "#000000"
+font_family = "SimSun"
+font_weight = 700           # 候选字加粗（宋体无真粗体，由 Windows 加粗；发虚可改「微软雅黑」）
+
+[text.selected]
+color = "#0000FF"           # 高亮候选（默认第一个，随方向键移动）的字变蓝
+
+[comment]
+color = "${text_hint}"
+font_family = "SimSun"
+
+[footer_bar]
+# 立体小方块按钮；tint 置空 = 按原图颜色画（否则会被染成单色）。
+# 按钮边长 = 此节点字号（程序不认 size）：0 = 与候选字同大，随字号设置缩放。
+font_size = 0
+padding = { left = 1, right = 1 }   # 两个按钮几乎紧挨
+prev_image = { ref = "btn_prev", mode = "center", tint = "", disabled_tint = "" }
+next_image = { ref = "btn_next", mode = "center", tint = "", disabled_tint = "" }
+
+# 选中项左侧的蓝色竖条：王码没有，关掉
+[accent_bar]
+enabled = false
+
+[toolbar]
+# 经典状态条：每格画成立体凸起按钮（开着的格凹下），中英格 = 白底方块里一个字 + 标题。
+# 方块里的字：中文态取标题首字（蓝），英文态显示「英」（灰）。旧版程序不认这两项，照旧画扁平样式。
+classic = true
+classic_title = "中"         # 中文态写「中」；英文态程序写「英」（大写锁定写「A」）
+classic_icon = false        # 不画白底方块，格里只写一个字
+height = 28                 # 状态条整体放大约 1.2 倍（原 24）
+grip_width = 0              # 不要拖动竖杠（拖动柄）；代价：状态条不能用鼠标拖动
+button_width = 28
+font_size = 18              # 格内字号（原程序默认 15），图标随之放大；需补丁 v16 的程序
+button_radius = 0
+border = { radius = 0 }
