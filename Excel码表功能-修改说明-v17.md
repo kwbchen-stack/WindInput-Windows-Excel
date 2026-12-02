@@ -1,9 +1,28 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v16
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v17
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v17 变更（2026-12-02：移植到官方 v0.135.0）
+
+**基线**：官方 v0.133.0 → **v0.135.0**。功能不变（Excel 码表、多工作表合并、自动重载、经典状态条及其后续各项），
+只是把补丁合到新源码上。补丁里 5 个文件有 7 处与官方改动相邻，手工合并：
+
+- `wind-dict/src/cache_fp.rs`：官方解析语义版本仍为 6，我们的 7（多工作表合并）照旧加在其后。
+- `wind-dict/src/codetable.rs`：`scan_weight_stats` 改用 `read_source`（表格词库走 xlsx 转文本）。
+- `wind-engine/src/manager.rs`：新增 `sheet_dict_sources` / `reload_sheet_schema` / `rebuild_schema_live` /
+  `sheet_caches_fresh`，并把 `ensure_loaded` 里建引擎的配置收集抽成 `build_engine_now`。
+  官方此间把「词组分词」开关改为读 `english_settings_of(ENGLISH_SCHEMA)`，`build_engine_now` 同步跟进。
+- `wind-theme`：官方把解析测试挪到 `resolve_tests.rs`，经典状态条的解析测试随之放进去。
+- `wind-ui`：官方把 toolbar 的测试挪到 `toolbar_cell_anchor_tests.rs`，经典状态条的测试放到该文件末尾；
+  `set_theme` 的改动照旧。
+
+**验证**：云端 `ci.ps1 test` 全部通过（wind-dict / wind-engine sheet_watch、sheet_reload / wind-theme toolbar /
+wind-ui toolbar），`wind_input.exe` 编译通过。王码经典界面 v11 无需改动（主题格式与配置项在新版未变）。
 
 ---
 
