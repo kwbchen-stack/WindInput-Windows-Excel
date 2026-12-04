@@ -1,9 +1,24 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v17
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v18
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v18 变更（2026-12-04：新增「词频排行」）
+
+托盘/主菜单新增「词频排行」（位于「词库管理」之前），点开一个自绘小窗，按次数从高到低列出输入过的中文词，条形做行底色。
+
+- **只统计中文词**：整段文字全是汉字、长度 2–20 字、且来自候选上屏（`CommitSource::Candidate`）；不记单字、不记编码、不分类、不分时间段、不设排除应用。
+- **录制开关默认关闭**（配置 `stats.word_freq = false`，窗口标题栏上的开关可切换）；一键清空带确认；数据只存本机 `data/stats/word_freq.tsv`（`次数<TAB>词`，不参与同步）；导出 CSV 到桌面 `清风词频-YYYYMMDD-HHMMSS.csv`（BOM + 排名,词,次数）。
+- **事件驱动**：内存计数，累计 50 次或退出时写盘，无定时器；窗口为快照，不实时刷新；仅 Windows。
+- 窗口 380×545（行高 22，前 50 名，可滚轮滚动，标题栏含「共 N 词」、开关、导出、清空、×）。
+- 新增文件：`wind-store/src/word_freq.rs`（+tests）、`wind-ui-types/src/word_freq.rs`、`wind-ui/src/word_freq_window.rs`（+tests）、`wind-coordinator/src/coordinator/word_freq_ui.rs`（+tests）。
+- 改官方文件：`config.rs` / `config_schema.rs` / `data/config.toml`（`stats.word_freq`）、`command.rs`（`ShowWordFreq`/`HideWordFreq`）、`event.rs`（`WordFreqAction`）、`menu.rs`（`MenuCmd::OpenWordFreq`，菜单 id 138，`to_menu_id`/`from_menu_id` 两处）、`handle_menu.rs`、`coordinator.rs`（字段、`record_commit_ks` 里调用 `record_word_freq`、退出时 flush、事件分发）、`wind-ui/src/manager.rs`、`input_diag_hud.rs`（5 个辅助函数改 `pub(crate)`）、`manager_menu_id_tests.rs`、`wind-store/lib.rs` 与 AGENTS.md。
+- 移植要点：官方若新增 `MenuCmd`，取新的未用 id；官方若改 `StatsConfig` 或 `UiCommand`/`UiEvent` 枚举，同步补我们的变体/字段。
+- **验证**：本机无法编译，靠云端 `ci.ps1 test`；窗口为自绘，首版可能需要 2–3 轮视觉调整。
 
 ---
 

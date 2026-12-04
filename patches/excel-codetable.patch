@@ -1,3 +1,17 @@
+diff --git a/data/config.toml b/data/config.toml
+index f2175e3..934d242 100644
+--- a/data/config.toml
++++ b/data/config.toml
+@@ -1912,6 +1912,9 @@ track_english = true
+ # 「输入法无从知道用户打错了没有」修不掉——打错后退格重打，字符计两遍而耗时只算一遍，
+ # 方向恒为正偏差，故出厂取 < 1 做经验折价。填 >= 1 只会让显示值重新偏离真实手速。
+ speed_factor = 0.85
++# 词频排行（自改版）：记录用清风打过的中文词及次数（明文，只存本机）。默认关闭，
++# 可在托盘菜单「词频排行」窗口的标题栏里开关。
++word_freq = false
+ 
+ [extensions]
+ # 扩展程序总开关。扩展装在用户目录的 extensions/<id>/ 下，开启后由输入法拉起扩展宿主，
 diff --git a/docs/architecture/rime-dict-loading.md b/docs/architecture/rime-dict-loading.md
 index da68811..55ab594 100644
 --- a/docs/architecture/rime-dict-loading.md
@@ -68,6 +82,41 @@ index 607cee1..744cdc6 100644
  ]
  
  [[package]]
+diff --git a/wind_input/crates/wind-config/src/config.rs b/wind_input/crates/wind-config/src/config.rs
+index 7affd2f..292ac00 100644
+--- a/wind_input/crates/wind-config/src/config.rs
++++ b/wind_input/crates/wind-config/src/config.rs
+@@ -6773,6 +6773,10 @@ pub struct StatsConfig {
+     /// 填 ≥ 1 只会让显示值偏离真实手速。暂不进设置页。
+     #[serde(default = "default_speed_factor")]
+     pub speed_factor: f32,
++    /// 词频排行（自改版）：记录用清风打过的中文词及次数。**需要存明文**，故默认关闭；
++    /// 排行窗标题栏的开关直接改这一项。见 `wind_store::word_freq`。
++    #[serde(default)]
++    pub word_freq: bool,
+ }
+ 
+ fn default_speed_factor() -> f32 {
+@@ -6785,6 +6789,7 @@ impl Default for StatsConfig {
+             enabled: true,
+             track_english: true,
+             speed_factor: default_speed_factor(),
++            word_freq: false,
+         }
+     }
+ }
+diff --git a/wind_input/crates/wind-config/src/config_schema.rs b/wind_input/crates/wind-config/src/config_schema.rs
+index 2405b12..9e52afd 100644
+--- a/wind_input/crates/wind-config/src/config_schema.rs
++++ b/wind_input/crates/wind-config/src/config_schema.rs
+@@ -768,6 +768,7 @@ static REGISTRY: &[ConfigField] = &[
+     f("stats.enabled", Bool),
+     f("stats.track_english", Bool),
+     f("stats.speed_factor", Float),
++    f("stats.word_freq", Bool),
+     // -- extensions（扩展程序）--
+     f("extensions.enabled", Bool),
+     f("extensions.list", StructList),
 diff --git a/wind_input/crates/wind-coordinator/src/construct.rs b/wind_input/crates/wind-coordinator/src/construct.rs
 index c7a42e8..18faa26 100644
 --- a/wind_input/crates/wind-coordinator/src/construct.rs
@@ -84,6 +133,529 @@ index c7a42e8..18faa26 100644
          // 闲置清扫（每分钟一拍）：方案常驻策略关着时摘掉 30 分钟没用的方案引擎。
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
+index 56b3d59..18e2f4f 100644
+--- a/wind_input/crates/wind-coordinator/src/coordinator.rs
++++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
+@@ -25,6 +25,7 @@ mod push_config;
+ mod state_writer;
+ mod status_placement;
+ mod window_ctx;
++mod word_freq_ui;
+ pub(crate) use window_ctx::{FocusWindow, ModeScope, entry_window_key, focus_crossed};
+ // 单测不碰真实用户目录（`build_status` 每次都会走到它）。
+ #[cfg(all(target_os = "linux", ext_presenter, not(test)))]
+@@ -1775,6 +1776,12 @@ pub struct Coordinator {
+     pub(crate) candidate_font_sent: Mutex<String>,
+     /// 输入统计采集器（内存聚合 + 后台 flush，与 store 共享 Arc）；None=无持久化/headless。
+     pub(crate) stat_collector: Option<StatCollector>,
++    /// 词频排行（自改版）：词 → 累计次数，只存本机；None = 无用户目录 / headless。
++    pub(crate) word_freq: Option<std::sync::Arc<wind_store::word_freq::WordFreq>>,
++    /// 词频排行窗当前是否打开 / 是否处于清空确认态 / 滚动首行下标（窗口无状态，全在这里）。
++    pub(crate) word_freq_visible: std::sync::atomic::AtomicBool,
++    pub(crate) word_freq_confirm: std::sync::atomic::AtomicBool,
++    pub(crate) word_freq_offset: std::sync::atomic::AtomicUsize,
+     /// 本次按键是否已被具体上屏路径记录统计（AtomicBool，避免与 state 锁冲突致死锁）。
+     pub(crate) stat_recorded: std::sync::atomic::AtomicBool,
+     /// 本次按键命中了会话态动词 `commit_code`，出口处要把它当成一次回车重新分派。
+@@ -2253,6 +2260,9 @@ impl Coordinator {
+         if let Some(sc) = self.stat_collector.as_ref() {
+             sc.flush();
+         }
++        if let Some(wf) = self.word_freq.as_ref() {
++            wf.flush();
++        }
+         if let Some(s) = self.store.as_ref()
+             && let Err(e) = s.flush_user_data()
+         {
+@@ -2598,6 +2608,12 @@ impl Coordinator {
+         let stat_collector = store
+             .clone()
+             .map(|s| StatCollector::new(s, config.stats.speed_factor));
++        // 词频排行：数据文件在统计目录里（该目录整个不参与同步），默认关闭，见 `stats.word_freq`。
++        let word_freq = store.as_ref().map(|s| {
++            std::sync::Arc::new(wind_store::word_freq::WordFreq::open(
++                s.stats_dir().join("word_freq.tsv"),
++            ))
++        });
+         // 启动初始状态：remember_last_state=true 时从 state.toml 恢复上次三态，否则用配置默认。
+         let d = &config.input.default;
+         let (init_chinese, init_full, init_punct) = if d.remember_last_state {
+@@ -2882,6 +2898,10 @@ impl Coordinator {
+             candidate_layout_sent: Mutex::new(candidate_orientation_init),
+             candidate_font_sent: Mutex::new(String::new()),
+             stat_collector,
++            word_freq,
++            word_freq_visible: std::sync::atomic::AtomicBool::new(false),
++            word_freq_confirm: std::sync::atomic::AtomicBool::new(false),
++            word_freq_offset: std::sync::atomic::AtomicUsize::new(0),
+             stat_recorded: std::sync::atomic::AtomicBool::new(false),
+             commit_code_pending: std::sync::atomic::AtomicBool::new(false),
+             commit_code_forced: std::sync::atomic::AtomicBool::new(false),
+@@ -7570,6 +7590,7 @@ impl Coordinator {
+                 doc_fingerprint,
+             } => self.show_tooltip_menu(x, y, candidate, hit, doc_fingerprint),
+             UiEvent::RequestInputDiagMenu { x, y } => self.show_input_diag_menu(x, y),
++            UiEvent::WordFreqAction(a) => self.on_word_freq_action(a),
+             UiEvent::SystemThemeChanged => self.on_system_theme_changed(),
+             UiEvent::CandidateFlipped(v) => self
+                 .candidate_flipped
+@@ -9637,6 +9658,8 @@ impl Coordinator {
+         {
+             log.push((source, text.to_string()));
+         }
++        // 词频排行与每日统计互相独立：统计关了、没有收集器，词频照记（只看自己的开关）。
++        self.record_word_freq(text, source);
+         let collector = match self.stat_collector.as_ref() {
+             Some(c) => c,
+             None => return,
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui.rs b/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui.rs
+new file mode 100644
+index 0000000..79b51f0
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui.rs
+@@ -0,0 +1,218 @@
++//! 词频排行（自改版）：上屏记词、排行窗的数据与动作。
++//!
++//! 数据与规则在 `wind_store::word_freq`（只记全汉字 2–20 字的候选上屏，默认关闭，只存本机）；
++//! 窗口本体在 `wind_ui::word_freq_window`，它**不存任何状态**——滚动位置、清空确认态都在本模块，
++//! 每次整份推 [`WordFreqView`]，点击 / 滚轮作为 [`WordFreqAction`] 事件回来。
++
++use super::*;
++use std::sync::atomic::Ordering::Relaxed;
++use wind_store::word_freq::TOP_N;
++use wind_ui_types::{WORD_FREQ_VISIBLE_ROWS, WordFreqAction, WordFreqView};
++
++/// 导出 CSV 的落点：桌面（`%USERPROFILE%\Desktop`、`$HOME/Desktop`），都没有就退到数据文件所在目录。
++fn export_dir(fallback: &std::path::Path) -> std::path::PathBuf {
++    for var in ["USERPROFILE", "HOME"] {
++        if let Some(home) = std::env::var_os(var) {
++            let d = std::path::PathBuf::from(home).join("Desktop");
++            if d.is_dir() {
++                return d;
++            }
++        }
++    }
++    fallback.to_path_buf()
++}
++
++/// 导出文件名：`清风词频-20261203-172100.csv`。
++fn export_file_name(now: chrono::DateTime<chrono::Local>) -> String {
++    format!("清风词频-{}.csv", now.format("%Y%m%d-%H%M%S"))
++}
++
++/// 按滚动量调整首行下标并钳在合法范围内：`total` 行里一屏 `visible` 行。
++pub(crate) fn scrolled_offset(offset: usize, delta: i32, total: usize, visible: usize) -> usize {
++    let max = total.saturating_sub(visible);
++    let next = if delta >= 0 {
++        offset.saturating_add(delta as usize)
++    } else {
++        offset.saturating_sub(delta.unsigned_abs() as usize)
++    };
++    next.min(max)
++}
++
++impl Coordinator {
++    /// 一次上屏后记词：只认候选选词，开关开着、没暂停学习才记（是否算「词」由存储层判）。
++    pub(crate) fn record_word_freq(&self, text: &str, source: CommitSource) {
++        if source != CommitSource::Candidate {
++            return;
++        }
++        let Some(wf) = self.word_freq.as_ref() else {
++            return;
++        };
++        if !self.rt().config.stats.word_freq || self.learning_suspended() {
++            return;
++        }
++        wf.record(text);
++    }
++
++    /// 菜单「词频排行」：打开窗口，回到第一屏。
++    pub(crate) fn open_word_freq(&self) {
++        self.word_freq_visible.store(true, Relaxed);
++        self.word_freq_confirm.store(false, Relaxed);
++        self.word_freq_offset.store(0, Relaxed);
++        self.push_word_freq_view();
++    }
++
++    /// 组装当前一帧。
++    pub(crate) fn build_word_freq_view(&self) -> WordFreqView {
++        let enabled = self.rt().config.stats.word_freq;
++        let confirm_clear = self.word_freq_confirm.load(Relaxed);
++        let Some(wf) = self.word_freq.as_ref() else {
++            return WordFreqView {
++                enabled,
++                max_count: 1,
++                ..WordFreqView::default()
++            };
++        };
++        let all = wf.top(TOP_N);
++        let offset = scrolled_offset(
++            self.word_freq_offset.load(Relaxed),
++            0,
++            all.len(),
++            WORD_FREQ_VISIBLE_ROWS,
++        );
++        self.word_freq_offset.store(offset, Relaxed);
++        let max_count = all.first().map(|r| r.1).unwrap_or(1).max(1);
++        let rows = all
++            .iter()
++            .enumerate()
++            .skip(offset)
++            .take(WORD_FREQ_VISIBLE_ROWS)
++            .map(|(i, (w, n))| (i + 1, w.clone(), *n))
++            .collect();
++        WordFreqView {
++            enabled,
++            total_words: wf.totals().0,
++            rows,
++            max_count,
++            total_rows: all.len(),
++            offset,
++            confirm_clear,
++        }
++    }
++
++    /// 窗口开着就推一帧。
++    pub(crate) fn push_word_freq_view(&self) {
++        if self.word_freq_visible.load(Relaxed) {
++            let _ = self
++                .ui_tx
++                .send(UiCommand::ShowWordFreq(self.build_word_freq_view()));
++        }
++    }
++
++    /// 窗口上的点击 / 滚轮。
++    pub(crate) fn on_word_freq_action(&self, a: WordFreqAction) {
++        match a {
++            WordFreqAction::ToggleRecord => {
++                let next = !self.rt().config.stats.word_freq;
++                let _ = Config::set_user_value(&["stats", "word_freq"], toml::Value::Boolean(next));
++                self.refresh_config_in_memory(|c| c.stats.word_freq = next);
++                if !next && let Some(wf) = self.word_freq.as_ref() {
++                    wf.flush();
++                }
++                self.push_word_freq_view();
++            }
++            WordFreqAction::Export => self.export_word_freq(),
++            WordFreqAction::AskClear => {
++                self.word_freq_confirm.store(true, Relaxed);
++                self.push_word_freq_view();
++            }
++            WordFreqAction::CancelClear => {
++                self.word_freq_confirm.store(false, Relaxed);
++                self.push_word_freq_view();
++            }
++            WordFreqAction::ConfirmClear => {
++                self.word_freq_confirm.store(false, Relaxed);
++                self.word_freq_offset.store(0, Relaxed);
++                let ok = self
++                    .word_freq
++                    .as_ref()
++                    .map(|wf| wf.clear().is_ok())
++                    .unwrap_or(false);
++                self.push_word_freq_view();
++                if ok {
++                    self.show_toast(
++                        "词频记录已清空",
++                        ToastPosition::BottomCenter,
++                        ToastKind::Success,
++                    );
++                } else {
++                    self.show_toast(
++                        "清空词频记录失败",
++                        ToastPosition::BottomCenter,
++                        ToastKind::Error,
++                    );
++                }
++            }
++            WordFreqAction::Close => {
++                self.word_freq_visible.store(false, Relaxed);
++                self.word_freq_confirm.store(false, Relaxed);
++                let _ = self.ui_tx.send(UiCommand::HideWordFreq);
++                if let Some(wf) = self.word_freq.as_ref() {
++                    wf.flush();
++                }
++            }
++            WordFreqAction::Scroll(delta) => {
++                let total = self
++                    .word_freq
++                    .as_ref()
++                    .map(|wf| wf.totals().0.min(TOP_N))
++                    .unwrap_or(0);
++                let cur = self.word_freq_offset.load(Relaxed);
++                self.word_freq_offset.store(
++                    scrolled_offset(cur, delta, total, WORD_FREQ_VISIBLE_ROWS),
++                    Relaxed,
++                );
++                self.push_word_freq_view();
++            }
++        }
++    }
++
++    /// 把全部词按排行导出成 CSV，放桌面。toast 只报文件名，不带词。
++    fn export_word_freq(&self) {
++        let Some(wf) = self.word_freq.as_ref() else {
++            return;
++        };
++        if wf.totals().0 == 0 {
++            self.show_toast(
++                "还没有词频记录可导出",
++                ToastPosition::BottomCenter,
++                ToastKind::Info,
++            );
++            return;
++        }
++        let dir = export_dir(
++            wf.path()
++                .parent()
++                .unwrap_or_else(|| std::path::Path::new(".")),
++        );
++        let name = export_file_name(chrono::Local::now());
++        match std::fs::write(dir.join(&name), wf.export_csv().as_bytes()) {
++            Ok(()) => self.show_toast(
++                &format!("已导出到 {name}"),
++                ToastPosition::BottomCenter,
++                ToastKind::Success,
++            ),
++            Err(e) => {
++                warn!("导出词频失败：{e}");
++                self.show_toast(
++                    "导出词频失败",
++                    ToastPosition::BottomCenter,
++                    ToastKind::Error,
++                );
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "word_freq_ui_tests.rs"]
++mod tests;
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui_tests.rs
+new file mode 100644
+index 0000000..aefd40f
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui_tests.rs
+@@ -0,0 +1,197 @@
++use super::*;
++
++#[test]
++fn scrolled_offset_clamps_both_ends() {
++    // 50 行里一屏 23 行：最大首行 = 27
++    assert_eq!(scrolled_offset(0, 3, 50, 23), 3);
++    assert_eq!(scrolled_offset(25, 6, 50, 23), 27);
++    assert_eq!(scrolled_offset(2, -6, 50, 23), 0);
++    assert_eq!(scrolled_offset(0, -3, 50, 23), 0);
++    // 不够一屏：永远 0
++    assert_eq!(scrolled_offset(0, 9, 10, 23), 0);
++    assert_eq!(scrolled_offset(5, 0, 10, 23), 0);
++    // delta 极端值不溢出
++    assert_eq!(scrolled_offset(usize::MAX - 1, i32::MAX, 50, 23), 27);
++    assert_eq!(scrolled_offset(0, i32::MIN, 50, 23), 0);
++}
++
++#[test]
++fn export_file_name_has_timestamp() {
++    use chrono::TimeZone;
++    let t = chrono::Local
++        .with_ymd_and_hms(2026, 12, 3, 17, 21, 5)
++        .unwrap();
++    assert_eq!(export_file_name(t), "清风词频-20261203-172105.csv");
++}
++
++fn user_dir(tag: &str) -> std::path::PathBuf {
++    let d = std::env::temp_dir().join(format!("wind_wf_ui_{tag}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&d);
++    d
++}
++
++fn headless(
++    tag: &str,
++    enabled: bool,
++) -> (
++    Coordinator,
++    std::sync::mpsc::Receiver<UiCommand>,
++    std::path::PathBuf,
++) {
++    let user = user_dir(tag);
++    let mut cfg = Config::default();
++    cfg.stats.word_freq = enabled;
++    let (c, rx) = Coordinator::new_headless_with_ui_at(cfg, None, Some(&user));
++    (c, rx, user)
++}
++
++fn last_view(rx: &std::sync::mpsc::Receiver<UiCommand>) -> Option<WordFreqView> {
++    let mut last = None;
++    while let Ok(cmd) = rx.try_recv() {
++        if let UiCommand::ShowWordFreq(v) = cmd {
++            last = Some(v);
++        }
++    }
++    last
++}
++
++#[test]
++fn records_only_candidate_chinese_words_when_enabled() {
++    let (c, _rx, user) = headless("gate", true);
++    c.record_word_freq("清风", CommitSource::Candidate);
++    c.record_word_freq("清风", CommitSource::Candidate);
++    c.record_word_freq("你好", CommitSource::RawInput);
++    c.record_word_freq("你好", CommitSource::Punctuation);
++    c.record_word_freq("JSL", CommitSource::Candidate);
++    c.record_word_freq("好", CommitSource::Candidate);
++    let wf = c.word_freq.as_ref().unwrap();
++    assert_eq!(wf.top(10), vec![("清风".to_string(), 2)]);
++    drop(c);
++    let _ = std::fs::remove_dir_all(&user);
++}
++
++#[test]
++fn records_nothing_when_disabled_or_suspended() {
++    let (c, _rx, user) = headless("off", false);
++    c.record_word_freq("清风", CommitSource::Candidate);
++    assert_eq!(
++        c.word_freq.as_ref().unwrap().totals(),
++        (0, 0),
++        "默认关闭不记录"
++    );
++    drop(c);
++    let _ = std::fs::remove_dir_all(&user);
++
++    let (c, _rx, user) = headless("susp", true);
++    c.learning_suspended
++        .store(true, std::sync::atomic::Ordering::Relaxed);
++    c.record_word_freq("清风", CommitSource::Candidate);
++    assert_eq!(
++        c.word_freq.as_ref().unwrap().totals(),
++        (0, 0),
++        "暂停学习时不记录"
++    );
++    drop(c);
++    let _ = std::fs::remove_dir_all(&user);
++}
++
++#[test]
++fn open_pushes_ranked_view_and_close_hides() {
++    let (c, rx, user) = headless("view", true);
++    for _ in 0..3 {
++        c.record_word_freq("清风", CommitSource::Candidate);
++    }
++    c.record_word_freq("设置", CommitSource::Candidate);
++    c.open_word_freq();
++    let v = last_view(&rx).expect("打开即推一帧");
++    assert!(v.enabled && !v.confirm_clear);
++    assert_eq!(v.total_words, 2);
++    assert_eq!(v.max_count, 3);
++    assert_eq!(
++        v.rows,
++        vec![(1, "清风".to_string(), 3), (2, "设置".to_string(), 1)]
++    );
++    c.on_word_freq_action(WordFreqAction::Close);
++    assert!(matches!(rx.try_recv(), Ok(UiCommand::HideWordFreq)));
++    // 关闭后不再推帧
++    c.on_word_freq_action(WordFreqAction::Scroll(3));
++    assert!(last_view(&rx).is_none());
++    drop(c);
++    let _ = std::fs::remove_dir_all(&user);
++}
++
++#[test]
++fn clear_needs_confirmation_and_can_be_cancelled() {
++    let (c, rx, user) = headless("clear", true);
++    c.record_word_freq("清风", CommitSource::Candidate);
++    c.open_word_freq();
++    let _ = last_view(&rx);
++    c.on_word_freq_action(WordFreqAction::AskClear);
++    let v = last_view(&rx).unwrap();
++    assert!(v.confirm_clear);
++    assert_eq!(v.total_words, 1, "只是进入确认态，不清空");
++    c.on_word_freq_action(WordFreqAction::CancelClear);
++    let v = last_view(&rx).unwrap();
++    assert!(!v.confirm_clear);
++    assert_eq!(v.total_words, 1);
++    c.on_word_freq_action(WordFreqAction::AskClear);
++    c.on_word_freq_action(WordFreqAction::ConfirmClear);
++    let v = last_view(&rx).unwrap();
++    assert!(!v.confirm_clear);
++    assert_eq!(v.total_words, 0);
++    assert!(v.rows.is_empty());
++    drop(c);
++    let _ = std::fs::remove_dir_all(&user);
++}
++
++#[test]
++fn scroll_moves_window_over_the_ranking() {
++    let (c, rx, user) = headless("scroll", true);
++    // 30 个互不相同的两字词，次数递减
++    let han: Vec<char> = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸".chars().collect();
++    let mut n = 0;
++    'outer: for a in &han {
++        for b in &han {
++            if a == b {
++                continue;
++            }
++            let w: String = [*a, *b].iter().collect();
++            for _ in 0..(40 - n) {
++                c.record_word_freq(&w, CommitSource::Candidate);
++            }
++            n += 1;
++            if n == 30 {
++                break 'outer;
++            }
++        }
++    }
++    c.open_word_freq();
++    let v = last_view(&rx).unwrap();
++    assert_eq!(v.total_rows, 30);
++    assert_eq!(v.rows.len(), WORD_FREQ_VISIBLE_ROWS);
++    assert_eq!(v.rows[0].0, 1);
++    c.on_word_freq_action(WordFreqAction::Scroll(3));
++    let v = last_view(&rx).unwrap();
++    assert_eq!(v.offset, 3);
++    assert_eq!(v.rows[0].0, 4);
++    // 滚到底：最多滚到 30 - 23 = 7
++    c.on_word_freq_action(WordFreqAction::Scroll(100));
++    let v = last_view(&rx).unwrap();
++    assert_eq!(v.offset, 7);
++    assert_eq!(v.rows.len(), 23);
++    assert_eq!(v.rows.last().unwrap().0, 30);
++    drop(c);
++    let _ = std::fs::remove_dir_all(&user);
++}
++
++#[test]
++fn flush_before_exit_persists_word_freq() {
++    let (c, _rx, user) = headless("exit", true);
++    c.record_word_freq("清风", CommitSource::Candidate);
++    let path = c.word_freq.as_ref().unwrap().path().to_path_buf();
++    assert!(!path.exists(), "没攒够不写盘");
++    c.flush_user_data_before_exit();
++    assert!(path.exists(), "退出前落盘");
++    drop(c);
++    let _ = std::fs::remove_dir_all(&user);
++}
+diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
+index 5fb511b..ba7088d 100644
+--- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
++++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
+@@ -252,6 +252,7 @@ impl Coordinator {
+             }
+             MenuCmd::RestartService => self.restart_service(),
+             MenuCmd::SyncNow => self.sync_now(),
++            MenuCmd::OpenWordFreq => self.open_word_freq(),
+             MenuCmd::OpenSettings => self.open_settings(None),
+             MenuCmd::OpenDictionary => self.open_dictionary(),
+             MenuCmd::OpenAbout => self.open_settings(Some("about")),
+@@ -1973,6 +1974,7 @@ impl Coordinator {
+             M::submenu("应用独立配置", per_app_children),
+             M::submenu("高级", advanced_children),
+             M::separator(),
++            M::leaf("词频排行", cmd(MenuCmd::OpenWordFreq), true, false),
+             M::leaf("词库管理...", cmd(MenuCmd::OpenDictionary), true, false),
+             M::leaf("设置...", cmd(MenuCmd::OpenSettings), true, false),
+             M::separator(),
 diff --git a/wind_input/crates/wind-coordinator/src/lib.rs b/wind_input/crates/wind-coordinator/src/lib.rs
 index 2aeb60a..c89194d 100644
 --- a/wind_input/crates/wind-coordinator/src/lib.rs
@@ -2523,6 +3095,349 @@ index 0000000..bf8bf36
 +    assert!(m.reload_sheet_schema(&id));
 +    assert_eq!(texts(&m, "aaaa"), ["弋"]);
 +}
+diff --git a/wind_input/crates/wind-store/AGENTS.md b/wind_input/crates/wind-store/AGENTS.md
+index f3b3eb5..b4b340a 100644
+--- a/wind_input/crates/wind-store/AGENTS.md
++++ b/wind_input/crates/wind-store/AGENTS.md
+@@ -34,6 +34,7 @@
+ | `src/freq.rs` | `FreqRecord`；门面委托 `Runtime`；`FreqProfile` 拼音衰减分；legacy `FreqTracker`（无调用方，待移除）；`dec_freq` 只剩迁移读旧表用 |
+ | `src/migration.rs` | 版本迁移框架；当前 `CURRENT_VERSION=1`，全新库直接打版本号 |
+ | `src/stat_collector.rs` / `src/stats.rs` | 每日打字统计：按月 `data/stats/YYYY-MM.toml`，元数据 `data/stats/meta.toml`（缺失 / 坏了由每日数据重算，不归零）；收集器 30 秒写一次 |
++| `src/word_freq.rs` | 词频排行（自改版）：只记全汉字 2–20 字的词，明文，默认关闭；单文件 `data/stats/word_freq.tsv`（统计目录整个不同步），攒 50 次 / 开窗 / 退出才落盘 |
+ | `src/quick_format.rs` / `src/common_chars.rs` / `src/charsets.rs` | 覆盖表：`data/quick_format.toml`、`data/common_chars.yaml`、`data/charsets/<key>.yaml`；备份包里快捷格式仍是 YAML |
+ | `src/completion.rs` | 补全历史（邮箱后缀 / 网址 / 快捷输入）：内存持有、去抖 2 秒落 `data/completion.table.yaml` |
+ | `src/migrate_p4.rs` | 剩余旧表迁成文件（每类目标已存在即跳过），标记 `migrated-p4`；`legacy_put_*` 测试造旧库用 |
+diff --git a/wind_input/crates/wind-store/src/lib.rs b/wind_input/crates/wind-store/src/lib.rs
+index 1ff946c..9f2d1c9 100644
+--- a/wind_input/crates/wind-store/src/lib.rs
++++ b/wind_input/crates/wind-store/src/lib.rs
+@@ -34,6 +34,7 @@ pub mod store_layer;
+ pub mod temp_words;
+ pub mod user_dicts;
+ pub mod user_words;
++pub mod word_freq;
+ pub use wind_userdata::engine::check_schema_id;
+ pub use wind_userdata::issues;
+ pub use wind_userdata::text::banner;
+diff --git a/wind_input/crates/wind-store/src/word_freq.rs b/wind_input/crates/wind-store/src/word_freq.rs
+new file mode 100644
+index 0000000..c6a27a7
+--- /dev/null
++++ b/wind_input/crates/wind-store/src/word_freq.rs
+@@ -0,0 +1,191 @@
++//! 词频排行：统计「用清风输入法打过哪些中文词、各打了几次」。
++//!
++//! ## 边界（与每日统计 [`crate::stats`] 的区别）
++//!
++//! - 每日统计只存数量、不存原文；本模块**必须存明文**，所以默认关闭（`word_freq.enabled`），
++//!   由用户在排行窗里打开。
++//! - 只记整段全是汉字、2 到 20 字的词（见 [`is_countable`]）；单字、标点、英文、数字、网址一概不记，
++//!   也不记编码、时间、类型。
++//! - 只存本机：文件放在统计目录 `<data>/stats/word_freq.tsv`，该目录整个在同步范围之外
++//!   （`wind-sync` 的 `scope.rs` 把 `data/stats/**` 列为 Excluded）。
++//!
++//! ## 落盘：事件驱动，不用定时器
++//!
++//! 记录先累加在内存里；只在三种时机写盘：累计待写次数达到 [`FLUSH_PENDING`]、打开排行窗、
++//! 进程退出（`flush_user_data_before_exit`）。文件格式每行 `次数<TAB>词`，写临时文件后改名替换。
++
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++
++/// 一个词至少几个字（含）：单字不统计。
++pub const MIN_CHARS: usize = 2;
++/// 一个词至多几个字（含）：更长的整句不算「词」。
++pub const MAX_CHARS: usize = 20;
++/// 排行窗最多显示几个词。
++pub const TOP_N: usize = 50;
++/// 攒够多少次待写记录就落盘一次。
++pub const FLUSH_PENDING: u32 = 50;
++/// 不同词条数上限：超过时先丢掉只出现过一次的词，仍满就不再收新词。
++pub const MAX_DISTINCT: usize = 200_000;
++
++/// 一个字符是不是汉字（基本区、扩展 A、扩展 B、兼容汉字）。
++fn is_han(c: char) -> bool {
++    matches!(c,
++        '\u{3400}'..='\u{4DBF}'
++        | '\u{4E00}'..='\u{9FFF}'
++        | '\u{F900}'..='\u{FAFF}'
++        | '\u{20000}'..='\u{2A6DF}')
++}
++
++/// 这段上屏文本算不算一个可统计的中文词：全是汉字，且字数在 [`MIN_CHARS`]..=[`MAX_CHARS`]。
++pub fn is_countable(text: &str) -> bool {
++    let n = text.chars().count();
++    (MIN_CHARS..=MAX_CHARS).contains(&n) && text.chars().all(is_han)
++}
++
++#[derive(Default)]
++struct State {
++    counts: HashMap<String, u64>,
++    /// 自上次落盘以来新增的记录次数。
++    pending: u32,
++}
++
++/// 词频表（内存 + 单个文本文件）。线程安全，随协调器共享。
++pub struct WordFreq {
++    path: PathBuf,
++    state: Mutex<State>,
++}
++
++impl WordFreq {
++    /// 打开（文件不存在 = 空表；坏行跳过）。
++    pub fn open(path: impl Into<PathBuf>) -> Self {
++        let path = path.into();
++        let counts = load(&path);
++        Self {
++            path,
++            state: Mutex::new(State { counts, pending: 0 }),
++        }
++    }
++
++    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
++        self.state.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// 记一次。不是可统计的词就忽略，返回是否真的记了。
++    pub fn record(&self, word: &str) -> bool {
++        if !is_countable(word) {
++            return false;
++        }
++        let mut st = self.lock();
++        if !st.counts.contains_key(word) && st.counts.len() >= MAX_DISTINCT {
++            st.counts.retain(|_, n| *n > 1);
++            if st.counts.len() >= MAX_DISTINCT {
++                return false;
++            }
++        }
++        *st.counts.entry(word.to_string()).or_insert(0) += 1;
++        st.pending += 1;
++        if st.pending >= FLUSH_PENDING {
++            if let Err(e) = write(&self.path, &st.counts) {
++                tracing::warn!("词频落盘失败：{e:#}");
++            } else {
++                st.pending = 0;
++            }
++        }
++        true
++    }
++
++    /// 把内存里还没写的记录落盘（没有待写记录时什么也不做）。
++    pub fn flush(&self) {
++        let mut st = self.lock();
++        if st.pending == 0 {
++            return;
++        }
++        match write(&self.path, &st.counts) {
++            Ok(()) => st.pending = 0,
++            Err(e) => tracing::warn!("词频落盘失败：{e:#}"),
++        }
++    }
++
++    /// 前 `n` 名：次数降序，同次数按词排序（结果稳定）。
++    pub fn top(&self, n: usize) -> Vec<(String, u64)> {
++        let st = self.lock();
++        let mut v: Vec<(String, u64)> = st.counts.iter().map(|(w, c)| (w.clone(), *c)).collect();
++        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
++        v.truncate(n);
++        v
++    }
++
++    /// (不同词数, 累计次数)。
++    pub fn totals(&self) -> (usize, u64) {
++        let st = self.lock();
++        (st.counts.len(), st.counts.values().sum())
++    }
++
++    /// 清空内存与文件。
++    pub fn clear(&self) -> anyhow::Result<()> {
++        let mut st = self.lock();
++        st.counts.clear();
++        st.pending = 0;
++        match std::fs::remove_file(&self.path) {
++            Ok(()) => Ok(()),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
++            Err(e) => Err(e.into()),
++        }
++    }
++
++    /// 全部词按排行导出为 CSV 文本（带 BOM，Excel 直接打开不乱码）。
++    pub fn export_csv(&self) -> String {
++        let all = self.top(usize::MAX);
++        let mut s = String::from("\u{feff}排名,词,次数\r\n");
++        for (i, (w, c)) in all.iter().enumerate() {
++            s.push_str(&format!("{},{},{}\r\n", i + 1, w, c));
++        }
++        s
++    }
++
++    /// 数据文件路径（供提示信息使用）。
++    pub fn path(&self) -> &Path {
++        &self.path
++    }
++}
++
++fn load(path: &Path) -> HashMap<String, u64> {
++    let mut m = HashMap::new();
++    let Ok(text) = std::fs::read_to_string(path) else {
++        return m;
++    };
++    for line in text.lines() {
++        let Some((n, w)) = line.split_once('\t') else {
++            continue;
++        };
++        let Ok(n) = n.trim().parse::<u64>() else {
++            continue;
++        };
++        if n > 0 && is_countable(w) {
++            m.insert(w.to_string(), n);
++        }
++    }
++    m
++}
++
++fn write(path: &Path, counts: &HashMap<String, u64>) -> anyhow::Result<()> {
++    if let Some(dir) = path.parent() {
++        std::fs::create_dir_all(dir)?;
++    }
++    let mut rows: Vec<(&String, &u64)> = counts.iter().collect();
++    rows.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
++    let mut text = String::with_capacity(rows.len() * 16);
++    for (w, n) in rows {
++        text.push_str(&format!("{n}\t{w}\n"));
++    }
++    let tmp = path.with_extension("tsv.tmp");
++    std::fs::write(&tmp, text.as_bytes())?;
++    std::fs::rename(&tmp, path)?;
++    Ok(())
++}
++
++#[cfg(test)]
++#[path = "word_freq_tests.rs"]
++mod tests;
+diff --git a/wind_input/crates/wind-store/src/word_freq_tests.rs b/wind_input/crates/wind-store/src/word_freq_tests.rs
+new file mode 100644
+index 0000000..f20b4bb
+--- /dev/null
++++ b/wind_input/crates/wind-store/src/word_freq_tests.rs
+@@ -0,0 +1,116 @@
++use super::*;
++
++fn tmp(tag: &str) -> PathBuf {
++    let dir = std::env::temp_dir().join(format!(
++        "wind_word_freq_{}_{}_{:?}",
++        tag,
++        std::process::id(),
++        std::thread::current().id()
++    ));
++    let _ = std::fs::remove_dir_all(&dir);
++    dir.join("word_freq.tsv")
++}
++
++#[test]
++fn countable_rules() {
++    assert!(is_countable("清风"));
++    assert!(is_countable("这个输入法真不错"));
++    assert!(!is_countable("好"), "单字不统计");
++    assert!(!is_countable("JSL"), "英文不统计");
++    assert!(!is_countable("清风123"), "夹数字不统计");
++    assert!(!is_countable("你好，"), "带标点不统计");
++    assert!(!is_countable("你 好"), "带空格不统计");
++    assert!(!is_countable(""));
++    assert!(is_countable(&"字".repeat(MAX_CHARS)));
++    assert!(!is_countable(&"字".repeat(MAX_CHARS + 1)), "超长整句不统计");
++}
++
++#[test]
++fn record_counts_and_ranks() {
++    let wf = WordFreq::open(tmp("rank"));
++    for _ in 0..3 {
++        assert!(wf.record("清风"));
++    }
++    assert!(wf.record("这个"));
++    assert!(wf.record("这样"));
++    assert!(wf.record("这样"));
++    assert!(!wf.record("A"));
++    let top = wf.top(10);
++    assert_eq!(top[0], ("清风".to_string(), 3));
++    // 同次数按词排序，结果稳定
++    assert_eq!(top[1].1, 2);
++    assert_eq!(top[2], ("这个".to_string(), 1));
++    assert_eq!(wf.totals(), (3, 6));
++    assert_eq!(wf.top(1).len(), 1);
++}
++
++#[test]
++fn flush_and_reload_roundtrip() {
++    let p = tmp("roundtrip");
++    {
++        let wf = WordFreq::open(&p);
++        wf.record("清风");
++        wf.record("清风");
++        wf.record("设置");
++        assert!(!p.exists(), "没攒够也没 flush 前不写盘");
++        wf.flush();
++        assert!(p.exists());
++    }
++    let wf = WordFreq::open(&p);
++    assert_eq!(
++        wf.top(10),
++        vec![("清风".to_string(), 2), ("设置".to_string(), 1)]
++    );
++}
++
++#[test]
++fn auto_flush_when_pending_reaches_threshold() {
++    let p = tmp("auto");
++    let wf = WordFreq::open(&p);
++    for _ in 0..FLUSH_PENDING {
++        wf.record("清风");
++    }
++    assert!(p.exists(), "攒够 FLUSH_PENDING 次自动落盘");
++    let again = WordFreq::open(&p);
++    assert_eq!(again.top(1)[0].1, FLUSH_PENDING as u64);
++}
++
++#[test]
++fn clear_removes_memory_and_file() {
++    let p = tmp("clear");
++    let wf = WordFreq::open(&p);
++    wf.record("清风");
++    wf.flush();
++    assert!(p.exists());
++    wf.clear().unwrap();
++    assert!(!p.exists());
++    assert_eq!(wf.totals(), (0, 0));
++    wf.clear().unwrap(); // 文件已不存在也不报错
++}
++
++#[test]
++fn load_skips_bad_lines() {
++    let p = tmp("badlines");
++    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
++    std::fs::write(
++        &p,
++        "5\t清风\nabc\t这个\n3\tJSL\n0\t设置\n没有制表符\n2\t注释\n",
++    )
++    .unwrap();
++    let wf = WordFreq::open(&p);
++    assert_eq!(
++        wf.top(10),
++        vec![("清风".to_string(), 5), ("注释".to_string(), 2)]
++    );
++}
++
++#[test]
++fn export_csv_has_bom_header_and_rows() {
++    let wf = WordFreq::open(tmp("csv"));
++    wf.record("清风");
++    wf.record("清风");
++    wf.record("设置");
++    let csv = wf.export_csv();
++    assert!(csv.starts_with('\u{feff}'));
++    assert_eq!(csv, "\u{feff}排名,词,次数\r\n1,清风,2\r\n2,设置,1\r\n");
++}
 diff --git a/wind_input/crates/wind-theme/src/resolve.rs b/wind_input/crates/wind-theme/src/resolve.rs
 index 93668b4..9f1bce3 100644
 --- a/wind_input/crates/wind-theme/src/resolve.rs
@@ -2632,6 +3547,240 @@ index 32058c8..071e0a4 100644
      #[serde(default)]
      pub grip: ViewNode,
      #[serde(default)]
+diff --git a/wind_input/crates/wind-ui-types/src/command.rs b/wind_input/crates/wind-ui-types/src/command.rs
+index 9b9ff82..3018e18 100644
+--- a/wind_input/crates/wind-ui-types/src/command.rs
++++ b/wind_input/crates/wind-ui-types/src/command.rs
+@@ -97,6 +97,10 @@ pub enum UiCommand {
+     /// 走 UI 线程而非协调器直接写剪贴板：文本以实际渲染的行为准（含分区隐藏结果），
+     /// 那份只有 UI 侧有。
+     CopyInputDiagText,
++    /// 显示/更新词频排行窗口（托盘菜单「词频排行」）。窗口无状态，内容由协调器整份推送。
++    ShowWordFreq(crate::word_freq::WordFreqView),
++    /// 隐藏词频排行窗口。
++    HideWordFreq,
+     /// 更新常驻工具栏状态（中英/方案/标点/全半角）
+     UpdateToolbar(ToolbarState),
+     /// 隐藏工具栏
+diff --git a/wind_input/crates/wind-ui-types/src/event.rs b/wind_input/crates/wind-ui-types/src/event.rs
+index 63edefc..c23e31a 100644
+--- a/wind_input/crates/wind-ui-types/src/event.rs
++++ b/wind_input/crates/wind-ui-types/src/event.rs
+@@ -91,6 +91,8 @@ pub enum UiEvent {
+     },
+     /// 输入诊断 HUD 上右键：请求其上下文菜单（复制 / 显示分类 / 停止刷新 / 置顶）。
+     RequestInputDiagMenu { x: i32, y: i32 },
++    /// 词频排行窗口上的点击 / 滚轮（见 [`crate::WordFreqAction`]）。
++    WordFreqAction(crate::word_freq::WordFreqAction),
+     /// 系统「浅色/深色模式」已切换（Win32 `WM_SETTINGCHANGE`/`ImmersiveColorSet`）。
+     /// 协调器仅在 `ui.theme.style = "system"` 时据此重解析主题，其余明暗为用户显式指定。
+     SystemThemeChanged,
+diff --git a/wind_input/crates/wind-ui-types/src/lib.rs b/wind_input/crates/wind-ui-types/src/lib.rs
+index b43bad3..ae546ad 100644
+--- a/wind_input/crates/wind-ui-types/src/lib.rs
++++ b/wind_input/crates/wind-ui-types/src/lib.rs
+@@ -24,6 +24,7 @@ pub mod status_tip;
+ pub mod styled;
+ pub mod toast;
+ pub mod toolbar;
++pub mod word_freq;
+ 
+ pub use candidate::*;
+ pub use command::*;
+@@ -36,3 +37,4 @@ pub use status_tip::*;
+ pub use styled::*;
+ pub use toast::*;
+ pub use toolbar::*;
++pub use word_freq::*;
+diff --git a/wind_input/crates/wind-ui-types/src/menu.rs b/wind_input/crates/wind-ui-types/src/menu.rs
+index 520b42c..dce3888 100644
+--- a/wind_input/crates/wind-ui-types/src/menu.rs
++++ b/wind_input/crates/wind-ui-types/src/menu.rs
+@@ -109,6 +109,8 @@ pub enum MenuCmd {
+     RestartService,
+     /// 立即同步数据（仅数据同步启用时出现在菜单里）
+     SyncNow,
++    /// 打开词频排行窗口（自改版，托盘 / 主菜单入口）
++    OpenWordFreq,
+     /// 打开用户数据目录（配置/词库等用户数据所在目录）
+     OpenConfigDir,
+     /// 打开应用程序目录（exe 所在目录，高级菜单）
+@@ -307,6 +309,7 @@ impl MenuKind {
+                 MenuCmd::TooltipCopyLine => 135,
+                 MenuCmd::TooltipCommitLine => 136,
+                 MenuCmd::SyncNow => 137,
++                MenuCmd::OpenWordFreq => 138,
+                 MenuCmd::IconBadgeStyle(i) => 10000 + i as i32,
+                 MenuCmd::SoftKeyboardPage(i) => 11000 + i as i32,
+                 MenuCmd::InputDiagToggleSection(i) => 8000 + i as i32,
+@@ -383,6 +386,7 @@ impl MenuKind {
+             135 => MenuCmd::TooltipCopyLine,
+             136 => MenuCmd::TooltipCommitLine,
+             137 => MenuCmd::SyncNow,
++            138 => MenuCmd::OpenWordFreq,
+             10000..=10099 => MenuCmd::IconBadgeStyle((id - 10000) as u8),
+             11000..=11999 => MenuCmd::SoftKeyboardPage((id - 11000) as usize),
+             8000..=8999 => MenuCmd::InputDiagToggleSection((id - 8000) as u8),
+diff --git a/wind_input/crates/wind-ui-types/src/word_freq.rs b/wind_input/crates/wind-ui-types/src/word_freq.rs
+new file mode 100644
+index 0000000..c631a94
+--- /dev/null
++++ b/wind_input/crates/wind-ui-types/src/word_freq.rs
+@@ -0,0 +1,45 @@
++//! 词频排行窗口的视图数据与动作（窗口本体在 wind-ui 的 `word_freq_window`，数据在
++//! `wind_store::word_freq`）。
++//!
++//! 窗口本身不持有任何状态：显示什么（含滚动位置、清空确认态）全由协调器每次整份推送，
++//! 鼠标点击 / 滚轮只当事实报给协调器（[`WordFreqAction`]），协调器改完状态再推下一帧。
++
++/// 排行窗一屏显示的行数（窗口高度按它定，协调器按它切片）。
++pub const WORD_FREQ_VISIBLE_ROWS: usize = 23;
++
++/// 一帧词频排行窗口的内容。
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct WordFreqView {
++    /// 记录开关（`stats.word_freq`）当前是否开启。
++    pub enabled: bool,
++    /// 不同词的总数（标题栏「共 N 词」）。
++    pub total_words: usize,
++    /// 当前可见的行：`(名次, 词, 次数)`，名次从 1 起。
++    pub rows: Vec<(usize, String, u64)>,
++    /// 条形图满格对应的次数（全表最大次数，至少 1）。
++    pub max_count: u64,
++    /// 可滚动的总行数与当前首行下标（滚动条用）。
++    pub total_rows: usize,
++    pub offset: usize,
++    /// 标题栏是否处于「清空确认」态（显示「清空全部记录？是 / 否」）。
++    pub confirm_clear: bool,
++}
++
++/// 窗口上的用户动作（UI → 协调器）。
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum WordFreqAction {
++    /// 点「记录」开关。
++    ToggleRecord,
++    /// 点导出图标。
++    Export,
++    /// 点清空图标（进入确认态）。
++    AskClear,
++    /// 确认清空。
++    ConfirmClear,
++    /// 取消清空。
++    CancelClear,
++    /// 点关闭。
++    Close,
++    /// 滚轮：正数 = 向下滚的行数，负数 = 向上。
++    Scroll(i32),
++}
+diff --git a/wind_input/crates/wind-ui/src/input_diag_hud.rs b/wind_input/crates/wind-ui/src/input_diag_hud.rs
+index 15290c9..c106900 100644
+--- a/wind_input/crates/wind-ui/src/input_diag_hud.rs
++++ b/wind_input/crates/wind-ui/src/input_diag_hud.rs
+@@ -161,7 +161,7 @@ impl crate::window::WindowMouse for DragState {
+ }
+ 
+ /// 取鼠标屏幕坐标（失败回退 (0,0)）。
+-fn cursor_screen() -> (i32, i32) {
++pub(crate) fn cursor_screen() -> (i32, i32) {
+     let mut pt = crate::sys::POINT::default();
+     unsafe {
+         let _ = crate::sys::GetCursorPos(&mut pt);
+@@ -170,7 +170,7 @@ fn cursor_screen() -> (i32, i32) {
+ }
+ 
+ /// 取窗口左上角屏幕坐标（失败回退 (0,0)）。
+-fn window_origin(hwnd: crate::sys::HWND) -> (i32, i32) {
++pub(crate) fn window_origin(hwnd: crate::sys::HWND) -> (i32, i32) {
+     let mut r = crate::sys::RECT::default();
+     unsafe {
+         let _ = crate::sys::GetWindowRect(hwnd, &mut r);
+@@ -365,7 +365,7 @@ impl InputDiagHud {
+ }
+ 
+ /// 系统 DPI 缩放因子（仿 status_tip.rs）。
+-fn dpi_scale() -> f32 {
++pub(crate) fn dpi_scale() -> f32 {
+     #[cfg(windows)]
+     {
+         use windows::Win32::Foundation::HWND;
+@@ -385,7 +385,7 @@ fn dpi_scale() -> f32 {
+ 
+ /// 主屏右下角初始坐标 = 屏幕尺寸 − 窗口尺寸 − 边距（边距按 DPI 缩放）。
+ #[cfg_attr(not(windows), allow(unused_variables))]
+-fn initial_bottom_right(w: u32, h: u32, scale: f32) -> (i32, i32) {
++pub(crate) fn initial_bottom_right(w: u32, h: u32, scale: f32) -> (i32, i32) {
+     let margin = (MARGIN as f32 * scale).round() as i32;
+     #[cfg(windows)]
+     {
+@@ -429,7 +429,7 @@ fn rect_visible(
+ 
+ /// 窗口是否"在屏幕内"（拖出屏外判据）：与虚拟屏（多显示器合并区域）可见交集 ≥ 24px。
+ #[cfg_attr(not(windows), allow(unused_variables))]
+-fn window_visible_on_screen(x: i32, y: i32, w: i32, h: i32) -> bool {
++pub(crate) fn window_visible_on_screen(x: i32, y: i32, w: i32, h: i32) -> bool {
+     #[cfg(windows)]
+     {
+         use windows::Win32::UI::WindowsAndMessaging::{
+diff --git a/wind_input/crates/wind-ui/src/lib.rs b/wind_input/crates/wind-ui/src/lib.rs
+index b523ce0..4c82e69 100644
+--- a/wind_input/crates/wind-ui/src/lib.rs
++++ b/wind_input/crates/wind-ui/src/lib.rs
+@@ -30,6 +30,7 @@ pub mod ext_panel;
+ #[cfg(target_os = "macos")]
+ pub mod global_hotkey_macos;
+ pub mod input_diag_hud;
++pub mod word_freq_window;
+ /// macOS 输入源切换（TISSelectInputSource）。对位 Windows 的 DirectSwitchHotkeys 注册表。
+ #[cfg(target_os = "macos")]
+ pub mod input_source_macos;
+diff --git a/wind_input/crates/wind-ui/src/manager.rs b/wind_input/crates/wind-ui/src/manager.rs
+index c397d5c..054e119 100644
+--- a/wind_input/crates/wind-ui/src/manager.rs
++++ b/wind_input/crates/wind-ui/src/manager.rs
+@@ -131,6 +131,8 @@ impl UiManager {
+ 
+         // 输入诊断 HUD（惰性创建：首次 ShowInputDiag 时构造，best-effort）
+         let mut input_diag_hud: Option<crate::input_diag_hud::InputDiagHud> = None;
++        // 词频排行窗口（惰性创建：首次 ShowWordFreq 时构造，best-effort）。
++        let mut word_freq_window: Option<crate::word_freq_window::WordFreqWindow> = None;
+         // 定位调试浮窗（惰性创建，同上）。仅 Windows：组合矩形出自 TSF。
+         #[cfg(windows)]
+         let mut caret_overlay: Option<crate::caret_overlay::CaretOverlay> = None;
+@@ -830,6 +832,22 @@ impl UiManager {
+                             h.hide();
+                         }
+                     }
++                    UiCommand::ShowWordFreq(v) => {
++                        if word_freq_window.is_none() {
++                            match crate::word_freq_window::WordFreqWindow::new(event_tx.clone()) {
++                                Ok(w) => word_freq_window = Some(w),
++                                Err(e) => error!("Failed to create word freq window: {}", e),
++                            }
++                        }
++                        if let Some(w) = word_freq_window.as_mut() {
++                            w.show_or_update(&v);
++                        }
++                    }
++                    UiCommand::HideWordFreq => {
++                        if let Some(w) = word_freq_window.as_mut() {
++                            w.hide();
++                        }
++                    }
+                     UiCommand::CopyInputDiagText => {
+                         if let Some(h) = input_diag_hud.as_ref() {
+                             h.copy_text();
+diff --git a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
+index a9fd82b..71df3ff 100644
+--- a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
++++ b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
+@@ -16,6 +16,7 @@ fn menu_cmd_id_roundtrip() {
+         MenuCmd::ReloadConfig,
+         MenuCmd::RestartService,
+         MenuCmd::SyncNow,
++        MenuCmd::OpenWordFreq,
+         MenuCmd::OpenConfigDir,
+         MenuCmd::OpenAppDir,
+         MenuCmd::OpenLogDir,
 diff --git a/wind_input/crates/wind-ui/src/toolbar.rs b/wind_input/crates/wind-ui/src/toolbar.rs
 index 281b9eb..9e1cc1a 100644
 --- a/wind_input/crates/wind-ui/src/toolbar.rs
@@ -3352,4 +4501,646 @@ index 67a245c..b38697b 100644
 +    assert_eq!(d.font_px(), Toolbar::FONT_PX);
 +    d.font_size = Some(200.0);
 +    assert_eq!(d.font_px(), 48.0);
++}
+diff --git a/wind_input/crates/wind-ui/src/word_freq_window.rs b/wind_input/crates/wind-ui/src/word_freq_window.rs
+new file mode 100644
+index 0000000..ba42bef
+--- /dev/null
++++ b/wind_input/crates/wind-ui/src/word_freq_window.rs
+@@ -0,0 +1,535 @@
++//! 词频排行窗口：非激活置顶浮窗，托盘菜单「词频排行」打开，可拖动标题栏。
++//!
++//! 模式照 [`crate::input_diag_hud`]：`LayeredWindow` + `TextRenderer`，鼠标在 `wnd_proc` 经
++//! [`WindowMouse`] 处理。**窗口自己不存任何内容状态**——滚动位置、清空确认态都在协调器，每次整份
++//! 推 [`WordFreqView`]；点击 / 滚轮只发 [`WordFreqAction`] 事件，协调器改完状态再推下一帧。
++//! 版面全是固定几何（逻辑像素 × DPI 缩放），命中测试是纯函数 [`hit_test`]，可单测。
++
++use crate::text::dwrite::{TextRenderer, TextStyle};
++use crate::window::LayeredWindow;
++use wind_ui_types::{WordFreqAction, WordFreqView};
++
++/// 窗口宽 / 标题栏高 / 行高 / 底边留白 / 最多同时显示的行数（逻辑像素）。
++pub const WIN_W: f32 = 380.0;
++pub const TITLE_H: f32 = 28.0;
++pub const ROW_H: f32 = 22.0;
++const BOTTOM_PAD: f32 = 4.0;
++/// 排行窗一屏最多几行（协调器切片时用）。
++pub const MAX_ROWS: usize = wind_ui_types::WORD_FREQ_VISIBLE_ROWS;
++/// 右侧滚动条占宽。
++const SCROLL_W: f32 = 6.0;
++
++const BG: [u8; 4] = [255, 255, 255, 252];
++const TITLE_BG: [u8; 4] = [243, 243, 243, 255];
++const FG: [u8; 4] = [34, 34, 34, 255];
++const MUTED: [u8; 4] = [136, 143, 152, 255];
++const BAR: [u8; 4] = [219, 230, 251, 255];
++const BAR_TOP: [u8; 4] = [197, 215, 250, 255];
++const BLUE: [u8; 4] = [47, 111, 237, 255];
++const OFF: [u8; 4] = [190, 194, 200, 255];
++const RED: [u8; 4] = [217, 80, 90, 255];
++const ICON: [u8; 4] = [85, 85, 85, 255];
++const WHITE: [u8; 4] = [255, 255, 255, 255];
++const TRACK: [u8; 4] = [240, 241, 243, 255];
++const THUMB: [u8; 4] = [195, 199, 206, 255];
++
++// ── 标题栏控件的水平位置（逻辑像素，相对窗口左边）──
++const SWITCH_X: f32 = 150.0;
++const SWITCH_W: f32 = 28.0;
++const SWITCH_H: f32 = 14.0;
++/// 开关 + 「记录」文字的整块可点区域右端。
++const SWITCH_HIT_R: f32 = 214.0;
++const EXPORT_L: f32 = WIN_W - 88.0;
++const CLEAR_L: f32 = WIN_W - 60.0;
++const CLOSE_L: f32 = WIN_W - 32.0;
++const YES_L: f32 = WIN_W - 124.0;
++const NO_L: f32 = WIN_W - 84.0;
++const CONFIRM_BTN_W: f32 = 34.0;
++
++/// 标题栏 / 行区域的点击落点。
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Hit {
++    /// 控件：发对应动作。
++    Action(WordFreqAction),
++    /// 标题栏空白：开始拖动窗口。
++    Drag,
++}
++
++/// 命中测试。`x`/`y` 为逻辑像素（窗口客户区坐标，已除掉 DPI 缩放）；`confirming` = 标题栏
++/// 处于「清空确认」态。行区域不响应点击（`None`）。
++pub fn hit_test(x: f32, y: f32, confirming: bool) -> Option<Hit> {
++    if !(0.0..TITLE_H).contains(&y) || !(0.0..WIN_W).contains(&x) {
++        return None;
++    }
++    if x >= CLOSE_L {
++        return Some(Hit::Action(WordFreqAction::Close));
++    }
++    if confirming {
++        if (YES_L..YES_L + CONFIRM_BTN_W).contains(&x) {
++            return Some(Hit::Action(WordFreqAction::ConfirmClear));
++        }
++        if (NO_L..NO_L + CONFIRM_BTN_W).contains(&x) {
++            return Some(Hit::Action(WordFreqAction::CancelClear));
++        }
++        return Some(Hit::Drag);
++    }
++    if (CLEAR_L..CLOSE_L).contains(&x) {
++        return Some(Hit::Action(WordFreqAction::AskClear));
++    }
++    if (EXPORT_L..CLEAR_L).contains(&x) {
++        return Some(Hit::Action(WordFreqAction::Export));
++    }
++    if (SWITCH_X..SWITCH_HIT_R).contains(&x) {
++        return Some(Hit::Action(WordFreqAction::ToggleRecord));
++    }
++    Some(Hit::Drag)
++}
++
++/// 窗口总高（逻辑像素）：标题栏 + 至少 1 行（空表时放提示语）+ 底边留白。
++pub fn window_height(rows: usize) -> f32 {
++    TITLE_H + ROW_H * rows.clamp(1, MAX_ROWS) as f32 + BOTTOM_PAD
++}
++
++/// 滚轮量换成滚动行数：一格（120）= 3 行，向下滚（delta < 0）为正。
++pub fn wheel_to_lines(delta: i16) -> i32 {
++    let notches = delta as i32 / 120;
++    let notches = if notches == 0 {
++        (delta as i32).signum()
++    } else {
++        notches
++    };
++    -notches * 3
++}
++
++/// 条形图宽度（逻辑像素）：`count / max` 的比例，最少露出 2px。
++pub fn bar_width(count: u64, max: u64, full: f32) -> f32 {
++    let max = max.max(1);
++    (full * (count.min(max) as f32 / max as f32)).max(2.0)
++}
++
++/// 鼠标处理器状态（与 `wnd_proc` 共享）。
++struct MouseState {
++    hwnd: crate::sys::HWND,
++    scale: f32,
++    confirming: bool,
++    dragging: bool,
++    grab_dx: i32,
++    grab_dy: i32,
++    events: std::sync::mpsc::Sender<crate::manager::UiEvent>,
++}
++
++impl MouseState {
++    fn send(&self, a: WordFreqAction) {
++        let _ = self.events.send(crate::manager::UiEvent::WordFreqAction(a));
++    }
++}
++
++impl crate::window::WindowMouse for MouseState {
++    fn on_message(
++        &mut self,
++        _hwnd: crate::sys::HWND,
++        msg: u32,
++        wparam: crate::sys::WPARAM,
++        lparam: crate::sys::LPARAM,
++    ) -> Option<crate::sys::LRESULT> {
++        use crate::sys::{
++            HWND_TOPMOST, LRESULT, ReleaseCapture, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
++            SetCapture, SetWindowPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
++        };
++        match msg {
++            WM_LBUTTONDOWN => {
++                // lparam 低 / 高 16 位是客户区坐标（有符号）。
++                let cx = (lparam.0 & 0xFFFF) as u16 as i16 as f32 / self.scale;
++                let cy = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / self.scale;
++                match hit_test(cx, cy, self.confirming) {
++                    Some(Hit::Action(a)) => self.send(a),
++                    Some(Hit::Drag) => {
++                        let (mx, my) = crate::input_diag_hud::cursor_screen();
++                        let (wx, wy) = crate::input_diag_hud::window_origin(self.hwnd);
++                        self.grab_dx = mx - wx;
++                        self.grab_dy = my - wy;
++                        self.dragging = true;
++                        unsafe {
++                            SetCapture(self.hwnd);
++                        }
++                    }
++                    None => {}
++                }
++                Some(LRESULT(0))
++            }
++            WM_MOUSEMOVE => {
++                if self.dragging {
++                    let (mx, my) = crate::input_diag_hud::cursor_screen();
++                    unsafe {
++                        let _ = SetWindowPos(
++                            self.hwnd,
++                            HWND_TOPMOST,
++                            mx - self.grab_dx,
++                            my - self.grab_dy,
++                            0,
++                            0,
++                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
++                        );
++                    }
++                    return Some(LRESULT(0));
++                }
++                None
++            }
++            WM_LBUTTONUP => {
++                if self.dragging {
++                    self.dragging = false;
++                    unsafe {
++                        let _ = ReleaseCapture();
++                    }
++                    return Some(LRESULT(0));
++                }
++                None
++            }
++            WM_MOUSEWHEEL => {
++                // 高 16 位为有符号滚动量。
++                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
++                let lines = wheel_to_lines(delta);
++                if lines != 0 {
++                    self.send(WordFreqAction::Scroll(lines));
++                }
++                Some(LRESULT(0))
++            }
++            _ => None,
++        }
++    }
++}
++
++/// 在 `row_y..row_y+row_h`（逻辑像素）这一行里垂直居中画一段字。
++#[allow(clippy::too_many_arguments)]
++fn put(
++    rd: &TextRenderer,
++    s: f32,
++    buf: &mut [u8],
++    bw: u32,
++    bh: u32,
++    x: f32,
++    row_y: f32,
++    row_h: f32,
++    t: &str,
++    px: f32,
++    bold: bool,
++    color: [u8; 4],
++) {
++    let mut st = TextStyle::new(px * s);
++    if bold {
++        st = st.with_weight(700);
++    }
++    let h = rd.measure(t, &st).height;
++    let _ = rd.draw(
++        buf,
++        bw,
++        bh,
++        x * s,
++        (row_y + row_h * 0.5) * s - h * 0.5,
++        t,
++        &st,
++        color,
++    );
++}
++
++/// 一段字的宽度（逻辑像素）。
++fn text_w(rd: &TextRenderer, s: f32, t: &str, px: f32, bold: bool) -> f32 {
++    let mut st = TextStyle::new(px * s);
++    if bold {
++        st = st.with_weight(700);
++    }
++    rd.measure(t, &st).width / s
++}
++
++/// 词频排行窗口。
++pub struct WordFreqWindow {
++    window: LayeredWindow,
++    renderer: TextRenderer,
++    scale: f32,
++    state: std::rc::Rc<std::cell::RefCell<MouseState>>,
++    /// 是否已定位过（之后保持用户拖动的位置，只做钳回屏内）。
++    positioned: bool,
++}
++
++impl WordFreqWindow {
++    pub fn new(events: std::sync::mpsc::Sender<crate::manager::UiEvent>) -> Result<Self, String> {
++        let scale = crate::input_diag_hud::dpi_scale();
++        let window = LayeredWindow::create(None, WIN_W as u32, 200, "WindInputWordFreq")?;
++        let renderer = TextRenderer::new("Microsoft YaHei UI", 13.0 * scale)?;
++        let state = std::rc::Rc::new(std::cell::RefCell::new(MouseState {
++            hwnd: window.hwnd(),
++            scale,
++            confirming: false,
++            dragging: false,
++            grab_dx: 0,
++            grab_dy: 0,
++            events,
++        }));
++        window.register_mouse(state.clone());
++        Ok(Self {
++            window,
++            renderer,
++            scale,
++            state,
++            positioned: false,
++        })
++    }
++
++    /// 渲染一帧并显示 / 更新窗口。
++    pub fn show_or_update(&mut self, v: &WordFreqView) {
++        let s = self.scale;
++        self.state.borrow_mut().confirming = v.confirm_clear;
++        let rows = v.rows.len().clamp(1, MAX_ROWS);
++        let w = (WIN_W * s).round() as u32;
++        let h = (window_height(rows) * s).round() as u32;
++        self.window.resize(w, h);
++        let rd = &self.renderer;
++        let buf: &mut [u8] = self.window.buffer_mut();
++        buf.fill(0);
++        let (bw, bh) = (w, h);
++        let r = |buf: &mut [u8], x: f32, y: f32, ww: f32, hh: f32, c: [u8; 4], rad: f32| {
++            crate::view::fill_rounded(buf, bw, bh, x * s, y * s, ww * s, hh * s, c, rad * s);
++        };
++        // 底板 + 标题栏
++        r(buf, 0.0, 0.0, WIN_W, window_height(rows), BG, 6.0);
++        r(buf, 0.0, 0.0, WIN_W, TITLE_H, TITLE_BG, 6.0);
++        r(buf, 0.0, 12.0, WIN_W, TITLE_H - 12.0, TITLE_BG, 0.0);
++
++        put(
++            rd,
++            s,
++            buf,
++            bw,
++            bh,
++            10.0,
++            0.0,
++            TITLE_H,
++            "词频排行",
++            13.0,
++            false,
++            FG,
++        );
++        let total = format!("共 {} 词", v.total_words);
++        put(
++            rd, s, buf, bw, bh, 66.0, 0.0, TITLE_H, &total, 11.0, false, MUTED,
++        );
++
++        if v.confirm_clear {
++            put(
++                rd,
++                s,
++                buf,
++                bw,
++                bh,
++                SWITCH_X,
++                0.0,
++                TITLE_H,
++                "清空全部记录？",
++                11.0,
++                true,
++                RED,
++            );
++            r(buf, YES_L, 5.0, CONFIRM_BTN_W, 18.0, RED, 4.0);
++            r(
++                buf,
++                NO_L,
++                5.0,
++                CONFIRM_BTN_W,
++                18.0,
++                [226, 228, 232, 255],
++                4.0,
++            );
++            put(
++                rd,
++                s,
++                buf,
++                bw,
++                bh,
++                YES_L + 11.0,
++                0.0,
++                TITLE_H,
++                "是",
++                11.0,
++                false,
++                WHITE,
++            );
++            put(
++                rd,
++                s,
++                buf,
++                bw,
++                bh,
++                NO_L + 11.0,
++                0.0,
++                TITLE_H,
++                "否",
++                11.0,
++                false,
++                FG,
++            );
++        } else {
++            // 记录开关
++            let sy = (TITLE_H - SWITCH_H) * 0.5;
++            r(
++                buf,
++                SWITCH_X,
++                sy,
++                SWITCH_W,
++                SWITCH_H,
++                if v.enabled { BLUE } else { OFF },
++                SWITCH_H * 0.5,
++            );
++            let kx = if v.enabled {
++                SWITCH_X + SWITCH_W - 12.0
++            } else {
++                SWITCH_X + 2.0
++            };
++            r(buf, kx, sy + 2.0, 10.0, 10.0, WHITE, 5.0);
++            put(
++                rd,
++                s,
++                buf,
++                bw,
++                bh,
++                SWITCH_X + SWITCH_W + 6.0,
++                0.0,
++                TITLE_H,
++                "记录",
++                11.0,
++                false,
++                if v.enabled { BLUE } else { MUTED },
++            );
++            // 导出图标：向下箭头 + 托盘
++            let cx = EXPORT_L + 14.0;
++            r(buf, cx - 1.0, 8.0, 2.0, 8.0, ICON, 0.0);
++            for (i, ww) in [9.0_f32, 7.0, 5.0, 3.0].iter().enumerate() {
++                r(
++                    buf,
++                    cx - ww * 0.5,
++                    14.0 + i as f32 * 1.5,
++                    *ww,
++                    1.5,
++                    ICON,
++                    0.0,
++                );
++            }
++            r(buf, cx - 6.0, 20.0, 12.0, 1.5, ICON, 0.0);
++            r(buf, cx - 6.0, 16.5, 1.5, 5.0, ICON, 0.0);
++            r(buf, cx + 4.5, 16.5, 1.5, 5.0, ICON, 0.0);
++            // 清空图标：垃圾桶
++            let tx = CLEAR_L + 14.0;
++            r(buf, tx - 6.0, 9.0, 12.0, 1.5, RED, 0.0);
++            r(buf, tx - 2.0, 7.5, 4.0, 1.5, RED, 0.0);
++            r(buf, tx - 5.0, 11.0, 1.5, 10.0, RED, 0.0);
++            r(buf, tx + 3.5, 11.0, 1.5, 10.0, RED, 0.0);
++            r(buf, tx - 5.0, 20.5, 10.0, 1.5, RED, 0.0);
++        }
++        // 关闭 ×
++        put(
++            rd,
++            s,
++            buf,
++            bw,
++            bh,
++            CLOSE_L + 9.0,
++            0.0,
++            TITLE_H,
++            "×",
++            16.0,
++            false,
++            ICON,
++        );
++
++        // 行
++        if v.rows.is_empty() {
++            let hint = if v.enabled {
++                "还没有记录，用清风打几个词再来看"
++            } else {
++                "记录已关闭，打开上方「记录」开关后开始统计"
++            };
++            put(
++                rd, s, buf, bw, bh, 14.0, TITLE_H, ROW_H, hint, 11.0, false, MUTED,
++            );
++        }
++        let full = WIN_W - 16.0 - SCROLL_W;
++        for (i, (rank, word, n)) in v.rows.iter().take(MAX_ROWS).enumerate() {
++            let y = TITLE_H + i as f32 * ROW_H;
++            let bwid = bar_width(*n, v.max_count, full);
++            r(
++                buf,
++                8.0,
++                y + 1.0,
++                bwid,
++                ROW_H - 2.0,
++                if *rank <= 3 { BAR_TOP } else { BAR },
++                0.0,
++            );
++            let top = *rank <= 3;
++            put(
++                rd,
++                s,
++                buf,
++                bw,
++                bh,
++                14.0,
++                y,
++                ROW_H,
++                &rank.to_string(),
++                11.0,
++                false,
++                MUTED,
++            );
++            put(rd, s, buf, bw, bh, 36.0, y, ROW_H, word, 12.0, top, FG);
++            let ns = n.to_string();
++            let nw = text_w(rd, s, &ns, 12.0, true);
++            put(
++                rd,
++                s,
++                buf,
++                bw,
++                bh,
++                WIN_W - 14.0 - SCROLL_W - nw,
++                y,
++                ROW_H,
++                &ns,
++                12.0,
++                true,
++                FG,
++            );
++        }
++        // 滚动条（总行数超过一屏才画）
++        if v.total_rows > rows {
++            let track_h = ROW_H * rows as f32;
++            let x = WIN_W - SCROLL_W + 1.0;
++            r(buf, x, TITLE_H, 3.0, track_h, TRACK, 1.5);
++            let thumb_h = (track_h * rows as f32 / v.total_rows as f32).max(12.0);
++            let max_off = (v.total_rows - rows).max(1) as f32;
++            let ty = TITLE_H
++                + (track_h - thumb_h) * (v.offset.min(v.total_rows - rows) as f32 / max_off);
++            r(buf, x, ty, 3.0, thumb_h, THUMB, 1.5);
++        }
++        if let Err(e) = self.window.update() {
++            tracing::warn!("WordFreqWindow update failed: {}", e);
++        }
++        let (cx, cy) = crate::input_diag_hud::window_origin(self.window.hwnd());
++        let pos = if !self.positioned
++            || !crate::input_diag_hud::window_visible_on_screen(cx, cy, w as i32, h as i32)
++        {
++            crate::input_diag_hud::initial_bottom_right(w, h, s)
++        } else {
++            crate::sys::clamp_to_work_area(cx, cy, w, h)
++        };
++        self.positioned = true;
++        self.window
++            .show_z(pos.0, pos.1, crate::window::ShowZOrder::Topmost);
++    }
++
++    pub fn hide(&mut self) {
++        self.state.borrow_mut().dragging = false;
++        self.window.hide();
++    }
++}
++
++#[cfg(test)]
++#[path = "word_freq_window_tests.rs"]
++mod tests;
+diff --git a/wind_input/crates/wind-ui/src/word_freq_window_tests.rs b/wind_input/crates/wind-ui/src/word_freq_window_tests.rs
+new file mode 100644
+index 0000000..4c7045a
+--- /dev/null
++++ b/wind_input/crates/wind-ui/src/word_freq_window_tests.rs
+@@ -0,0 +1,95 @@
++use super::*;
++use wind_ui_types::WordFreqAction as A;
++
++#[test]
++fn hit_test_title_controls() {
++    let y = 14.0;
++    assert_eq!(
++        hit_test(WIN_W - 10.0, y, false),
++        Some(Hit::Action(A::Close))
++    );
++    assert_eq!(
++        hit_test(CLEAR_L + 5.0, y, false),
++        Some(Hit::Action(A::AskClear))
++    );
++    assert_eq!(
++        hit_test(EXPORT_L + 5.0, y, false),
++        Some(Hit::Action(A::Export))
++    );
++    assert_eq!(
++        hit_test(SWITCH_X + 5.0, y, false),
++        Some(Hit::Action(A::ToggleRecord))
++    );
++    // 「记录」文字也算开关
++    assert_eq!(
++        hit_test(SWITCH_HIT_R - 2.0, y, false),
++        Some(Hit::Action(A::ToggleRecord))
++    );
++    // 标题文字 / 空白处 = 拖动
++    assert_eq!(hit_test(20.0, y, false), Some(Hit::Drag));
++    assert_eq!(hit_test(SWITCH_HIT_R + 4.0, y, false), Some(Hit::Drag));
++}
++
++#[test]
++fn hit_test_rows_and_outside_do_nothing() {
++    assert_eq!(hit_test(100.0, TITLE_H + 5.0, false), None);
++    assert_eq!(hit_test(100.0, -1.0, false), None);
++    assert_eq!(hit_test(-1.0, 10.0, false), None);
++    assert_eq!(hit_test(WIN_W + 1.0, 10.0, false), None);
++}
++
++#[test]
++fn hit_test_confirm_state_replaces_icons() {
++    let y = 14.0;
++    assert_eq!(
++        hit_test(YES_L + 3.0, y, true),
++        Some(Hit::Action(A::ConfirmClear))
++    );
++    assert_eq!(
++        hit_test(NO_L + 3.0, y, true),
++        Some(Hit::Action(A::CancelClear))
++    );
++    // 确认态下原来的导出 / 清空位置不再触发动作，也不会误点到「是」
++    assert_eq!(hit_test(SWITCH_X + 5.0, y, true), Some(Hit::Drag));
++    // 关闭始终可用
++    assert_eq!(hit_test(WIN_W - 10.0, y, true), Some(Hit::Action(A::Close)));
++    // 「是」「否」不与关闭区重叠
++    assert!(NO_L + CONFIRM_BTN_W <= CLOSE_L);
++}
++
++#[test]
++fn control_zones_do_not_overlap() {
++    assert!(SWITCH_HIT_R <= EXPORT_L);
++    assert!(EXPORT_L < CLEAR_L && CLEAR_L < CLOSE_L && CLOSE_L < WIN_W);
++    assert!(YES_L + CONFIRM_BTN_W <= NO_L);
++}
++
++#[test]
++fn height_clamps_rows() {
++    assert_eq!(window_height(0), TITLE_H + ROW_H + BOTTOM_PAD);
++    assert_eq!(window_height(5), TITLE_H + ROW_H * 5.0 + BOTTOM_PAD);
++    assert_eq!(
++        window_height(1000),
++        TITLE_H + ROW_H * MAX_ROWS as f32 + BOTTOM_PAD
++    );
++}
++
++#[test]
++fn wheel_converts_to_lines_down_positive() {
++    assert_eq!(wheel_to_lines(-120), 3);
++    assert_eq!(wheel_to_lines(120), -3);
++    assert_eq!(wheel_to_lines(-240), 6);
++    // 高精度触摸板的小量也至少滚一格
++    assert_eq!(wheel_to_lines(-30), 3);
++    assert_eq!(wheel_to_lines(0), 0);
++}
++
++#[test]
++fn bar_width_is_proportional_with_floor() {
++    assert_eq!(bar_width(48, 48, 300.0), 300.0);
++    assert_eq!(bar_width(24, 48, 300.0), 150.0);
++    assert_eq!(bar_width(1, 1000, 300.0), 2.0);
++    // max 为 0 / count 超过 max 都不越界
++    assert_eq!(bar_width(5, 0, 300.0), 300.0);
++    assert_eq!(bar_width(99, 10, 300.0), 300.0);
 +}

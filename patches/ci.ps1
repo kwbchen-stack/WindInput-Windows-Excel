@@ -27,6 +27,11 @@ if ($Step -eq 'test') {
     # 经典状态条（王码界面）：主题开关解析 + 状态条排布 / 画法（含原有工具栏测试）
     Run 'cargo test -p wind-theme --lib toolbar'
     Run 'cargo test -p wind-ui --lib toolbar'
+    # 词频排行：存储 / 窗口命中检测 / 菜单 id 往返 / 协调器逻辑
+    Run 'cargo test -p wind-store word_freq'
+    Run 'cargo test -p wind-ui --lib word_freq'
+    Run 'cargo test -p wind-ui --lib menu_id_tests'
+    Run 'cargo test -p wind-coordinator --lib word_freq'
     exit 0
 }
 
