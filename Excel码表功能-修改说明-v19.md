@@ -1,9 +1,21 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v18
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v19
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v19 变更（2026-12-04：移植到官方 v0.136.0）
+
+**基线**：官方 v0.135.0 → **v0.136.0**。功能不变（含 v18 词频排行），补丁在新源码上只有 2 处需手工合并：
+
+- `wind-engine/src/manager.rs`：官方把 `ensure_loaded` 里读配置的写法改成 `self.codetable_base()` / `self.mix_base()`（不再直接锁 `codetable` / `mix`）。`build_engine_now` 同步改用这两个函数；`ensure_loaded` 仍只调用 `build_engine_now`。
+- `data/config.toml`：官方改写了 `[stats]` 里 `speed_factor` 的注释，`word_freq = false` 仍加在该节末尾（`speed_factor` 之后）。
+- 其余文件自动套上；`wind-ui/src/lib.rs` 里 `pub mod word_freq_window;` 经 rustfmt 归位。菜单 id 138 在新版仍未被占用（官方用到 137）；`PARSE_SEMANTICS_VERSION` 官方仍为 6，我们仍为 7。
+
+**验证**：见本版云端构建结果（`ci.ps1 test` 与 `wind_input.exe` 编译）。王码经典界面 v11 无需改动。
 
 ---
 

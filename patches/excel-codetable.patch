@@ -1,19 +1,19 @@
 diff --git a/data/config.toml b/data/config.toml
-index f2175e3..934d242 100644
+index 76a9da2..ded37f1 100644
 --- a/data/config.toml
 +++ b/data/config.toml
-@@ -1912,6 +1912,9 @@ track_english = true
- # 「输入法无从知道用户打错了没有」修不掉——打错后退格重打，字符计两遍而耗时只算一遍，
- # 方向恒为正偏差，故出厂取 < 1 做经验折价。填 >= 1 只会让显示值重新偏离真实手速。
+@@ -1752,6 +1752,9 @@ track_english = true
+ # 打字速度的修正系数，只作用于速度展示，不影响任何字数统计。
+ # 打错后退格重打会让字符计两遍而耗时只算一遍，速度恒偏高，所以默认取小于 1 做折价；填 1 或更大会让显示值偏离真实手速。
  speed_factor = 0.85
 +# 词频排行（自改版）：记录用清风打过的中文词及次数（明文，只存本机）。默认关闭，
 +# 可在托盘菜单「词频排行」窗口的标题栏里开关。
 +word_freq = false
  
+ # 扩展程序。扩展装在用户目录的 extensions/<id>/ 下，由输入法拉起扩展宿主，扩展不能影响上屏结果。
  [extensions]
- # 扩展程序总开关。扩展装在用户目录的 extensions/<id>/ 下，开启后由输入法拉起扩展宿主，
 diff --git a/docs/architecture/rime-dict-loading.md b/docs/architecture/rime-dict-loading.md
-index da68811..55ab594 100644
+index 327b4b2..5cfc76c 100644
 --- a/docs/architecture/rime-dict-loading.md
 +++ b/docs/architecture/rime-dict-loading.md
 @@ -287,6 +287,24 @@ DictManager（每方案一个）→ CompositeDict
@@ -42,7 +42,7 @@ index da68811..55ab594 100644
  优先于安装目录（`data/schemas/`）。
  
 diff --git a/docs/architecture/user-override.md b/docs/architecture/user-override.md
-index d790e80..94cc165 100644
+index bf6d6d3..acf5929 100644
 --- a/docs/architecture/user-override.md
 +++ b/docs/architecture/user-override.md
 @@ -81,7 +81,7 @@
@@ -83,7 +83,7 @@ index 607cee1..744cdc6 100644
  
  [[package]]
 diff --git a/wind_input/crates/wind-config/src/config.rs b/wind_input/crates/wind-config/src/config.rs
-index 7affd2f..292ac00 100644
+index eb04c50..119ed57 100644
 --- a/wind_input/crates/wind-config/src/config.rs
 +++ b/wind_input/crates/wind-config/src/config.rs
 @@ -6773,6 +6773,10 @@ pub struct StatsConfig {
@@ -106,10 +106,10 @@ index 7affd2f..292ac00 100644
      }
  }
 diff --git a/wind_input/crates/wind-config/src/config_schema.rs b/wind_input/crates/wind-config/src/config_schema.rs
-index 2405b12..9e52afd 100644
+index 9371aea..219abcb 100644
 --- a/wind_input/crates/wind-config/src/config_schema.rs
 +++ b/wind_input/crates/wind-config/src/config_schema.rs
-@@ -768,6 +768,7 @@ static REGISTRY: &[ConfigField] = &[
+@@ -771,6 +771,7 @@ static REGISTRY: &[ConfigField] = &[
      f("stats.enabled", Bool),
      f("stats.track_english", Bool),
      f("stats.speed_factor", Float),
@@ -118,7 +118,7 @@ index 2405b12..9e52afd 100644
      f("extensions.enabled", Bool),
      f("extensions.list", StructList),
 diff --git a/wind_input/crates/wind-coordinator/src/construct.rs b/wind_input/crates/wind-coordinator/src/construct.rs
-index c7a42e8..18faa26 100644
+index b93d3fe..e457495 100644
 --- a/wind_input/crates/wind-coordinator/src/construct.rs
 +++ b/wind_input/crates/wind-coordinator/src/construct.rs
 @@ -227,6 +227,11 @@ impl Coordinator {
@@ -134,7 +134,7 @@ index c7a42e8..18faa26 100644
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
-index 56b3d59..18e2f4f 100644
+index 42a03d6..7dcfca7 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
 @@ -25,6 +25,7 @@ mod push_config;
@@ -145,7 +145,7 @@ index 56b3d59..18e2f4f 100644
  pub(crate) use window_ctx::{FocusWindow, ModeScope, entry_window_key, focus_crossed};
  // 单测不碰真实用户目录（`build_status` 每次都会走到它）。
  #[cfg(all(target_os = "linux", ext_presenter, not(test)))]
-@@ -1775,6 +1776,12 @@ pub struct Coordinator {
+@@ -1789,6 +1790,12 @@ pub struct Coordinator {
      pub(crate) candidate_font_sent: Mutex<String>,
      /// 输入统计采集器（内存聚合 + 后台 flush，与 store 共享 Arc）；None=无持久化/headless。
      pub(crate) stat_collector: Option<StatCollector>,
@@ -158,7 +158,7 @@ index 56b3d59..18e2f4f 100644
      /// 本次按键是否已被具体上屏路径记录统计（AtomicBool，避免与 state 锁冲突致死锁）。
      pub(crate) stat_recorded: std::sync::atomic::AtomicBool,
      /// 本次按键命中了会话态动词 `commit_code`，出口处要把它当成一次回车重新分派。
-@@ -2253,6 +2260,9 @@ impl Coordinator {
+@@ -2267,6 +2274,9 @@ impl Coordinator {
          if let Some(sc) = self.stat_collector.as_ref() {
              sc.flush();
          }
@@ -168,7 +168,7 @@ index 56b3d59..18e2f4f 100644
          if let Some(s) = self.store.as_ref()
              && let Err(e) = s.flush_user_data()
          {
-@@ -2598,6 +2608,12 @@ impl Coordinator {
+@@ -2612,6 +2622,12 @@ impl Coordinator {
          let stat_collector = store
              .clone()
              .map(|s| StatCollector::new(s, config.stats.speed_factor));
@@ -181,7 +181,7 @@ index 56b3d59..18e2f4f 100644
          // 启动初始状态：remember_last_state=true 时从 state.toml 恢复上次三态，否则用配置默认。
          let d = &config.input.default;
          let (init_chinese, init_full, init_punct) = if d.remember_last_state {
-@@ -2882,6 +2898,10 @@ impl Coordinator {
+@@ -2896,6 +2912,10 @@ impl Coordinator {
              candidate_layout_sent: Mutex::new(candidate_orientation_init),
              candidate_font_sent: Mutex::new(String::new()),
              stat_collector,
@@ -192,7 +192,7 @@ index 56b3d59..18e2f4f 100644
              stat_recorded: std::sync::atomic::AtomicBool::new(false),
              commit_code_pending: std::sync::atomic::AtomicBool::new(false),
              commit_code_forced: std::sync::atomic::AtomicBool::new(false),
-@@ -7570,6 +7590,7 @@ impl Coordinator {
+@@ -7621,6 +7641,7 @@ impl Coordinator {
                  doc_fingerprint,
              } => self.show_tooltip_menu(x, y, candidate, hit, doc_fingerprint),
              UiEvent::RequestInputDiagMenu { x, y } => self.show_input_diag_menu(x, y),
@@ -200,7 +200,7 @@ index 56b3d59..18e2f4f 100644
              UiEvent::SystemThemeChanged => self.on_system_theme_changed(),
              UiEvent::CandidateFlipped(v) => self
                  .candidate_flipped
-@@ -9637,6 +9658,8 @@ impl Coordinator {
+@@ -9688,6 +9709,8 @@ impl Coordinator {
          {
              log.push((source, text.to_string()));
          }
@@ -637,7 +637,7 @@ index 0000000..332fbaf
 +    let _ = std::fs::remove_dir_all(&user);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 5fb511b..ba7088d 100644
+index 4687140..d4059a2 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
 @@ -252,6 +252,7 @@ impl Coordinator {
@@ -2446,10 +2446,10 @@ index bc402c4..6cf1444 100644
  pub mod user_assoc;
  
 diff --git a/wind_input/crates/wind-engine/src/manager.rs b/wind_input/crates/wind-engine/src/manager.rs
-index 87d6356..46be74b 100644
+index 71dfc77..13ed8e0 100644
 --- a/wind_input/crates/wind-engine/src/manager.rs
 +++ b/wind_input/crates/wind-engine/src/manager.rs
-@@ -2553,6 +2553,165 @@ impl EngineManager {
+@@ -2555,6 +2555,165 @@ impl EngineManager {
          self.ensure_loaded(schema_id)
      }
  
@@ -2615,7 +2615,7 @@ index 87d6356..46be74b 100644
      /// 已加载就把「最后使用」记成当前淘汰时钟并返回 true；未加载返回 false。
      ///
      /// 记录与查表在同一把 `engines` 锁下（淘汰也持这把锁读「最后使用」再摘），故不会出现
-@@ -2894,6 +3053,81 @@ impl EngineManager {
+@@ -2896,6 +3055,77 @@ impl EngineManager {
          }
      }
  
@@ -2625,12 +2625,8 @@ index 87d6356..46be74b 100644
 +    /// 两处必须用同一套参数构建，否则「自动重载后的引擎」与「正常加载的引擎」会悄悄不一样。
 +    /// 调用方须**先**记下 `engines_gen` 再调本函数（读到的配置不会比代次旧）。
 +    fn build_engine_now(&self, schema_id: &str) -> Option<Box<dyn Engine>> {
-+        let codetable_cfg = self
-+            .codetable
-+            .lock()
-+            .unwrap_or_else(|e| e.into_inner())
-+            .clone();
-+        let mix_cfg = self.mix.lock().unwrap_or_else(|e| e.into_inner()).clone();
++        let codetable_cfg = self.codetable_base();
++        let mix_cfg = self.mix_base();
 +        let pinyin_cfg = self
 +            .pinyin
 +            .lock()
@@ -2697,16 +2693,12 @@ index 87d6356..46be74b 100644
      /// 取引擎的公共入口：已加载就记一笔「用过」（闲置淘汰的判据），否则构建。
      ///
      /// 取引擎的路径（`engine_for` / `convert_with*` / `enumerate_with` / …）都先过这里，
-@@ -2918,68 +3152,9 @@ impl EngineManager {
+@@ -2920,64 +3150,9 @@ impl EngineManager {
              }
              // 先记代次、后读配置：读到的配置不会比代次旧。
              let generation = self.engines_gen.load(std::sync::atomic::Ordering::Acquire);
--            let codetable_cfg = self
--                .codetable
--                .lock()
--                .unwrap_or_else(|e| e.into_inner())
--                .clone();
--            let mix_cfg = self.mix.lock().unwrap_or_else(|e| e.into_inner()).clone();
+-            let codetable_cfg = self.codetable_base();
+-            let mix_cfg = self.mix_base();
 -            let pinyin_cfg = self
 -                .pinyin
 -                .lock()
@@ -3439,7 +3431,7 @@ index 0000000..f20b4bb
 +    assert_eq!(csv, "\u{feff}排名,词,次数\r\n1,清风,2\r\n2,设置,1\r\n");
 +}
 diff --git a/wind_input/crates/wind-theme/src/resolve.rs b/wind_input/crates/wind-theme/src/resolve.rs
-index 93668b4..9f1bce3 100644
+index 26c83ac..3415fb6 100644
 --- a/wind_input/crates/wind-theme/src/resolve.rs
 +++ b/wind_input/crates/wind-theme/src/resolve.rs
 @@ -651,6 +651,10 @@ fn resolve_views(v: &Views, palette: &HashMap<String, Rgba>, is_dark: bool) -> R
@@ -3454,7 +3446,7 @@ index 93668b4..9f1bce3 100644
  
      rv
 diff --git a/wind_input/crates/wind-theme/src/resolve_tests.rs b/wind_input/crates/wind-theme/src/resolve_tests.rs
-index 59f7f1c..2948457 100644
+index f7b286d..9ef53e5 100644
 --- a/wind_input/crates/wind-theme/src/resolve_tests.rs
 +++ b/wind_input/crates/wind-theme/src/resolve_tests.rs
 @@ -545,6 +545,49 @@ border = { color = \"#888888\" }
@@ -3722,17 +3714,17 @@ index 15290c9..c106900 100644
      {
          use windows::Win32::UI::WindowsAndMessaging::{
 diff --git a/wind_input/crates/wind-ui/src/lib.rs b/wind_input/crates/wind-ui/src/lib.rs
-index b523ce0..4c82e69 100644
+index b523ce0..3d76a64 100644
 --- a/wind_input/crates/wind-ui/src/lib.rs
 +++ b/wind_input/crates/wind-ui/src/lib.rs
-@@ -30,6 +30,7 @@ pub mod ext_panel;
+@@ -60,6 +60,7 @@ pub mod soft_keyboard;
+ /// macOS 软键盘面板的主线程宿主（AppKit 只能在主线程碰，forwarder 是工作线程）。
  #[cfg(target_os = "macos")]
- pub mod global_hotkey_macos;
- pub mod input_diag_hud;
+ pub mod softkeyboard_host_macos;
 +pub mod word_freq_window;
- /// macOS 输入源切换（TISSelectInputSource）。对位 Windows 的 DirectSwitchHotkeys 注册表。
- #[cfg(target_os = "macos")]
- pub mod input_source_macos;
+ use wind_scene::span_runs;
+ // 渲染的平台无关部分已迁入 wind-scene，原路径再导出（`view` 另有本 crate 的 mpsc 辅助，见该模块）。
+ pub use wind_scene::{image_cache, skin, skin_anim, theme_assets};
 diff --git a/wind_input/crates/wind-ui/src/manager.rs b/wind_input/crates/wind-ui/src/manager.rs
 index c397d5c..054e119 100644
 --- a/wind_input/crates/wind-ui/src/manager.rs
