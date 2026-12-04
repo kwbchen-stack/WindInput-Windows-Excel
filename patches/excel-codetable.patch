@@ -435,7 +435,7 @@ index 0000000..79b51f0
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui_tests.rs
 new file mode 100644
-index 0000000..aefd40f
+index 0000000..332fbaf
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui_tests.rs
 @@ -0,0 +1,197 @@
@@ -475,7 +475,7 @@ index 0000000..aefd40f
 +    tag: &str,
 +    enabled: bool,
 +) -> (
-+    Coordinator,
++    std::sync::Arc<Coordinator>,
 +    std::sync::mpsc::Receiver<UiCommand>,
 +    std::path::PathBuf,
 +) {
