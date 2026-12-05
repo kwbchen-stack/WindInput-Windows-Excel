@@ -23,7 +23,8 @@
 **文件改动**：新增 `wind-coordinator/src/coordinator/sheet_word.rs`（+tests）；`wind-dict/src/sheet_source.rs`（`PENDING_WORDS_FILE`、`parse_pending_words`、`pending_to_rime_text`）与 `codetable.rs::read_source`（待加词转 rime 文本，文件不存在按空处理）；`wind-engine/src/manager.rs`（`sheet_dict_sources` 纳入待加词，`sheet_caches_fresh` 只核对表格）；`wind-config`（`keys.add_sheet_word`、schema、热键编译、测试）；`coordinator.rs`（`dispatch_hotkey` 加 `add_sheet_word` 臂）；`data/config.toml`。
 **已知局限**：靠合成 Ctrl+C 取词，少数不支持复制的程序取不到；原剪贴板为空或非文本时，选中的词会留在剪贴板里；只支持码表方案、Windows。
 **移植要点**：官方若调整 `dispatch_hotkey`、`word_codes_in` / `encode_word` 签名或 `sheet_dict_sources`，同步修改；热键走 `keys.add_sheet_word` 标量字段，不经 `key_actions`。
-**验证**：见本版云端构建结果（`ci.ps1 test` 新增 `wind-config`、`wind-coordinator sheet_word`）。VBA 宏无法在云端测试，以用户 Excel 实测为准。
+**测试与官方守门清单**：`ci.ps1 test` 新增整套 `cargo test -p wind-config`（首次跑出官方「资源层枚举点」守门测试 `resource_layer_gates` 的清单需 +1，`manager.rs` 的 `join("schemas")` 13 → 14，补丁已改并登记说明）、`wind-coordinator sheet_word`。
+**验证**：见本版云端构建结果。VBA 宏无法在云端测试，以用户 Excel 实测为准。
 
 ---
 
