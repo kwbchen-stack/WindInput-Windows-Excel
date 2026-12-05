@@ -1,8 +1,8 @@
 diff --git a/data/config.toml b/data/config.toml
-index 76a9da2..1c7605e 100644
+index 76a9da2..62b7e4e 100644
 --- a/data/config.toml
 +++ b/data/config.toml
-@@ -1170,6 +1170,11 @@ toggle_t2s = "none"
+@@ -1170,6 +1170,13 @@ toggle_t2s = "none"
  activate_ime = "ctrl+shift+["
  # 截屏的快捷键。
  take_screenshot = "ctrl+shift+f11"
@@ -11,10 +11,12 @@ index 76a9da2..1c7605e 100644
 +add_sheet_word = "ctrl+alt+i"
 +# 上面这个热键的开关（自改版），也可在右键菜单「快捷加词热键」里打勾切换。
 +add_sheet_word_enabled = true
++# 右键菜单「黄行调序工具」打开的程序（自改版）。留空 = 主码表文件夹下的「主码表-待加词\黄行调序工具.exe」。
++sheet_tool_path = ""
  # 软键盘面板的开关键，清空表示不绑（面板仍可从工具栏与主菜单打开）。
  # 默认绑定写在这里而不是 key_actions：key_actions 逐键深合并，本文件里的条目用户在设置页
  # 删掉后每次加载都会被合并回来；本字段是普通标量，清空即禁用。
-@@ -1752,6 +1757,9 @@ track_english = true
+@@ -1752,6 +1759,9 @@ track_english = true
  # 打字速度的修正系数，只作用于速度展示，不影响任何字数统计。
  # 打错后退格重打会让字符计两遍而耗时只算一遍，速度恒偏高，所以默认取小于 1 做折价；填 1 或更大会让显示值偏离真实手速。
  speed_factor = 0.85
@@ -95,7 +97,7 @@ index 607cee1..744cdc6 100644
  
  [[package]]
 diff --git a/wind_input/crates/wind-config/src/config.rs b/wind_input/crates/wind-config/src/config.rs
-index eb04c50..59ff339 100644
+index eb04c50..f3b5894 100644
 --- a/wind_input/crates/wind-config/src/config.rs
 +++ b/wind_input/crates/wind-config/src/config.rs
 @@ -1497,6 +1497,9 @@ impl BoundAction {
@@ -108,7 +110,7 @@ index eb04c50..59ff339 100644
      ];
  
      /// 该动作是否只能绑无字符键（修饰键）。
-@@ -4980,6 +4983,13 @@ pub struct KeysConfig {
+@@ -4980,6 +4983,16 @@ pub struct KeysConfig {
      pub quick_input_select: String,
      #[serde(default = "default_take_screenshot")]
      pub take_screenshot: String,
@@ -119,10 +121,13 @@ index eb04c50..59ff339 100644
 +    /// 快捷加词热键开关（自改版，右键菜单打勾项）。与组合键分开存，关掉再开不丢自定义组合。
 +    #[serde(default = "default_true_add_sheet_word")]
 +    pub add_sheet_word_enabled: bool,
++    /// 「黄行调序工具」程序的完整路径（自改版）。留空 = 主码表所在文件夹下的默认位置。
++    #[serde(default)]
++    pub sheet_tool_path: String,
      /// 软键盘面板开关热键。
      ///
      /// 默认绑定住在本字段而不是 [`Self::key_actions`]：那张表四层深合并表达不了删除，写在 L2 的
-@@ -5099,6 +5109,22 @@ fn default_toggle_t2s() -> String {
+@@ -5099,6 +5112,22 @@ fn default_toggle_t2s() -> String {
  fn default_take_screenshot() -> String {
      "ctrl+shift+f11".to_string()
  }
@@ -145,16 +150,17 @@ index eb04c50..59ff339 100644
  fn default_softkeyboard() -> String {
      "ctrl+shift+k".to_string()
  }
-@@ -5277,6 +5303,8 @@ impl Default for KeysConfig {
+@@ -5277,6 +5306,9 @@ impl Default for KeysConfig {
              delete_candidate: default_delete_candidate(),
              quick_input_select: default_quick_input_select(),
              take_screenshot: default_take_screenshot(),
 +            add_sheet_word: default_add_sheet_word(),
 +            add_sheet_word_enabled: default_true_add_sheet_word(),
++            sheet_tool_path: String::new(),
              softkeyboard: default_softkeyboard(),
              global_hotkeys: Vec::new(),
              legacy_schema_hotkeys: HashMap::new(),
-@@ -6773,6 +6801,10 @@ pub struct StatsConfig {
+@@ -6773,6 +6805,10 @@ pub struct StatsConfig {
      /// 填 ≥ 1 只会让显示值偏离真实手速。暂不进设置页。
      #[serde(default = "default_speed_factor")]
      pub speed_factor: f32,
@@ -165,7 +171,7 @@ index eb04c50..59ff339 100644
  }
  
  fn default_speed_factor() -> f32 {
-@@ -6785,6 +6817,7 @@ impl Default for StatsConfig {
+@@ -6785,6 +6821,7 @@ impl Default for StatsConfig {
              enabled: true,
              track_english: true,
              speed_factor: default_speed_factor(),
@@ -186,19 +192,20 @@ index 4eb3653..de272bf 100644
          ("toggle_punct", true),
          ("toggle_s2t", true),
 diff --git a/wind_input/crates/wind-config/src/config_schema.rs b/wind_input/crates/wind-config/src/config_schema.rs
-index 9371aea..7fbe929 100644
+index 9371aea..1d3915f 100644
 --- a/wind_input/crates/wind-config/src/config_schema.rs
 +++ b/wind_input/crates/wind-config/src/config_schema.rs
-@@ -599,6 +599,8 @@ static REGISTRY: &[ConfigField] = &[
+@@ -599,6 +599,9 @@ static REGISTRY: &[ConfigField] = &[
      f("keys.delete_candidate", Str),
      f("keys.quick_input_select", Str),
      f("keys.take_screenshot", Str),
 +    f("keys.add_sheet_word", Str),
 +    f("keys.add_sheet_word_enabled", Bool),
++    f("keys.sheet_tool_path", Str),
      f("keys.softkeyboard", Str),
      f("keys.global_hotkeys", StrList),
      // `keys.schema_hotkeys` 已废弃、不登记：改写进 key_actions（`switch_schema:<id>`），无兼容
-@@ -771,6 +773,7 @@ static REGISTRY: &[ConfigField] = &[
+@@ -771,6 +774,7 @@ static REGISTRY: &[ConfigField] = &[
      f("stats.enabled", Bool),
      f("stats.track_english", Bool),
      f("stats.speed_factor", Float),
@@ -446,10 +453,10 @@ index 42a03d6..3ff075f 100644
              None => return,
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
-index 0000000..ea19c48
+index 0000000..e1eaa05
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,475 @@
 +//! 快捷加词到 Excel 码表（自改版）：在任意程序里选中文字按 `Ctrl+Alt+I`（系统全局热键），词记进 Excel 旁边的「待加词.txt」。
 +//!
 +//! 为什么不直接改 Excel：码表文件很大，每次打开都很慢，而且 Excel 开着时文件被占用。
@@ -517,6 +524,35 @@ index 0000000..ea19c48
 +        .find(|p| is_sheet_path(p))
 +        .and_then(|p| p.parent())
 +        .map(|d| d.join(PENDING_WORDS_FILE))
++}
++
++/// 「黄行调序工具」相对主码表所在文件夹的默认位置。
++const SORT_TOOL_DIR: &str = "主码表-待加词";
++const SORT_TOOL_EXE: &str = "黄行调序工具.exe";
++
++/// 当前方案的主码表：它的第一个表格词库。
++pub(crate) fn main_sheet_from_sources(
++    sources: &[(String, std::path::PathBuf)],
++    schema: &str,
++) -> Option<std::path::PathBuf> {
++    sources
++        .iter()
++        .find(|(id, p)| id == schema && is_sheet_path(p))
++        .map(|(_, p)| p.clone())
++}
++
++/// 调序工具的路径：配置里写了就用配置的（容忍首尾引号），否则取主码表旁的默认位置。
++pub(crate) fn sort_tool_path(
++    configured: &str,
++    main_sheet: Option<&std::path::Path>,
++) -> Option<std::path::PathBuf> {
++    let configured = configured.trim().trim_matches('"').trim();
++    if !configured.is_empty() {
++        return Some(std::path::PathBuf::from(configured));
++    }
++    main_sheet
++        .and_then(|p| p.parent())
++        .map(|d| d.join(SORT_TOOL_DIR).join(SORT_TOOL_EXE))
 +}
 +
 +/// 追加一行 `编码<Tab>词`。文件不存在就新建；已有内容末尾没换行先补一个。
@@ -731,6 +767,50 @@ index 0000000..ea19c48
 +        }
 +    }
 +
++    fn main_sheet_path(&self) -> Option<std::path::PathBuf> {
++        let schema = self.engine_mgr.active_schema_id();
++        main_sheet_from_sources(&self.engine_mgr.sheet_dict_sources(), &schema)
++    }
++
++    /// 菜单「打开主码表」：用系统默认程序打开。
++    pub(crate) fn open_main_sheet(&self) {
++        let Some(path) = self.main_sheet_path() else {
++            self.toast_sheet_word("当前方案没有 Excel 码表", ToastKind::Error);
++            return;
++        };
++        if !path.is_file() {
++            self.toast_sheet_word(&format!("找不到：{}", path.display()), ToastKind::Error);
++            return;
++        }
++        // explorer 只认反斜杠。
++        let arg = path.to_string_lossy().replace('/', "\\");
++        if let Err(e) = std::process::Command::new("explorer.exe").arg(arg).spawn() {
++            warn!("sheet-word: 打开主码表失败: {e}");
++            self.toast_sheet_word(&format!("打开主码表失败：{e}"), ToastKind::Error);
++        }
++    }
++
++    /// 菜单「黄行调序工具」：启动用户自备的调序程序，运行目录设为它所在的文件夹。
++    pub(crate) fn open_sheet_sort_tool(&self) {
++        let configured = self.rt().config.keys.sheet_tool_path.clone();
++        let Some(path) = sort_tool_path(&configured, self.main_sheet_path().as_deref()) else {
++            self.toast_sheet_word("当前方案没有 Excel 码表", ToastKind::Error);
++            return;
++        };
++        if !path.is_file() {
++            self.toast_sheet_word(&format!("找不到：{}", path.display()), ToastKind::Error);
++            return;
++        }
++        let mut command = std::process::Command::new(&path);
++        if let Some(dir) = path.parent() {
++            command.current_dir(dir);
++        }
++        if let Err(e) = command.spawn() {
++            warn!("sheet-word: 启动调序工具失败: {e}");
++            self.toast_sheet_word(&format!("启动调序工具失败：{e}"), ToastKind::Error);
++        }
++    }
++
 +    fn toast_sheet_word(&self, text: &str, kind: ToastKind) {
 +        self.show_toast(text, ToastPosition::BottomCenter, kind);
 +    }
@@ -854,10 +934,10 @@ index 0000000..ea19c48
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs
 new file mode 100644
-index 0000000..c331bd5
+index 0000000..86a9652
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,164 @@
 +use super::*;
 +use std::path::PathBuf;
 +
@@ -997,6 +1077,30 @@ index 0000000..c331bd5
 +        many.toast_text(),
 +        ("已加入 1 个，已存在 0 个，失败 1 个".to_string(), false)
 +    );
++}
++
++#[test]
++fn sort_tool_path_defaults_next_to_main_sheet_and_can_be_overridden() {
++    let sources = vec![
++        ("wubi86".to_string(), PathBuf::from("C:/表/待加词.txt")),
++        ("wubi86".to_string(), PathBuf::from("C:/表/主.xlsx")),
++    ];
++    let main = main_sheet_from_sources(&sources, "wubi86").unwrap();
++    assert_eq!(main, PathBuf::from("C:/表/主.xlsx"));
++    assert_eq!(main_sheet_from_sources(&sources, "pinyin"), None);
++    assert_eq!(
++        sort_tool_path("  ", Some(&main)),
++        Some(
++            PathBuf::from("C:/表")
++                .join("主码表-待加词")
++                .join("黄行调序工具.exe")
++        )
++    );
++    assert_eq!(
++        sort_tool_path("\"D:/工具/a.exe\"", None),
++        Some(PathBuf::from("D:/工具/a.exe"))
++    );
++    assert_eq!(sort_tool_path("", None), None);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs
 new file mode 100644
@@ -1875,10 +1979,10 @@ index 0000000..332fbaf
 +    let _ = std::fs::remove_dir_all(&user);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..5675013 100644
+index 4687140..d37834f 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-@@ -252,6 +252,10 @@ impl Coordinator {
+@@ -252,6 +252,12 @@ impl Coordinator {
              }
              MenuCmd::RestartService => self.restart_service(),
              MenuCmd::SyncNow => self.sync_now(),
@@ -1886,10 +1990,12 @@ index 4687140..5675013 100644
 +            MenuCmd::QuickAddWord => self.open_sheet_word_window(),
 +            MenuCmd::OpenPendingWords => self.open_pending_words(),
 +            MenuCmd::ToggleSheetWordHotkey => self.toggle_sheet_word_hotkey(),
++            MenuCmd::OpenMainSheet => self.open_main_sheet(),
++            MenuCmd::OpenSheetSortTool => self.open_sheet_sort_tool(),
              MenuCmd::OpenSettings => self.open_settings(None),
              MenuCmd::OpenDictionary => self.open_dictionary(),
              MenuCmd::OpenAbout => self.open_settings(Some("about")),
-@@ -1973,6 +1977,26 @@ impl Coordinator {
+@@ -1973,6 +1979,28 @@ impl Coordinator {
              M::submenu("应用独立配置", per_app_children),
              M::submenu("高级", advanced_children),
              M::separator(),
@@ -1912,6 +2018,8 @@ index 4687140..5675013 100644
 +            },
 +            M::leaf("快捷加词...", cmd(MenuCmd::QuickAddWord), true, false),
 +            M::leaf("打开待加词", cmd(MenuCmd::OpenPendingWords), true, false),
++            M::leaf("打开主码表", cmd(MenuCmd::OpenMainSheet), true, false),
++            M::leaf("黄行调序工具", cmd(MenuCmd::OpenSheetSortTool), true, false),
 +            M::leaf("词频排行", cmd(MenuCmd::OpenWordFreq), true, false),
              M::leaf("词库管理...", cmd(MenuCmd::OpenDictionary), true, false),
              M::leaf("设置...", cmd(MenuCmd::OpenSettings), true, false),
@@ -4939,10 +5047,10 @@ index b43bad3..ae546ad 100644
  pub use toolbar::*;
 +pub use word_freq::*;
 diff --git a/wind_input/crates/wind-ui-types/src/menu.rs b/wind_input/crates/wind-ui-types/src/menu.rs
-index 520b42c..5f546b4 100644
+index 520b42c..b6fcbe7 100644
 --- a/wind_input/crates/wind-ui-types/src/menu.rs
 +++ b/wind_input/crates/wind-ui-types/src/menu.rs
-@@ -109,6 +109,14 @@ pub enum MenuCmd {
+@@ -109,6 +109,18 @@ pub enum MenuCmd {
      RestartService,
      /// 立即同步数据（仅数据同步启用时出现在菜单里）
      SyncNow,
@@ -4954,10 +5062,14 @@ index 520b42c..5f546b4 100644
 +    OpenPendingWords,
 +    /// 快捷加词热键开关（自改版）。
 +    ToggleSheetWordHotkey,
++    /// 打开主码表（自改版）。
++    OpenMainSheet,
++    /// 打开黄行调序工具（自改版）。
++    OpenSheetSortTool,
      /// 打开用户数据目录（配置/词库等用户数据所在目录）
      OpenConfigDir,
      /// 打开应用程序目录（exe 所在目录，高级菜单）
-@@ -307,6 +315,10 @@ impl MenuKind {
+@@ -307,6 +319,12 @@ impl MenuKind {
                  MenuCmd::TooltipCopyLine => 135,
                  MenuCmd::TooltipCommitLine => 136,
                  MenuCmd::SyncNow => 137,
@@ -4965,10 +5077,12 @@ index 520b42c..5f546b4 100644
 +                MenuCmd::QuickAddWord => 139,
 +                MenuCmd::OpenPendingWords => 140,
 +                MenuCmd::ToggleSheetWordHotkey => 141,
++                MenuCmd::OpenMainSheet => 142,
++                MenuCmd::OpenSheetSortTool => 143,
                  MenuCmd::IconBadgeStyle(i) => 10000 + i as i32,
                  MenuCmd::SoftKeyboardPage(i) => 11000 + i as i32,
                  MenuCmd::InputDiagToggleSection(i) => 8000 + i as i32,
-@@ -383,6 +395,10 @@ impl MenuKind {
+@@ -383,6 +401,12 @@ impl MenuKind {
              135 => MenuCmd::TooltipCopyLine,
              136 => MenuCmd::TooltipCommitLine,
              137 => MenuCmd::SyncNow,
@@ -4976,6 +5090,8 @@ index 520b42c..5f546b4 100644
 +            139 => MenuCmd::QuickAddWord,
 +            140 => MenuCmd::OpenPendingWords,
 +            141 => MenuCmd::ToggleSheetWordHotkey,
++            142 => MenuCmd::OpenMainSheet,
++            143 => MenuCmd::OpenSheetSortTool,
              10000..=10099 => MenuCmd::IconBadgeStyle((id - 10000) as u8),
              11000..=11999 => MenuCmd::SoftKeyboardPage((id - 11000) as usize),
              8000..=8999 => MenuCmd::InputDiagToggleSection((id - 8000) as u8),
@@ -5128,10 +5244,10 @@ index c397d5c..054e119 100644
                          if let Some(h) = input_diag_hud.as_ref() {
                              h.copy_text();
 diff --git a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-index a9fd82b..adb682c 100644
+index a9fd82b..1e0d8e2 100644
 --- a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
 +++ b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-@@ -16,6 +16,10 @@ fn menu_cmd_id_roundtrip() {
+@@ -16,6 +16,12 @@ fn menu_cmd_id_roundtrip() {
          MenuCmd::ReloadConfig,
          MenuCmd::RestartService,
          MenuCmd::SyncNow,
@@ -5139,6 +5255,8 @@ index a9fd82b..adb682c 100644
 +        MenuCmd::QuickAddWord,
 +        MenuCmd::OpenPendingWords,
 +        MenuCmd::ToggleSheetWordHotkey,
++        MenuCmd::OpenMainSheet,
++        MenuCmd::OpenSheetSortTool,
          MenuCmd::OpenConfigDir,
          MenuCmd::OpenAppDir,
          MenuCmd::OpenLogDir,
