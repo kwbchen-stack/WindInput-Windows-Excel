@@ -382,10 +382,10 @@ index 42a03d6..882cb38 100644
              None => return,
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
-index 0000000..233ff14
+index 0000000..21610f5
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,410 @@
 +//! 快捷加词到 Excel 码表（自改版）：选中文字按 `Ctrl+Alt+I`，词记进 Excel 旁边的「待加词.txt」。
 +//!
 +//! 为什么不直接改 Excel：码表文件很大，每次打开都很慢，而且 Excel 开着时文件被占用。
@@ -401,6 +401,11 @@ index 0000000..233ff14
 +
 +use super::*;
 +use wind_dict::sheet_source::{PENDING_WORDS_FILE, is_pending_words_path, is_sheet_path};
++
++/// 「快捷加词」编辑框窗口（原生 Win32 控件）。
++#[cfg(windows)]
++#[path = "sheet_word_window.rs"]
++mod window;
 +
 +/// 选中文字的字数范围。上限同加词界面（默认五笔 86 词组公式的上界）。
 +const MIN_CHARS: usize = 2;
@@ -490,7 +495,145 @@ index 0000000..233ff14
 +    f.write_all(line.as_bytes())
 +}
 +
++/// 把编辑框里的整段文字拆成词：换行、空白、中英文逗号和分号、顿号都算分隔；
++/// 同一批里重复的只留第一个。是否合格（全汉字、字数）由 [`clean_selection`] 逐个判断。
++pub(crate) fn split_words(raw: &str) -> Vec<String> {
++    let mut seen = std::collections::HashSet::new();
++    raw.split(|c: char| {
++        c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '；' | '\u{feff}')
++    })
++    .filter(|w| !w.is_empty() && seen.insert(*w))
++    .map(str::to_string)
++    .collect()
++}
++
++/// 一批加词的结果。
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub(crate) struct SheetBatch {
++    /// (词, 编码)
++    pub added: Vec<(String, String)>,
++    /// (词, 编码)
++    pub exists: Vec<(String, String)>,
++    /// (词, 原因)
++    pub failed: Vec<(String, String)>,
++    /// 已写进文件但词库没重载成功。
++    pub reload_failed: bool,
++}
++
++impl SheetBatch {
++    /// 确认后留在编辑框里的内容：只有失败的词，每行一个。
++    pub(crate) fn remaining_text(&self) -> String {
++        let words: Vec<&str> = self.failed.iter().map(|(w, _)| w.as_str()).collect();
++        words.join("\r\n")
++    }
++
++    /// 窗口里显示的结果：先一行汇总，再逐词列出（失败的排在前面）。
++    pub(crate) fn report(&self) -> String {
++        let mut lines = vec![format!(
++            "已加入 {} 个，已存在 {} 个，失败 {} 个",
++            self.added.len(),
++            self.exists.len(),
++            self.failed.len()
++        )];
++        if self.reload_failed {
++            lines.push("已写入待加词，但词库重新读取失败，重启服务后生效".to_string());
++        }
++        for (w, why) in &self.failed {
++            lines.push(format!("失败：{w}（{why}）"));
++        }
++        for (w, code) in &self.added {
++            lines.push(format!("已加入：{w}  {code}"));
++        }
++        for (w, code) in &self.exists {
++            lines.push(format!("已存在：{w}  {code}"));
++        }
++        lines.join("\r\n")
++    }
++}
++
 +impl Coordinator {
++    /// 一批词：逐个校验、取码、查重，合格的写进待加词文件，最后**只重建一次**词库。
++    /// 会阻塞（建索引、重建词库为秒级），只能在后台线程调用。
++    pub(crate) fn add_sheet_words(&self, words: &[String]) -> SheetBatch {
++        let mut batch = SheetBatch::default();
++        let schema = self.engine_mgr.active_schema_id();
++        let path = if self.engine_mgr.schema_engine_type(&schema).as_deref() != Some("codetable") {
++            Err("当前方案不是码表方案")
++        } else {
++            pending_path_from_sources(&self.engine_mgr.sheet_dict_sources(), &schema)
++                .ok_or("当前方案没有 Excel 码表")
++        };
++        let path = match path {
++            Ok(p) => p,
++            Err(why) => {
++                batch.failed = words.iter().map(|w| (w.clone(), why.to_string())).collect();
++                return batch;
++            }
++        };
++        // 上一次加词重建词库后反查索引会被清掉；这里是用户主动操作，直接等它建好。
++        self.engine_mgr.prewarm_reverse_index(&schema);
++        for raw in words {
++            let checked = clean_selection(raw).and_then(|word| {
++                let code = self
++                    .engine_mgr
++                    .encode_word(&schema, &word)
++                    .map_err(|e| e.to_string())?;
++                let codes = self
++                    .engine_mgr
++                    .word_codes_in(&schema, &word)
++                    .ok_or("词库索引没建好，请稍后再试")?;
++                Ok::<_, String>((word, codes.split('/').any(|c| c == code), code))
++            });
++            match checked {
++                Err(why) => batch.failed.push((raw.clone(), why)),
++                Ok((word, true, code)) => batch.exists.push((word, code)),
++                Ok((word, false, code)) => match append_pending(&path, &code, &word) {
++                    Ok(()) => batch.added.push((word, code)),
++                    Err(e) => {
++                        // 日志不带词本身（隐私约定）。
++                        warn!("sheet-word: 写待加词文件失败: {e}");
++                        batch.failed.push((word, format!("写待加词文件失败：{e}")));
++                    }
++                },
++            }
++        }
++        if !batch.added.is_empty() {
++            batch.reload_failed = !self.engine_mgr.reload_sheet_schema(&schema);
++            // 顺手把索引建回来，紧接着按 Ctrl+Alt+I 时不用再等。
++            self.engine_mgr.prewarm_reverse_index(&schema);
++        }
++        batch
++    }
++
++    /// 菜单「快捷加词」：打开编辑框窗口（已打开就切到前面）。
++    pub(crate) fn open_sheet_word_window(&self) {
++        #[cfg(windows)]
++        if let Some(weak) = self.self_weak.get().cloned() {
++            window::show(weak);
++        }
++        #[cfg(not(windows))]
++        self.toast_sheet_word("快捷加词目前只支持 Windows", ToastKind::Error);
++    }
++
++    /// 菜单「打开待加词」：用记事本打开待加词文件，没有就先建一个空的。
++    pub(crate) fn open_pending_words(&self) {
++        let schema = self.engine_mgr.active_schema_id();
++        let Some(path) = pending_path_from_sources(&self.engine_mgr.sheet_dict_sources(), &schema)
++        else {
++            self.toast_sheet_word("当前方案没有 Excel 码表", ToastKind::Error);
++            return;
++        };
++        let opened = std::fs::OpenOptions::new()
++            .append(true)
++            .create(true)
++            .open(&path)
++            .and_then(|_| std::process::Command::new("notepad.exe").arg(&path).spawn());
++        if let Err(e) = opened {
++            warn!("sheet-word: 打开待加词文件失败: {e}");
++            self.toast_sheet_word(&format!("打开待加词失败：{e}"), ToastKind::Error);
++        }
++    }
++
 +    /// 对一个已校验的词走完「取码 → 查重 → 写待加词 → 重建词库」。会阻塞（重建词库约 1 秒内），
 +    /// 只能在后台线程调用。
 +    pub(crate) fn add_sheet_word(&self, word: &str) -> SheetWordOutcome {
@@ -655,10 +798,10 @@ index 0000000..233ff14
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs
 new file mode 100644
-index 0000000..ec5f095
+index 0000000..cce06a5
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,120 @@
 +use super::*;
 +use std::path::PathBuf;
 +
@@ -750,6 +893,483 @@ index 0000000..ec5f095
 +        "aaaa\t工\r\nbbbb\t了\r\n"
 +    );
 +    let _ = std::fs::remove_dir_all(&d);
++}
++
++#[test]
++fn split_words_accepts_common_separators_and_drops_duplicates() {
++    assert_eq!(
++        split_words("\u{feff}清风\r\n输入，码表、词库; 五笔；编码,清风\u{3000}汉字\t"),
++        ["清风", "输入", "码表", "词库", "五笔", "编码", "汉字"]
++    );
++    assert!(split_words(" \r\n ，、").is_empty());
++}
++
++#[test]
++fn batch_report_counts_and_keeps_only_failed_words() {
++    let b = SheetBatch {
++        added: vec![("清风".into(), "ismq".into())],
++        exists: vec![("输入".into(), "lwty".into())],
++        failed: vec![
++            ("好".into(), "至少选 2 个字".into()),
++            ("abc".into(), "x".into()),
++        ],
++        reload_failed: false,
++    };
++    assert_eq!(b.remaining_text(), "好\r\nabc");
++    assert!(
++        b.report()
++            .starts_with("已加入 1 个，已存在 1 个，失败 2 个\r\n失败：好")
++    );
++    assert_eq!(SheetBatch::default().remaining_text(), "");
++}
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs
+new file mode 100644
+index 0000000..e1984c8
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs
+@@ -0,0 +1,443 @@
++//! 「快捷加词」窗口（自改版）：托盘菜单打开，多行编辑框里输入或粘贴一个或多个词，
++//! 点「确认」或按 `Ctrl+Enter` 一次加入；窗口不关，只留下失败的词。
++//!
++//! 用系统原生控件（EDIT / BUTTON），在自己的线程里跑消息循环；加词在另一个线程做，
++//! 做完用 [`WM_DONE`] 把结果送回窗口。Win32 接口在本文件内直接声明。
++
++use std::ffi::c_void;
++use std::sync::Weak;
++use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
++
++use tracing::warn;
++
++use super::{SheetBatch, split_words};
++use crate::coordinator::Coordinator;
++
++type Hwnd = isize;
++type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
++
++#[repr(C)]
++struct WndClassW {
++    style: u32,
++    wnd_proc: Option<WndProc>,
++    cls_extra: i32,
++    wnd_extra: i32,
++    instance: isize,
++    icon: isize,
++    cursor: isize,
++    background: isize,
++    menu_name: *const u16,
++    class_name: *const u16,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Msg {
++    hwnd: Hwnd,
++    message: u32,
++    wparam: usize,
++    lparam: isize,
++    time: u32,
++    x: i32,
++    y: i32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Rect {
++    left: i32,
++    top: i32,
++    right: i32,
++    bottom: i32,
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++    fn RegisterClassW(class: *const WndClassW) -> u16;
++    fn CreateWindowExW(
++        ex_style: u32,
++        class: *const u16,
++        title: *const u16,
++        style: u32,
++        x: i32,
++        y: i32,
++        w: i32,
++        h: i32,
++        parent: Hwnd,
++        menu: isize,
++        instance: isize,
++        param: *const c_void,
++    ) -> Hwnd;
++    fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
++    fn DestroyWindow(hwnd: Hwnd) -> i32;
++    fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
++    fn SetForegroundWindow(hwnd: Hwnd) -> i32;
++    fn SetFocus(hwnd: Hwnd) -> Hwnd;
++    fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
++    fn IsDialogMessageW(dialog: Hwnd, msg: *const Msg) -> i32;
++    fn TranslateMessage(msg: *const Msg) -> i32;
++    fn DispatchMessageW(msg: *const Msg) -> isize;
++    fn PostQuitMessage(code: i32);
++    fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
++    fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
++    fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
++    fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
++    fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
++    fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32;
++    fn GetKeyState(vk: i32) -> i16;
++    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
++    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
++    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
++    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
++    fn AdjustWindowRectExForDpi(
++        rect: *mut Rect,
++        style: u32,
++        menu: i32,
++        ex_style: u32,
++        dpi: u32,
++    ) -> i32;
++    fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, flags: u32) -> i32;
++    fn LoadCursorW(instance: isize, name: *const u16) -> isize;
++}
++
++#[link(name = "gdi32")]
++unsafe extern "system" {
++    fn CreateFontW(
++        height: i32,
++        width: i32,
++        escapement: i32,
++        orientation: i32,
++        weight: i32,
++        italic: u32,
++        underline: u32,
++        strikeout: u32,
++        charset: u32,
++        out_precision: u32,
++        clip_precision: u32,
++        quality: u32,
++        pitch_and_family: u32,
++        face: *const u16,
++    ) -> isize;
++    fn DeleteObject(object: isize) -> i32;
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetModuleHandleW(name: *const u16) -> isize;
++}
++
++const WM_DESTROY: u32 = 0x0002;
++const WM_CLOSE: u32 = 0x0010;
++const WM_SETFONT: u32 = 0x0030;
++const WM_KEYDOWN: u32 = 0x0100;
++const WM_COMMAND: u32 = 0x0111;
++const EM_SETREADONLY: u32 = 0x00CF;
++const EM_SETLIMITTEXT: u32 = 0x00C5;
++const BM_CLICK: u32 = 0x00F5;
++/// 后台线程加完词后发给窗口；lparam 是 `Box<SheetBatch>` 的裸指针。
++const WM_DONE: u32 = 0x8000 + 1;
++
++const WS_CHILD: u32 = 0x4000_0000;
++const WS_VISIBLE: u32 = 0x1000_0000;
++const WS_CAPTION: u32 = 0x00C0_0000;
++const WS_SYSMENU: u32 = 0x0008_0000;
++const WS_BORDER: u32 = 0x0080_0000;
++const WS_VSCROLL: u32 = 0x0020_0000;
++const WS_TABSTOP: u32 = 0x0001_0000;
++const WS_EX_TOPMOST: u32 = 0x0000_0008;
++const ES_MULTILINE: u32 = 0x0004;
++const ES_AUTOVSCROLL: u32 = 0x0040;
++const ES_READONLY: u32 = 0x0800;
++const ES_WANTRETURN: u32 = 0x1000;
++const BS_DEFPUSHBUTTON: u32 = 0x0001;
++
++const GWLP_USERDATA: i32 = -21;
++const ID_OK: usize = 1;
++/// 与对话框的 IDCANCEL 相同，所以按 Esc 就是「关闭」。
++const ID_CANCEL: usize = 2;
++
++/// 客户区宽高（96 DPI 下的像素）。
++const CLIENT_W: i32 = 360;
++const CLIENT_H: i32 = 350;
++
++/// 当前打开的窗口句柄（0 = 没开），保证只开一个。
++static CURRENT: AtomicIsize = AtomicIsize::new(0);
++/// 窗口线程是否在跑（挡住连点菜单时开出两个）。
++static RUNNING: AtomicBool = AtomicBool::new(false);
++
++struct State {
++    coordinator: Weak<Coordinator>,
++    input: Hwnd,
++    result: Hwnd,
++    ok: Hwnd,
++}
++
++fn wide(s: &str) -> Vec<u16> {
++    s.encode_utf16().chain(Some(0)).collect()
++}
++
++fn set_text(hwnd: Hwnd, text: &str) {
++    let w = wide(text);
++    // SAFETY: `w` 以 0 结尾，调用期间有效。
++    unsafe { SetWindowTextW(hwnd, w.as_ptr()) };
++}
++
++fn get_text(hwnd: Hwnd) -> String {
++    // SAFETY: 缓冲区按系统报告的长度加结尾 0 分配。
++    unsafe {
++        let len = GetWindowTextLengthW(hwnd).max(0);
++        let mut buf = vec![0u16; len as usize + 1];
++        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1).max(0);
++        String::from_utf16_lossy(&buf[..n as usize])
++    }
++}
++
++/// 打开窗口；已经开着就切到前面。立即返回。
++pub(super) fn show(coordinator: Weak<Coordinator>) {
++    if RUNNING.swap(true, Ordering::AcqRel) {
++        let hwnd = CURRENT.load(Ordering::Acquire);
++        if hwnd != 0 {
++            // SAFETY: 只是请求置前，句柄失效时系统返回失败。
++            unsafe { SetForegroundWindow(hwnd) };
++        }
++        return;
++    }
++    let spawned = std::thread::Builder::new()
++        .name("sheet-word-window".into())
++        .spawn(move || {
++            run(coordinator);
++            CURRENT.store(0, Ordering::Release);
++            RUNNING.store(false, Ordering::Release);
++        });
++    if let Err(e) = spawned {
++        RUNNING.store(false, Ordering::Release);
++        warn!("sheet-word: 起窗口线程失败: {e}");
++    }
++}
++
++/// 建窗口与控件，跑消息循环直到窗口关闭。
++fn run(coordinator: Weak<Coordinator>) {
++    let class = wide("WindInputSheetWord");
++    let title = wide("快捷加词");
++    // SAFETY: 所有字符串以 0 结尾且活到调用结束；`state` 活到消息循环结束之后，
++    // 窗口过程只在本线程、窗口存续期间访问它。
++    unsafe {
++        let instance = GetModuleHandleW(std::ptr::null());
++        let wc = WndClassW {
++            style: 0,
++            wnd_proc: Some(wnd_proc),
++            cls_extra: 0,
++            wnd_extra: 0,
++            instance,
++            icon: 0,
++            cursor: LoadCursorW(0, 32512 as *const u16), // IDC_ARROW
++            background: 16,                              // COLOR_BTNFACE + 1
++            menu_name: std::ptr::null(),
++            class_name: class.as_ptr(),
++        };
++        // 第二次打开时类已注册，返回失败属正常。
++        RegisterClassW(&wc);
++        let style = WS_CAPTION | WS_SYSMENU;
++        let hwnd = CreateWindowExW(
++            WS_EX_TOPMOST,
++            class.as_ptr(),
++            title.as_ptr(),
++            style,
++            0,
++            0,
++            CLIENT_W,
++            CLIENT_H,
++            0,
++            0,
++            instance,
++            std::ptr::null(),
++        );
++        if hwnd == 0 {
++            warn!("sheet-word: 建窗口失败");
++            return;
++        }
++
++        // 按所在屏幕的缩放定大小，放在工作区中央。
++        let dpi = GetDpiForWindow(hwnd).max(96);
++        let px = |v: i32| v * dpi as i32 / 96;
++        let mut frame = Rect {
++            left: 0,
++            top: 0,
++            right: px(CLIENT_W),
++            bottom: px(CLIENT_H),
++        };
++        AdjustWindowRectExForDpi(&mut frame, style, 0, WS_EX_TOPMOST, dpi);
++        let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
++        let mut work = Rect::default();
++        SystemParametersInfoW(0x0030, 0, (&mut work as *mut Rect).cast(), 0); // SPI_GETWORKAREA
++        let x = (work.left + work.right - w) / 2;
++        let y = (work.top + work.bottom - h) / 2;
++        SetWindowPos(hwnd, -1, x, y, w, h, 0);
++
++        let face = wide("Microsoft YaHei UI");
++        let font = CreateFontW(-px(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
++        let child = |kind: &str, text: &str, style: u32, r: [i32; 4], id: usize| {
++            let (kind, text) = (wide(kind), wide(text));
++            let c = CreateWindowExW(
++                0,
++                kind.as_ptr(),
++                text.as_ptr(),
++                WS_CHILD | WS_VISIBLE | style,
++                px(r[0]),
++                px(r[1]),
++                px(r[2]),
++                px(r[3]),
++                hwnd,
++                id as isize,
++                instance,
++                std::ptr::null(),
++            );
++            SendMessageW(c, WM_SETFONT, font as usize, 1);
++            c
++        };
++        child(
++            "STATIC",
++            "词（可多个，用换行、空格、逗号、顿号分隔）：",
++            0,
++            [12, 10, 336, 20],
++            0,
++        );
++        let multiline = WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL;
++        let input = child(
++            "EDIT",
++            "",
++            multiline | ES_WANTRETURN | WS_TABSTOP,
++            [12, 34, 336, 140],
++            0,
++        );
++        SendMessageW(input, EM_SETLIMITTEXT, 0, 0);
++        let ok = child(
++            "BUTTON",
++            "确认",
++            BS_DEFPUSHBUTTON | WS_TABSTOP,
++            [162, 184, 88, 28],
++            ID_OK,
++        );
++        child("BUTTON", "关闭", WS_TABSTOP, [260, 184, 88, 28], ID_CANCEL);
++        let result = child(
++            "EDIT",
++            "按「确认」或 Ctrl+Enter 加入。",
++            multiline | ES_READONLY,
++            [12, 222, 336, 116],
++            0,
++        );
++
++        let mut state = Box::new(State {
++            coordinator,
++            input,
++            result,
++            ok,
++        });
++        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut State as isize);
++        CURRENT.store(hwnd, Ordering::Release);
++        ShowWindow(hwnd, 5); // SW_SHOW
++        SetForegroundWindow(hwnd);
++        SetFocus(input);
++
++        let mut msg = Msg::default();
++        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
++            let ctrl_enter =
++                msg.message == WM_KEYDOWN && msg.wparam == 0x0D && GetKeyState(0x11) < 0;
++            if ctrl_enter {
++                SendMessageW(ok, BM_CLICK, 0, 0);
++                continue;
++            }
++            if IsDialogMessageW(hwnd, &msg) == 0 {
++                TranslateMessage(&msg);
++                DispatchMessageW(&msg);
++            }
++        }
++        DeleteObject(font);
++        drop(state);
++    }
++}
++
++/// 点了「确认」：拆词后交给后台线程，期间锁住编辑框和按钮。
++fn submit(hwnd: Hwnd, state: &State) {
++    let words = split_words(&get_text(state.input));
++    if words.is_empty() {
++        set_text(state.result, "请先输入或粘贴要加的词。");
++        return;
++    }
++    set_text(state.result, "正在加入…");
++    // SAFETY: 本线程自己的控件。
++    unsafe {
++        SendMessageW(state.input, EM_SETREADONLY, 1, 0);
++        EnableWindow(state.ok, 0);
++    }
++    let coordinator = state.coordinator.clone();
++    let spawned = std::thread::Builder::new()
++        .name("sheet-add-words".into())
++        .spawn(move || {
++            let Some(c) = coordinator.upgrade() else {
++                return;
++            };
++            let batch = Box::into_raw(Box::new(c.add_sheet_words(&words)));
++            // SAFETY: 送达后由窗口过程收回所有权；送不到（窗口已关）就在这里收回。
++            unsafe {
++                if PostMessageW(hwnd, WM_DONE, 0, batch as isize) == 0 {
++                    drop(Box::from_raw(batch));
++                }
++            }
++        });
++    if let Err(e) = spawned {
++        warn!("sheet-word: 起加词线程失败: {e}");
++        finish(state, None);
++    }
++}
++
++/// 解锁界面并显示结果；`None` = 没能开始。
++fn finish(state: &State, batch: Option<SheetBatch>) {
++    match batch {
++        Some(b) => {
++            set_text(state.input, &b.remaining_text());
++            set_text(state.result, &b.report());
++        }
++        None => set_text(state.result, "加词失败，请重试。"),
++    }
++    // SAFETY: 本线程自己的控件。
++    unsafe {
++        SendMessageW(state.input, EM_SETREADONLY, 0, 0);
++        EnableWindow(state.ok, 1);
++        SetFocus(state.input);
++    }
++}
++
++unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
++    // SAFETY: 该指针要么为 0（控件建好之前），要么指向 `run` 里活到消息循环结束的 State。
++    let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State).as_ref() };
++    match (msg, state) {
++        (WM_COMMAND, Some(s)) if wparam & 0xFFFF == ID_OK => {
++            submit(hwnd, s);
++            0
++        }
++        (WM_COMMAND, _) if wparam & 0xFFFF == ID_CANCEL => {
++            // SAFETY: 关闭本窗口。
++            unsafe { DestroyWindow(hwnd) };
++            0
++        }
++        (WM_DONE, Some(s)) => {
++            // SAFETY: lparam 来自 `submit` 里的 Box::into_raw，只送达一次。
++            let batch = unsafe { Box::from_raw(lparam as *mut SheetBatch) };
++            finish(s, Some(*batch));
++            0
++        }
++        (WM_CLOSE, _) => {
++            // SAFETY: 同上。
++            unsafe { DestroyWindow(hwnd) };
++            0
++        }
++        (WM_DESTROY, _) => {
++            // SAFETY: 结束本线程的消息循环。
++            unsafe { PostQuitMessage(0) };
++            0
++        }
++        // SAFETY: 其余消息交给系统默认处理。
++        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
++    }
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui.rs b/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui.rs
 new file mode 100644
@@ -1179,21 +1799,25 @@ index 0000000..332fbaf
 +    let _ = std::fs::remove_dir_all(&user);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..d4059a2 100644
+index 4687140..885273d 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-@@ -252,6 +252,7 @@ impl Coordinator {
+@@ -252,6 +252,9 @@ impl Coordinator {
              }
              MenuCmd::RestartService => self.restart_service(),
              MenuCmd::SyncNow => self.sync_now(),
 +            MenuCmd::OpenWordFreq => self.open_word_freq(),
++            MenuCmd::QuickAddWord => self.open_sheet_word_window(),
++            MenuCmd::OpenPendingWords => self.open_pending_words(),
              MenuCmd::OpenSettings => self.open_settings(None),
              MenuCmd::OpenDictionary => self.open_dictionary(),
              MenuCmd::OpenAbout => self.open_settings(Some("about")),
-@@ -1973,6 +1974,7 @@ impl Coordinator {
+@@ -1973,6 +1976,9 @@ impl Coordinator {
              M::submenu("应用独立配置", per_app_children),
              M::submenu("高级", advanced_children),
              M::separator(),
++            M::leaf("快捷加词...", cmd(MenuCmd::QuickAddWord), true, false),
++            M::leaf("打开待加词", cmd(MenuCmd::OpenPendingWords), true, false),
 +            M::leaf("词频排行", cmd(MenuCmd::OpenWordFreq), true, false),
              M::leaf("词库管理...", cmd(MenuCmd::OpenDictionary), true, false),
              M::leaf("设置...", cmd(MenuCmd::OpenSettings), true, false),
@@ -4221,31 +4845,39 @@ index b43bad3..ae546ad 100644
  pub use toolbar::*;
 +pub use word_freq::*;
 diff --git a/wind_input/crates/wind-ui-types/src/menu.rs b/wind_input/crates/wind-ui-types/src/menu.rs
-index 520b42c..dce3888 100644
+index 520b42c..0406fe5 100644
 --- a/wind_input/crates/wind-ui-types/src/menu.rs
 +++ b/wind_input/crates/wind-ui-types/src/menu.rs
-@@ -109,6 +109,8 @@ pub enum MenuCmd {
+@@ -109,6 +109,12 @@ pub enum MenuCmd {
      RestartService,
      /// 立即同步数据（仅数据同步启用时出现在菜单里）
      SyncNow,
 +    /// 打开词频排行窗口（自改版，托盘 / 主菜单入口）
 +    OpenWordFreq,
++    /// 快捷加词（自改版）：弹出编辑框，一次可加多个词到 Excel 码表的待加词文件。
++    QuickAddWord,
++    /// 打开待加词（自改版）：用记事本打开「待加词.txt」。
++    OpenPendingWords,
      /// 打开用户数据目录（配置/词库等用户数据所在目录）
      OpenConfigDir,
      /// 打开应用程序目录（exe 所在目录，高级菜单）
-@@ -307,6 +309,7 @@ impl MenuKind {
+@@ -307,6 +313,9 @@ impl MenuKind {
                  MenuCmd::TooltipCopyLine => 135,
                  MenuCmd::TooltipCommitLine => 136,
                  MenuCmd::SyncNow => 137,
 +                MenuCmd::OpenWordFreq => 138,
++                MenuCmd::QuickAddWord => 139,
++                MenuCmd::OpenPendingWords => 140,
                  MenuCmd::IconBadgeStyle(i) => 10000 + i as i32,
                  MenuCmd::SoftKeyboardPage(i) => 11000 + i as i32,
                  MenuCmd::InputDiagToggleSection(i) => 8000 + i as i32,
-@@ -383,6 +386,7 @@ impl MenuKind {
+@@ -383,6 +392,9 @@ impl MenuKind {
              135 => MenuCmd::TooltipCopyLine,
              136 => MenuCmd::TooltipCommitLine,
              137 => MenuCmd::SyncNow,
 +            138 => MenuCmd::OpenWordFreq,
++            139 => MenuCmd::QuickAddWord,
++            140 => MenuCmd::OpenPendingWords,
              10000..=10099 => MenuCmd::IconBadgeStyle((id - 10000) as u8),
              11000..=11999 => MenuCmd::SoftKeyboardPage((id - 11000) as usize),
              8000..=8999 => MenuCmd::InputDiagToggleSection((id - 8000) as u8),
@@ -4398,14 +5030,16 @@ index c397d5c..054e119 100644
                          if let Some(h) = input_diag_hud.as_ref() {
                              h.copy_text();
 diff --git a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-index a9fd82b..71df3ff 100644
+index a9fd82b..36b7709 100644
 --- a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
 +++ b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-@@ -16,6 +16,7 @@ fn menu_cmd_id_roundtrip() {
+@@ -16,6 +16,9 @@ fn menu_cmd_id_roundtrip() {
          MenuCmd::ReloadConfig,
          MenuCmd::RestartService,
          MenuCmd::SyncNow,
 +        MenuCmd::OpenWordFreq,
++        MenuCmd::QuickAddWord,
++        MenuCmd::OpenPendingWords,
          MenuCmd::OpenConfigDir,
          MenuCmd::OpenAppDir,
          MenuCmd::OpenLogDir,
