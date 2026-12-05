@@ -1,8 +1,18 @@
 diff --git a/data/config.toml b/data/config.toml
-index 76a9da2..ded37f1 100644
+index 76a9da2..fc08b22 100644
 --- a/data/config.toml
 +++ b/data/config.toml
-@@ -1752,6 +1752,9 @@ track_english = true
+@@ -1170,6 +1170,9 @@ toggle_t2s = "none"
+ activate_ime = "ctrl+shift+["
+ # 截屏的快捷键。
+ take_screenshot = "ctrl+shift+f11"
++# 快捷加词到 Excel 码表（自改版）：选中文字后按此键，词记进码表旁的「待加词.txt」，立即生效；
++# 之后在 Excel 里点宏「并入待加词」写进主码表。清空表示不绑。
++add_sheet_word = "ctrl+alt+i"
+ # 软键盘面板的开关键，清空表示不绑（面板仍可从工具栏与主菜单打开）。
+ # 默认绑定写在这里而不是 key_actions：key_actions 逐键深合并，本文件里的条目用户在设置页
+ # 删掉后每次加载都会被合并回来；本字段是普通标量，清空即禁用。
+@@ -1752,6 +1755,9 @@ track_english = true
  # 打字速度的修正系数，只作用于速度展示，不影响任何字数统计。
  # 打错后退格重打会让字符计两遍而耗时只算一遍，速度恒偏高，所以默认取小于 1 做折价；填 1 或更大会让显示值偏离真实手速。
  speed_factor = 0.85
@@ -83,10 +93,39 @@ index 607cee1..744cdc6 100644
  
  [[package]]
 diff --git a/wind_input/crates/wind-config/src/config.rs b/wind_input/crates/wind-config/src/config.rs
-index eb04c50..119ed57 100644
+index eb04c50..2fbb3bc 100644
 --- a/wind_input/crates/wind-config/src/config.rs
 +++ b/wind_input/crates/wind-config/src/config.rs
-@@ -6773,6 +6773,10 @@ pub struct StatsConfig {
+@@ -4980,6 +4980,10 @@ pub struct KeysConfig {
+     pub quick_input_select: String,
+     #[serde(default = "default_take_screenshot")]
+     pub take_screenshot: String,
++    /// 快捷加词到 Excel 码表（自改版）：选中文字后按此键，词记进码表旁的「待加词.txt」。
++    /// 清空或 `"none"` 表示不绑。
++    #[serde(default = "default_add_sheet_word")]
++    pub add_sheet_word: String,
+     /// 软键盘面板开关热键。
+     ///
+     /// 默认绑定住在本字段而不是 [`Self::key_actions`]：那张表四层深合并表达不了删除，写在 L2 的
+@@ -5099,6 +5103,9 @@ fn default_toggle_t2s() -> String {
+ fn default_take_screenshot() -> String {
+     "ctrl+shift+f11".to_string()
+ }
++fn default_add_sheet_word() -> String {
++    "ctrl+alt+i".to_string()
++}
+ fn default_softkeyboard() -> String {
+     "ctrl+shift+k".to_string()
+ }
+@@ -5277,6 +5284,7 @@ impl Default for KeysConfig {
+             delete_candidate: default_delete_candidate(),
+             quick_input_select: default_quick_input_select(),
+             take_screenshot: default_take_screenshot(),
++            add_sheet_word: default_add_sheet_word(),
+             softkeyboard: default_softkeyboard(),
+             global_hotkeys: Vec::new(),
+             legacy_schema_hotkeys: HashMap::new(),
+@@ -6773,6 +6781,10 @@ pub struct StatsConfig {
      /// 填 ≥ 1 只会让显示值偏离真实手速。暂不进设置页。
      #[serde(default = "default_speed_factor")]
      pub speed_factor: f32,
@@ -97,7 +136,7 @@ index eb04c50..119ed57 100644
  }
  
  fn default_speed_factor() -> f32 {
-@@ -6785,6 +6789,7 @@ impl Default for StatsConfig {
+@@ -6785,6 +6797,7 @@ impl Default for StatsConfig {
              enabled: true,
              track_english: true,
              speed_factor: default_speed_factor(),
@@ -106,10 +145,18 @@ index eb04c50..119ed57 100644
      }
  }
 diff --git a/wind_input/crates/wind-config/src/config_schema.rs b/wind_input/crates/wind-config/src/config_schema.rs
-index 9371aea..219abcb 100644
+index 9371aea..fc3a6d9 100644
 --- a/wind_input/crates/wind-config/src/config_schema.rs
 +++ b/wind_input/crates/wind-config/src/config_schema.rs
-@@ -771,6 +771,7 @@ static REGISTRY: &[ConfigField] = &[
+@@ -599,6 +599,7 @@ static REGISTRY: &[ConfigField] = &[
+     f("keys.delete_candidate", Str),
+     f("keys.quick_input_select", Str),
+     f("keys.take_screenshot", Str),
++    f("keys.add_sheet_word", Str),
+     f("keys.softkeyboard", Str),
+     f("keys.global_hotkeys", StrList),
+     // `keys.schema_hotkeys` 已废弃、不登记：改写进 key_actions（`switch_schema:<id>`），无兼容
+@@ -771,6 +772,7 @@ static REGISTRY: &[ConfigField] = &[
      f("stats.enabled", Bool),
      f("stats.track_english", Bool),
      f("stats.speed_factor", Float),
@@ -117,6 +164,46 @@ index 9371aea..219abcb 100644
      // -- extensions（扩展程序）--
      f("extensions.enabled", Bool),
      f("extensions.list", StructList),
+diff --git a/wind_input/crates/wind-config/src/hotkey.rs b/wind_input/crates/wind-config/src/hotkey.rs
+index 6d13a6c..4be591f 100644
+--- a/wind_input/crates/wind-config/src/hotkey.rs
++++ b/wind_input/crates/wind-config/src/hotkey.rs
+@@ -425,6 +425,7 @@ impl Compiler {
+             ("open_settings", &h.open_settings),
+             ("open_dictionary", &h.open_dictionary),
+             ("take_screenshot", &h.take_screenshot),
++            ("add_sheet_word", &h.add_sheet_word),
+         ] {
+             if let Some(raw) = parse_hotkey(value) {
+                 result.key_down.push(HotkeyEntry {
+diff --git a/wind_input/crates/wind-config/src/hotkey_tests.rs b/wind_input/crates/wind-config/src/hotkey_tests.rs
+index bbb0f13..82842a8 100644
+--- a/wind_input/crates/wind-config/src/hotkey_tests.rs
++++ b/wind_input/crates/wind-config/src/hotkey_tests.rs
+@@ -1184,3 +1184,23 @@ fn reverse_hotkey_policy_is_global_chinese_only() {
+     assert_eq!(p & HOTKEY_POLICY_CHINESE_ONLY, HOTKEY_POLICY_CHINESE_ONLY);
+     assert_eq!(p & HOTKEY_POLICY_GLOBAL, HOTKEY_POLICY_GLOBAL);
+ }
++
++#[test]
++fn add_sheet_word_hotkey_is_bound_by_default_and_can_be_disabled() {
++    let bound = |key: &str| {
++        let mut cfg = Config::default();
++        cfg.keys.add_sheet_word = key.to_string();
++        Compiler::new(cfg)
++            .compile()
++            .key_down
++            .into_iter()
++            .filter(|e| e.action == "add_sheet_word")
++            .map(|e| e.tsf_hash)
++            .collect::<Vec<_>>()
++    };
++    let default = bound("ctrl+alt+i");
++    assert_eq!(default.len(), 1, "默认 Ctrl+Alt+I 进 key_down 热键表");
++    assert_eq!(default[0], parse_hotkey("ctrl+alt+i").unwrap());
++    assert!(bound("none").is_empty(), "none 即不绑");
++    assert!(bound("").is_empty(), "清空即不绑");
++}
 diff --git a/wind_input/crates/wind-coordinator/src/construct.rs b/wind_input/crates/wind-coordinator/src/construct.rs
 index b93d3fe..e457495 100644
 --- a/wind_input/crates/wind-coordinator/src/construct.rs
@@ -134,10 +221,14 @@ index b93d3fe..e457495 100644
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
-index 42a03d6..7dcfca7 100644
+index 42a03d6..882cb38 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
-@@ -25,6 +25,7 @@ mod push_config;
+@@ -22,9 +22,11 @@ pub(crate) mod fullscreen_watch;
+ mod langbar_icon;
+ mod message_handler;
+ mod push_config;
++mod sheet_word;
  mod state_writer;
  mod status_placement;
  mod window_ctx;
@@ -145,7 +236,7 @@ index 42a03d6..7dcfca7 100644
  pub(crate) use window_ctx::{FocusWindow, ModeScope, entry_window_key, focus_crossed};
  // 单测不碰真实用户目录（`build_status` 每次都会走到它）。
  #[cfg(all(target_os = "linux", ext_presenter, not(test)))]
-@@ -1789,6 +1790,12 @@ pub struct Coordinator {
+@@ -1789,6 +1791,12 @@ pub struct Coordinator {
      pub(crate) candidate_font_sent: Mutex<String>,
      /// 输入统计采集器（内存聚合 + 后台 flush，与 store 共享 Arc）；None=无持久化/headless。
      pub(crate) stat_collector: Option<StatCollector>,
@@ -158,7 +249,7 @@ index 42a03d6..7dcfca7 100644
      /// 本次按键是否已被具体上屏路径记录统计（AtomicBool，避免与 state 锁冲突致死锁）。
      pub(crate) stat_recorded: std::sync::atomic::AtomicBool,
      /// 本次按键命中了会话态动词 `commit_code`，出口处要把它当成一次回车重新分派。
-@@ -2267,6 +2274,9 @@ impl Coordinator {
+@@ -2267,6 +2275,9 @@ impl Coordinator {
          if let Some(sc) = self.stat_collector.as_ref() {
              sc.flush();
          }
@@ -168,7 +259,7 @@ index 42a03d6..7dcfca7 100644
          if let Some(s) = self.store.as_ref()
              && let Err(e) = s.flush_user_data()
          {
-@@ -2612,6 +2622,12 @@ impl Coordinator {
+@@ -2612,6 +2623,12 @@ impl Coordinator {
          let stat_collector = store
              .clone()
              .map(|s| StatCollector::new(s, config.stats.speed_factor));
@@ -181,7 +272,7 @@ index 42a03d6..7dcfca7 100644
          // 启动初始状态：remember_last_state=true 时从 state.toml 恢复上次三态，否则用配置默认。
          let d = &config.input.default;
          let (init_chinese, init_full, init_punct) = if d.remember_last_state {
-@@ -2896,6 +2912,10 @@ impl Coordinator {
+@@ -2896,6 +2913,10 @@ impl Coordinator {
              candidate_layout_sent: Mutex::new(candidate_orientation_init),
              candidate_font_sent: Mutex::new(String::new()),
              stat_collector,
@@ -192,7 +283,7 @@ index 42a03d6..7dcfca7 100644
              stat_recorded: std::sync::atomic::AtomicBool::new(false),
              commit_code_pending: std::sync::atomic::AtomicBool::new(false),
              commit_code_forced: std::sync::atomic::AtomicBool::new(false),
-@@ -7621,6 +7641,7 @@ impl Coordinator {
+@@ -7621,6 +7642,7 @@ impl Coordinator {
                  doc_fingerprint,
              } => self.show_tooltip_menu(x, y, candidate, hit, doc_fingerprint),
              UiEvent::RequestInputDiagMenu { x, y } => self.show_input_diag_menu(x, y),
@@ -200,7 +291,19 @@ index 42a03d6..7dcfca7 100644
              UiEvent::SystemThemeChanged => self.on_system_theme_changed(),
              UiEvent::CandidateFlipped(v) => self
                  .candidate_flipped
-@@ -9688,6 +9709,8 @@ impl Coordinator {
+@@ -8706,6 +8728,11 @@ impl Coordinator {
+                 self.trigger_screenshot();
+                 true
+             }
++            // 自改版：选中文字加词到 Excel 码表（取词、查重、写文件都在后台线程）。
++            "add_sheet_word" => {
++                self.add_sheet_word_from_selection();
++                true
++            }
+             // macOS 桌面专属：Windows 上该动作由 ctfmon 原生处理，本进程收不到、也不该处理；
+             // headless（无 desktop-ui）落 `_` 臂 debug 忽略。
+             #[cfg(all(feature = "desktop-ui", target_os = "macos"))]
+@@ -9688,6 +9715,8 @@ impl Coordinator {
          {
              log.push((source, text.to_string()));
          }
@@ -209,6 +312,377 @@ index 42a03d6..7dcfca7 100644
          let collector = match self.stat_collector.as_ref() {
              Some(c) => c,
              None => return,
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
+new file mode 100644
+index 0000000..233ff14
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
+@@ -0,0 +1,267 @@
++//! 快捷加词到 Excel 码表（自改版）：选中文字按 `Ctrl+Alt+I`，词记进 Excel 旁边的「待加词.txt」。
++//!
++//! 为什么不直接改 Excel：码表文件很大，每次打开都很慢，而且 Excel 开着时文件被占用。
++//! 做法是先把 `编码<Tab>词` 追加到同文件夹的 [`PENDING_WORDS_FILE`]，输入法把它当作主码表之后的
++//! 补充词库立即重新读取（排在同编码已有候选之后）；之后在 Excel 里点一次宏「并入待加词」，
++//! 才把它们写进主码表并清空本文件。
++//!
++//! 流程（全部在后台线程，不占按键线程）：
++//! 1. 等用户松开 Ctrl / Alt / Shift（否则合成的 Ctrl+C 会被宿主当成 Ctrl+Alt+C）；
++//! 2. 合成 `Ctrl+C`，靠剪贴板序列号变化判断复制成功，读出选中文字，再还原原来的剪贴板文本；
++//! 3. 校验（全汉字、2–10 字）→ 按方案 `[[encoder.rules]]` 取码 → 对已加载的全部工作表查重；
++//! 4. 追加到待加词文件，重建方案词库，toast 回显。
++
++use super::*;
++use wind_dict::sheet_source::{PENDING_WORDS_FILE, is_pending_words_path, is_sheet_path};
++
++/// 选中文字的字数范围。上限同加词界面（默认五笔 86 词组公式的上界）。
++const MIN_CHARS: usize = 2;
++const MAX_CHARS: usize = 10;
++
++/// 加词结果，供 toast 与测试使用。
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum SheetWordOutcome {
++    /// 已写入待加词文件并生效。
++    Added { word: String, code: String },
++    /// 词库里该编码下已有这个词，没有写。
++    Exists { word: String, code: String },
++    /// 反查索引还没建好，没法查重，请稍后再试。
++    NotReady,
++    /// 当前方案没有 Excel 码表可对应。
++    NoSheet,
++    /// 其他失败，附给用户看的原因（不含词本身以外的隐私内容）。
++    Failed(String),
++}
++
++/// 校验并整理剪贴板里取到的选中文字：去首尾空白，必须是单个词（无空白）、全汉字、2–10 字。
++/// 返回的错误就是给用户看的提示。
++pub(crate) fn clean_selection(raw: &str) -> Result<String, String> {
++    let word = raw.trim();
++    if word.is_empty() {
++        return Err("没有取到选中的文字".to_string());
++    }
++    if word.chars().any(|c| c.is_whitespace()) {
++        return Err("选中的内容含空格或换行，只能加一个词".to_string());
++    }
++    if !word.chars().all(wind_engine::encoder::is_han) {
++        return Err("只能加全是汉字的词".to_string());
++    }
++    let n = word.chars().count();
++    if n < MIN_CHARS {
++        return Err(format!("至少选 {MIN_CHARS} 个字"));
++    }
++    if n > MAX_CHARS {
++        return Err(format!("最多 {MAX_CHARS} 个字"));
++    }
++    Ok(word.to_string())
++}
++
++/// 待加词文件该放哪：方案已登记的待加词词库优先；没登记就放在它第一个表格词库的同一文件夹。
++/// `sources` 即 `EngineManager::sheet_dict_sources()`。
++pub(crate) fn pending_path_from_sources(
++    sources: &[(String, std::path::PathBuf)],
++    schema: &str,
++) -> Option<std::path::PathBuf> {
++    let mine: Vec<&std::path::PathBuf> = sources
++        .iter()
++        .filter(|(id, _)| id == schema)
++        .map(|(_, p)| p)
++        .collect();
++    if let Some(p) = mine.iter().find(|p| is_pending_words_path(p)) {
++        return Some((*p).clone());
++    }
++    mine.iter()
++        .find(|p| is_sheet_path(p))
++        .and_then(|p| p.parent())
++        .map(|d| d.join(PENDING_WORDS_FILE))
++}
++
++/// 追加一行 `编码<Tab>词`。文件不存在就新建；已有内容末尾没换行先补一个。
++pub(crate) fn append_pending(
++    path: &std::path::Path,
++    code: &str,
++    word: &str,
++) -> std::io::Result<()> {
++    use std::io::{Read, Seek, SeekFrom, Write};
++    let mut f = std::fs::OpenOptions::new()
++        .read(true)
++        .append(true)
++        .create(true)
++        .open(path)?;
++    let len = f.metadata()?.len();
++    let mut line = String::new();
++    if len > 0 {
++        let mut last = [0u8; 1];
++        f.seek(SeekFrom::End(-1))?;
++        f.read_exact(&mut last)?;
++        if last[0] != b'\n' {
++            line.push_str("\r\n");
++        }
++    }
++    line.push_str(&format!("{code}\t{word}\r\n"));
++    f.write_all(line.as_bytes())
++}
++
++impl Coordinator {
++    /// 对一个已校验的词走完「取码 → 查重 → 写待加词 → 重建词库」。会阻塞（重建词库约 1 秒内），
++    /// 只能在后台线程调用。
++    pub(crate) fn add_sheet_word(&self, word: &str) -> SheetWordOutcome {
++        let schema = self.engine_mgr.active_schema_id();
++        if self.engine_mgr.schema_engine_type(&schema).as_deref() != Some("codetable") {
++            return SheetWordOutcome::Failed("当前方案不是码表方案".to_string());
++        }
++        let code = match self.engine_mgr.encode_word(&schema, word) {
++            Ok(c) => c,
++            // `Display` 带上卡住的那个字（如「码表中查不到「X」的编码」），是用户要的线索。
++            Err(e) => return SheetWordOutcome::Failed(e.to_string()),
++        };
++        // 对已加载的全部工作表（含待加词本身）查重：反查索引来自引擎当前加载的整套词库。
++        match self.engine_mgr.word_codes_in(&schema, word) {
++            None => {
++                self.spawn_index_warm(&schema, false);
++                return SheetWordOutcome::NotReady;
++            }
++            Some(codes) if codes.split('/').any(|c| c == code) => {
++                return SheetWordOutcome::Exists {
++                    word: word.to_string(),
++                    code,
++                };
++            }
++            Some(_) => {}
++        }
++        let Some(path) = pending_path_from_sources(&self.engine_mgr.sheet_dict_sources(), &schema)
++        else {
++            return SheetWordOutcome::NoSheet;
++        };
++        if let Err(e) = append_pending(&path, &code, word) {
++            // 日志不带词本身（隐私约定）。
++            warn!("sheet-word: 写待加词文件失败: {e}");
++            return SheetWordOutcome::Failed(format!("写待加词文件失败：{e}"));
++        }
++        // 方案若登记了待加词词库，重建后立即生效；没登记也无害（仅多重建一次）。
++        self.engine_mgr.reload_sheet_schema(&schema);
++        SheetWordOutcome::Added {
++            word: word.to_string(),
++            code,
++        }
++    }
++
++    fn toast_sheet_word(&self, text: &str, kind: ToastKind) {
++        self.show_toast(text, ToastPosition::BottomCenter, kind);
++    }
++
++    /// 热键入口（`keys.add_sheet_word`，默认 `Ctrl+Alt+I`）：立即返回，真正的活交给后台线程。
++    pub(crate) fn add_sheet_word_from_selection(&self) {
++        let Some(weak) = self.self_weak.get().cloned() else {
++            return;
++        };
++        let spawned = std::thread::Builder::new()
++            .name("sheet-add-word".into())
++            .spawn(move || {
++                if let Some(c) = weak.upgrade() {
++                    c.run_sheet_add_word();
++                }
++            });
++        if let Err(e) = spawned {
++            warn!("sheet-word: 起线程失败: {e}");
++        }
++    }
++
++    fn run_sheet_add_word(&self) {
++        let raw = match self.copy_selection_text() {
++            Ok(t) => t,
++            Err(msg) => {
++                self.toast_sheet_word(&msg, ToastKind::Error);
++                return;
++            }
++        };
++        let word = match clean_selection(&raw) {
++            Ok(w) => w,
++            Err(msg) => {
++                self.toast_sheet_word(&msg, ToastKind::Error);
++                return;
++            }
++        };
++        match self.add_sheet_word(&word) {
++            SheetWordOutcome::Added { word, code } => {
++                self.toast_sheet_word(&format!("已加入：{word}  {code}"), ToastKind::Success)
++            }
++            SheetWordOutcome::Exists { word, code } => {
++                self.toast_sheet_word(&format!("已存在：{word}  {code}"), ToastKind::Info)
++            }
++            SheetWordOutcome::NotReady => {
++                self.toast_sheet_word("词库索引还在准备，请稍后再试", ToastKind::Info)
++            }
++            SheetWordOutcome::NoSheet => {
++                self.toast_sheet_word("当前方案没有 Excel 码表，无法加词", ToastKind::Error)
++            }
++            SheetWordOutcome::Failed(msg) => self.toast_sheet_word(&msg, ToastKind::Error),
++        }
++    }
++
++    /// 取前台程序里选中的文字：等修饰键松开 → 合成 Ctrl+C → 读剪贴板 → 还原原文本。
++    ///
++    /// 靠剪贴板序列号是否变化判断「复制成功」：没选中文字时序列号不变，剪贴板原封不动。
++    #[cfg(windows)]
++    fn copy_selection_text(&self) -> Result<String, String> {
++        use std::time::{Duration, Instant};
++        use wind_cmdbar::KeyInjector;
++        use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
++        use windows::Win32::UI::Input::KeyboardAndMouse::{
++            GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
++        };
++
++        // 1. 等修饰键与 I 键松开（最多 1.5 秒）。热键一般按下去一百多毫秒就松了。
++        let held = || {
++            [
++                VK_CONTROL.0,
++                VK_MENU.0,
++                VK_SHIFT.0,
++                VK_LWIN.0,
++                VK_RWIN.0,
++                b'I' as u16,
++            ]
++            .iter()
++            .any(|&vk| unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 })
++        };
++        let t0 = Instant::now();
++        while held() && t0.elapsed() < Duration::from_millis(1500) {
++            std::thread::sleep(Duration::from_millis(10));
++        }
++
++        // 2. 合成 Ctrl+C。
++        let host = self.host_services();
++        let old = host.clipboard_get_text().unwrap_or_default();
++        let seq0 = unsafe { GetClipboardSequenceNumber() };
++        wind_keys::key_inject::SysKeys
++            .tap("Ctrl+c")
++            .map_err(|e| format!("无法复制选中文字：{e}"))?;
++        let t1 = Instant::now();
++        while unsafe { GetClipboardSequenceNumber() } == seq0
++            && t1.elapsed() < Duration::from_millis(600)
++        {
++            std::thread::sleep(Duration::from_millis(10));
++        }
++        if unsafe { GetClipboardSequenceNumber() } == seq0 {
++            return Err("没有取到选中的文字（请先选中要加的词）".to_string());
++        }
++
++        // 3. 读出选中文字，再把原来的文本还原（原来不是文本或为空就不动，免得清掉图片等内容）。
++        let got = host
++            .clipboard_get_text()
++            .map_err(|e| format!("读取剪贴板失败：{e}"))?;
++        if !old.is_empty() && old != got {
++            let _ = host.clipboard_set_text(&old);
++        }
++        Ok(got)
++    }
++
++    #[cfg(not(windows))]
++    fn copy_selection_text(&self) -> Result<String, String> {
++        Err("快捷加词目前只支持 Windows".to_string())
++    }
++}
++
++#[cfg(test)]
++#[path = "sheet_word_tests.rs"]
++mod tests;
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs
+new file mode 100644
+index 0000000..ec5f095
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs
+@@ -0,0 +1,92 @@
++use super::*;
++use std::path::PathBuf;
++
++#[test]
++fn clean_selection_accepts_only_a_single_han_word() {
++    assert_eq!(
++        clean_selection("  清风输入法\r\n"),
++        Ok("清风输入法".to_string())
++    );
++    assert!(clean_selection("").is_err());
++    assert!(clean_selection("   ").is_err());
++    assert!(clean_selection("你好 世界").is_err(), "含空格");
++    assert!(clean_selection("你\n好").is_err(), "含换行");
++    assert!(clean_selection("abc").is_err(), "非汉字");
++    assert!(clean_selection("你好a").is_err(), "夹带非汉字");
++    assert!(clean_selection("好").is_err(), "单字");
++    assert!(
++        clean_selection("一二三四五六七八九十一").is_err(),
++        "超过 10 字"
++    );
++    assert!(
++        clean_selection("一二三四五六七八九十").is_ok(),
++        "正好 10 字"
++    );
++}
++
++fn p(s: &str) -> PathBuf {
++    PathBuf::from(s)
++}
++
++#[test]
++fn pending_path_prefers_registered_pending_dictionary() {
++    let sources = vec![
++        ("wubi86".to_string(), p("C:/表/码表.xlsx")),
++        ("wubi86".to_string(), p("D:/别处/待加词.txt")),
++    ];
++    assert_eq!(
++        pending_path_from_sources(&sources, "wubi86"),
++        Some(p("D:/别处/待加词.txt"))
++    );
++}
++
++#[test]
++fn pending_path_falls_back_to_sheet_folder_and_ignores_other_schemas() {
++    let sources = vec![
++        ("pinyin".to_string(), p("X:/拼音.xlsx")),
++        ("wubi86".to_string(), p("C:/表/码表.xlsx")),
++    ];
++    assert_eq!(
++        pending_path_from_sources(&sources, "wubi86"),
++        Some(p("C:/表").join("待加词.txt"))
++    );
++    assert_eq!(pending_path_from_sources(&sources, "none"), None);
++}
++
++fn tmp(tag: &str) -> PathBuf {
++    let d = std::env::temp_dir().join(format!("wind_sheet_word_{tag}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&d);
++    std::fs::create_dir_all(&d).unwrap();
++    d
++}
++
++#[test]
++fn append_pending_creates_file_and_keeps_every_line() {
++    let d = tmp("append");
++    let f = d.join("待加词.txt");
++    append_pending(&f, "wqvb", "你好").unwrap();
++    append_pending(&f, "ggll", "五笔").unwrap();
++    let text = std::fs::read_to_string(&f).unwrap();
++    assert_eq!(text, "wqvb\t你好\r\nggll\t五笔\r\n");
++    assert_eq!(
++        wind_dict::sheet_source::parse_pending_words(&text),
++        vec![
++            ("wqvb".to_string(), "你好".to_string()),
++            ("ggll".to_string(), "五笔".to_string())
++        ]
++    );
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++#[test]
++fn append_pending_adds_missing_trailing_newline() {
++    let d = tmp("nonl");
++    let f = d.join("待加词.txt");
++    std::fs::write(&f, "aaaa\t工").unwrap();
++    append_pending(&f, "bbbb", "了").unwrap();
++    assert_eq!(
++        std::fs::read_to_string(&f).unwrap(),
++        "aaaa\t工\r\nbbbb\t了\r\n"
++    );
++    let _ = std::fs::remove_dir_all(&d);
++}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui.rs b/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui.rs
 new file mode 100644
 index 0000000..79b51f0
@@ -878,10 +1352,10 @@ index 8df87ad..80b9888 100644
  #[cfg(test)]
  thread_local! {
 diff --git a/wind_input/crates/wind-dict/src/codetable.rs b/wind_input/crates/wind-dict/src/codetable.rs
-index d263ce6..585b065 100644
+index d263ce6..da31af9 100644
 --- a/wind_input/crates/wind-dict/src/codetable.rs
 +++ b/wind_input/crates/wind-dict/src/codetable.rs
-@@ -9,6 +9,24 @@ use std::fs;
+@@ -9,6 +9,36 @@ use std::fs;
  use std::path::Path;
  use tracing::{error, info, warn};
  
@@ -900,13 +1374,25 @@ index d263ce6..585b065 100644
 +            wind_wdict::escape_text_field,
 +        )?);
 +    }
++    // 待加词文件（自改版）：`编码<Tab>词` 简单行，转成 rime 文本；文件不存在按「没有待加词」处理。
++    if crate::sheet_source::is_pending_words_path(path) {
++        let text = match fs::read_to_string(path) {
++            Ok(t) => t,
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
++            Err(e) => return Err(e.into()),
++        };
++        return Ok(crate::sheet_source::pending_to_rime_text(
++            &text,
++            wind_wdict::escape_text_field,
++        ));
++    }
 +    Ok(fs::read_to_string(path)?)
 +}
 +
  /// 词典条目
  #[derive(Debug, Clone)]
  pub struct CodetableEntry {
-@@ -534,7 +552,7 @@ impl CodetableDict {
+@@ -534,7 +564,7 @@ impl CodetableDict {
  
      fn load_impl(path: impl AsRef<Path>, lowercase_code: bool) -> anyhow::Result<Self> {
          let path = path.as_ref();
@@ -915,7 +1401,7 @@ index d263ce6..585b065 100644
  
          let mut entries: BTreeMap<String, Vec<CodetableEntry>> = BTreeMap::new();
          let mut order: i32 = 0;
-@@ -1174,7 +1192,7 @@ impl WeightScan {
+@@ -1174,7 +1204,7 @@ impl WeightScan {
  /// 无法由各库的摘要合并得出，必须并原始值再算。
  pub fn scan_weight_values(path: impl AsRef<Path>) -> anyhow::Result<(Vec<i32>, usize)> {
      let path = path.as_ref();
@@ -924,7 +1410,7 @@ index d263ce6..585b065 100644
      let Some(off) = rime_body_offset(&content) else {
          anyhow::bail!("{}: 缺少 YAML 正文分隔行 `...`", path.display());
      };
-@@ -1226,7 +1244,7 @@ pub fn weight_scan_of(ws: &mut [i32], zero: usize) -> WeightScan {
+@@ -1226,7 +1256,7 @@ pub fn weight_scan_of(ws: &mut [i32], zero: usize) -> WeightScan {
  /// 不再解析；本函数无视缓存直接读源文件，是权威路径。
  pub fn scan_weight_stats(path: impl AsRef<Path>) -> anyhow::Result<WeightScan> {
      let path = path.as_ref();
@@ -933,7 +1419,7 @@ index d263ce6..585b065 100644
      let Some(off) = rime_body_offset(&content) else {
          anyhow::bail!("{}: 缺少 YAML 正文分隔行 `...`", path.display());
      };
-@@ -1255,7 +1273,7 @@ pub fn parse_rime_entries_parallel(
+@@ -1255,7 +1285,7 @@ pub fn parse_rime_entries_parallel(
      lowercase_code: bool,
  ) -> anyhow::Result<RimeEntries> {
      let path = path.as_ref();
@@ -956,10 +1442,10 @@ index 752e0e3..3eabe4b 100644
  pub mod weight_norm;
 diff --git a/wind_input/crates/wind-dict/src/sheet_source.rs b/wind_input/crates/wind-dict/src/sheet_source.rs
 new file mode 100644
-index 0000000..054a333
+index 0000000..890ba4e
 --- /dev/null
 +++ b/wind_input/crates/wind-dict/src/sheet_source.rs
-@@ -0,0 +1,1163 @@
+@@ -0,0 +1,1242 @@
 +//! 表格词库（Excel `.xlsx` / `.xlsm`）读取。
 +//!
 +//! # 做法：转成 rime 文本，交给既有解析器
@@ -1022,6 +1508,56 @@ index 0000000..054a333
 +    ext_lower(path).is_some_and(|e| {
 +        SUPPORTED_EXTS.contains(&e.as_str()) || UNSUPPORTED_EXTS.contains(&e.as_str())
 +    })
++}
++
++/// 「待加词」文件名（自改版）：放在 Excel 码表同一文件夹里，每行 `编码<Tab>词`。
++///
++/// 用 `Ctrl+Alt+I` 加的词先记在这里（不必打开很大的 Excel），输入法把它当作主码表之后的
++/// 补充词库立即读取；Excel 里的宏「并入待加词」再把它们写进主码表并清空本文件。
++pub const PENDING_WORDS_FILE: &str = "待加词.txt";
++
++/// 待加词词条的权重：取最低档，让它排在同编码已有候选之后（表格候选权重 10→1，下限 1）。
++const PENDING_WORD_WEIGHT: &str = "1";
++
++/// 该路径是否是「待加词」文件（按文件名）。
++pub fn is_pending_words_path(path: &Path) -> bool {
++    path.file_name()
++        .and_then(|n| n.to_str())
++        .is_some_and(|n| n == PENDING_WORDS_FILE)
++}
++
++/// 解析待加词文本：每行 `编码<Tab>词`；空行、没有 Tab、编码为空或词为空的行一律忽略；
++/// 允许开头的 BOM 和行尾 `\r`。返回 `(编码, 词)`，保持文件顺序。
++pub fn parse_pending_words(text: &str) -> Vec<(String, String)> {
++    text.trim_start_matches('\u{feff}')
++        .lines()
++        .filter_map(|line| {
++            let line = line.trim_end_matches('\r');
++            let (code, word) = line.split_once('\t')?;
++            let (code, word) = (code.trim(), word.trim());
++            (!code.is_empty() && !word.is_empty())
++                .then(|| (code.to_ascii_lowercase(), word.to_string()))
++        })
++        .collect()
++}
++
++/// 把待加词文件内容渲染成 rime 文本（读取词库时用）。
++pub fn pending_to_rime_text(text: &str, escape_text: fn(&str) -> String) -> String {
++    let entries: Vec<Entry> = parse_pending_words(text)
++        .into_iter()
++        .map(|(code, word)| Entry {
++            code,
++            text: word,
++            weight: PENDING_WORD_WEIGHT.to_string(),
++        })
++        .collect();
++    render_rime(
++        "pending",
++        PENDING_WORDS_FILE,
++        "待加词",
++        &entries,
++        escape_text,
++    )
 +}
 +
 +fn ext_lower(path: &Path) -> Option<String> {
@@ -2122,6 +2658,35 @@ index 0000000..054a333
 +            s.contains("columns:\n  - code\n  - text\n  - weight\n...\n# no comment\na\t#工\t10\n")
 +        );
 +    }
++    #[test]
++    fn pending_words_parse_skips_bad_lines_and_keeps_order() {
++        let t = "\u{feff}wqvb\t你好\r\n\n没有制表符\n\t空码\nABC\t  \nGGLL\t五笔\n";
++        assert_eq!(
++            parse_pending_words(t),
++            vec![
++                ("wqvb".to_string(), "你好".to_string()),
++                ("ggll".to_string(), "五笔".to_string()),
++            ]
++        );
++    }
++
++    #[test]
++    fn pending_words_render_as_rime_with_lowest_weight() {
++        let s = pending_to_rime_text("wqvb\t你好\n", |t| t.to_string());
++        assert!(
++            s.contains(
++                "columns:\n  - code\n  - text\n  - weight\n...\n# no comment\nwqvb\t你好\t1\n"
++            ),
++            "{s}"
++        );
++    }
++
++    #[test]
++    fn pending_words_path_matches_by_file_name_only() {
++        assert!(is_pending_words_path(Path::new("C:/表/待加词.txt")));
++        assert!(!is_pending_words_path(Path::new("C:/表/别的.txt")));
++        assert!(!is_pending_words_path(Path::new("C:/表/待加词.txt.bak")));
++    }
 +}
 diff --git a/wind_input/crates/wind-dict/tests/sheet_dict.rs b/wind_input/crates/wind-dict/tests/sheet_dict.rs
 new file mode 100644
@@ -2446,16 +3011,17 @@ index bc402c4..6cf1444 100644
  pub mod user_assoc;
  
 diff --git a/wind_input/crates/wind-engine/src/manager.rs b/wind_input/crates/wind-engine/src/manager.rs
-index 71dfc77..13ed8e0 100644
+index 71dfc77..6a4248d 100644
 --- a/wind_input/crates/wind-engine/src/manager.rs
 +++ b/wind_input/crates/wind-engine/src/manager.rs
-@@ -2555,6 +2555,165 @@ impl EngineManager {
+@@ -2555,6 +2555,168 @@ impl EngineManager {
          self.ensure_loaded(schema_id)
      }
  
 +    /// 可切换方案与已加载方案（含其混输成员）引用的**表格词库**源文件：`(方案 id, 绝对路径)`。
 +    ///
-+    /// 供协调器的表格自动重载线程在启动时登记系统文件通知。只返回表格（`.xlsx` / `.xlsm`）——
++    /// 供协调器的表格自动重载线程在启动时登记系统文件通知。只返回表格（`.xlsx` / `.xlsm`）和自改版的
++    /// 「待加词.txt」——
 +    /// 文本词库维持原有「重启 / 切方案生效」的行为，没用表格词库的用户不因此多任何开销。
 +    ///
 +    /// 混输方案的词库挂在成员方案上：成员引用了表格时，返回的 id 是**混输方案自己**
@@ -2492,7 +3058,8 @@ index 71dfc77..13ed8e0 100644
 +            for sc in &schemas {
 +                for e in Self::enabled_dict_specs(sc) {
 +                    let full = Self::resolve_dict_file(&e.path, &schemas_dir);
-+                    if wind_dict::sheet_source::is_sheet_path(&full)
++                    if (wind_dict::sheet_source::is_sheet_path(&full)
++                        || wind_dict::sheet_source::is_pending_words_path(&full))
 +                        && !out.iter().any(|(i, p)| i == &id && p == &full)
 +                    {
 +                        out.push((id.clone(), full));
@@ -2600,7 +3167,8 @@ index 71dfc77..13ed8e0 100644
 +    fn sheet_caches_fresh(&self, schema_id: &str) -> bool {
 +        self.sheet_dict_sources()
 +            .iter()
-+            .filter(|(id, _)| id == schema_id)
++            // 待加词文件是小文本，没有 wdat 缓存槽可核对，不参与
++            .filter(|(id, p)| id == schema_id && wind_dict::sheet_source::is_sheet_path(p))
 +            .all(|(_, p)| {
 +                let slot = cache_path(p, "wdat");
 +                wind_dict::cache_fp::resolve_slot_fp(
@@ -2615,7 +3183,7 @@ index 71dfc77..13ed8e0 100644
      /// 已加载就把「最后使用」记成当前淘汰时钟并返回 true；未加载返回 false。
      ///
      /// 记录与查表在同一把 `engines` 锁下（淘汰也持这把锁读「最后使用」再摘），故不会出现
-@@ -2896,6 +3055,77 @@ impl EngineManager {
+@@ -2896,6 +3058,77 @@ impl EngineManager {
          }
      }
  
@@ -2693,7 +3261,7 @@ index 71dfc77..13ed8e0 100644
      /// 取引擎的公共入口：已加载就记一笔「用过」（闲置淘汰的判据），否则构建。
      ///
      /// 取引擎的路径（`engine_for` / `convert_with*` / `enumerate_with` / …）都先过这里，
-@@ -2920,64 +3150,9 @@ impl EngineManager {
+@@ -2920,64 +3153,9 @@ impl EngineManager {
              }
              // 先记代次、后读配置：读到的配置不会比代次旧。
              let generation = self.engines_gen.load(std::sync::atomic::Ordering::Acquire);

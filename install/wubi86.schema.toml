@@ -45,6 +45,18 @@ type = "rime_codetable"
 default = true
 base_order = 0
 
+# 待加词（自改版）：选中文字按 Ctrl+Alt+I 加的词先记在这个文本里（每行「编码<Tab>词」），输入法立即读取，
+# 排在主码表同编码候选的后面；之后在 Excel 里点宏「并入待加词」写进主码表并清空本文件。
+# 文件放在码表 Excel 的同一个文件夹，文件名必须叫「待加词.txt」；换了 Excel 位置，这里的路径也要跟着改。
+[[dictionaries]]
+id = "wubi86_pending"
+label = "待加词"
+description = "Ctrl+Alt+I 加的词，待并入 Excel 主码表"
+path = 'C:\协同文件\09 码表\清风输入法\待加词.txt'
+type = "rime_codetable"
+default_enabled = true
+base_order = 1
+
 # 只加载自己的五笔主码表（用户决定）：内置的「扩展词库」「Emoji 表情」「行政区域」「白霜高频补充」
 # 四个附加词库不加载——它们的权重与主码表不在同一量级，混在一起会打乱候选顺序。需要其中的词时，直接加进主码表。
 # 想恢复时，从官方安装目录 data\schemas\wubi86.schema.toml 里把对应的 [[dictionaries]] 段抄回来。

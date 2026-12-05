@@ -1,9 +1,29 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v19
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v20
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v20 变更（2026-12-05：新增「快捷加词到 Excel 码表」）
+
+选中一个词按 **Ctrl+Alt+I**，不用打开又大又慢的 Excel，就把词加进码表；之后在 Excel 里点一次宏并入。
+
+**输入法端**（`keys.add_sheet_word`，默认 `ctrl+alt+i`，清空 / `none` 不绑；两种中英态都响应）：
+1. 后台线程先等 Ctrl/Alt/Shift 松开，再合成 `Ctrl+C`，用剪贴板序列号是否变化判断复制成功（没选中文字时剪贴板原封不动），读出文字后还原原来的剪贴板文本（原来为空或非文本则不动）。
+2. 校验：单个词、全汉字、2–10 字。按方案 `[[encoder.rules]]` 取码（`EngineManager::encode_word`，五笔 86 词组规则，单字码取自已加载的码表）。
+3. 查重：`word_codes_in`（反查索引来自引擎当前加载的**全部**词库，即所有工作表与待加词本身），该编码下已有这个词就提示「已存在」并跳过；索引未就绪时提示稍后再试。
+4. 追加一行 `编码<Tab>词` 到 Excel 同文件夹的 `待加词.txt`，随即 `reload_sheet_schema` 重建方案词库，词立即可打，排在同编码已有候选之后（待加词条权重 1，表格候选权重 10→1）；toast 回显「已加入：词 编码」。
+5. 方案文件 `install/wubi86.schema.toml` 新增第二个词库 `wubi86_pending`（`待加词.txt`）；`install.ps1` 在 Excel 旁自动建空文件。待加词文件也纳入文件变更通知（`sheet_dict_sources` 同时返回表格与 `待加词.txt`），宏清空它时输入法自动重读，无轮询。
+
+**Excel 端**：宏 `并入待加词`（`并入待加词-v20.bas`，导入到宏所在的工作簿 / 个人宏工作簿）：读 `待加词.txt`；对所有 A1 为「编码」的工作表再查一遍重复；该编码行已存在 → 写在这一行最后一个候选的后一格；行不存在 → 主码表最后一行新增；新写入单元格填充黄色；候选格已满的词保留在文件里；不自动保存，用户检查后自己 Ctrl+S。
+
+**文件改动**：新增 `wind-coordinator/src/coordinator/sheet_word.rs`（+tests）；`wind-dict/src/sheet_source.rs`（`PENDING_WORDS_FILE`、`parse_pending_words`、`pending_to_rime_text`）与 `codetable.rs::read_source`（待加词转 rime 文本，文件不存在按空处理）；`wind-engine/src/manager.rs`（`sheet_dict_sources` 纳入待加词，`sheet_caches_fresh` 只核对表格）；`wind-config`（`keys.add_sheet_word`、schema、热键编译、测试）；`coordinator.rs`（`dispatch_hotkey` 加 `add_sheet_word` 臂）；`data/config.toml`。
+**已知局限**：靠合成 Ctrl+C 取词，少数不支持复制的程序取不到；原剪贴板为空或非文本时，选中的词会留在剪贴板里；只支持码表方案、Windows。
+**移植要点**：官方若调整 `dispatch_hotkey`、`word_codes_in` / `encode_word` 签名或 `sheet_dict_sources`，同步修改；热键走 `keys.add_sheet_word` 标量字段，不经 `key_actions`。
+**验证**：见本版云端构建结果（`ci.ps1 test` 新增 `wind-config`、`wind-coordinator sheet_word`）。VBA 宏无法在云端测试，以用户 Excel 实测为准。
 
 ---
 

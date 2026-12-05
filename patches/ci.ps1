@@ -32,6 +32,9 @@ if ($Step -eq 'test') {
     Run 'cargo test -p wind-ui --lib word_freq'
     Run 'cargo test -p wind-ui --lib menu_id_tests'
     Run 'cargo test -p wind-coordinator --lib word_freq'
+    # 快捷加词：热键编译 / 协调器纯逻辑（全部 wind-config 测试顺带跑，防新增配置键破坏默认值检查）
+    Run 'cargo test -p wind-config'
+    Run 'cargo test -p wind-coordinator --lib sheet_word'
     exit 0
 }
 

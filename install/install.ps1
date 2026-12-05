@@ -207,6 +207,14 @@ if (Test-Path $schemaSrc) {
          Select-Object -First 1
     if ($m) { $want = $m.Matches[0].Groups[1].Value }
 }
+# 待加词文件（Ctrl+Alt+I 快捷加词用）：放在码表 Excel 同一文件夹，不存在就建一个空的。
+if ($want) {
+    $pend = Join-Path (Split-Path -Parent $want) '待加词.txt'
+    if ((Test-Path (Split-Path -Parent $want)) -and -not (Test-Path $pend)) {
+        New-Item -ItemType File -Path $pend -Force | Out-Null
+        Say "已建立待加词文件：$pend"
+    }
+}
 Restart-Service-Process
 Say "`n核心程序替换完成！"
 if ($want -and (Test-Path $want)) {
