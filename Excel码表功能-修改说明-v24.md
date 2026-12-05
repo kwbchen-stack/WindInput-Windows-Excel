@@ -1,9 +1,17 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v23
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v24
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v24 变更（2026-12-05：右键菜单可开关快捷加词热键）
+
+**需求**：能手动关闭快捷加词热键。
+**做法**：新配置键 `keys.add_sheet_word_enabled`（默认 true，与组合键分开存，关掉再开不丢自定义组合）；`KeysConfig::active_add_sheet_word()` 供热键编译与系统全局热键注册共用；菜单「快捷加词...」上方加打勾项 `MenuCmd::ToggleSheetWordHotkey`（id 141），切换后写用户配置、重新注册全局热键、把热键表推给当前活跃客户端。组合键清空/none 时该项置灰显示「未设置」。关闭只停热键，菜单里的加词功能照常。
+**验证**：新增 `add_sheet_word_switch_unbinds_without_losing_the_combo`；其余见云端构建；菜单打勾与开关效果需 Windows 实测。
 
 ---
 
