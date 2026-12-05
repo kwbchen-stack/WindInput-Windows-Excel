@@ -289,7 +289,7 @@ index b93d3fe..e457495 100644
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
-index 42a03d6..882cb38 100644
+index 42a03d6..7b03842 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
 @@ -22,9 +22,11 @@ pub(crate) mod fullscreen_watch;
@@ -371,7 +371,25 @@ index 42a03d6..882cb38 100644
              // macOS 桌面专属：Windows 上该动作由 ctfmon 原生处理，本进程收不到、也不该处理；
              // headless（无 desktop-ui）落 `_` 臂 debug 忽略。
              #[cfg(all(feature = "desktop-ui", target_os = "macos"))]
-@@ -9688,6 +9715,8 @@ impl Coordinator {
+@@ -8765,6 +8792,17 @@ impl Coordinator {
+                 action: name.clone(),
+             });
+         }
++        // 自改版：快捷加词固定注册为系统全局热键，网页正文等没有输入框的地方也能按；
++        // 不要求写进 keys.global_hotkeys，`keys.add_sheet_word` 清空即不注册。
++        #[cfg(windows)]
++        if let Some(hash) = hotkey::parse_hotkey(&k.add_sheet_word) {
++            entries.push(GlobalHotkeyEntry {
++                id: entries.len() as i32 + 1,
++                modifiers: wind_mods_to_win32(hash >> 16),
++                vk: hash & 0xFFFF,
++                action: "add_sheet_word".to_string(),
++            });
++        }
+         // macOS：activate_ime 也走本进程的 Carbon 全局热键。它不读 keys.global_hotkeys（那个列表是
+         // 「哪些动作要额外提升为全局」），其语义本来只有全局一种；Windows 上由 ctfmon 从注册表接管，
+         // macOS 无对应机制，故配了就注册，与 sync_direct_switch_hotkey 的 Windows 分支一致。
+@@ -9688,6 +9726,8 @@ impl Coordinator {
          {
              log.push((source, text.to_string()));
          }
@@ -382,11 +400,11 @@ index 42a03d6..882cb38 100644
              None => return,
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
-index 0000000..21610f5
+index 0000000..563d214
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
-@@ -0,0 +1,410 @@
-+//! 快捷加词到 Excel 码表（自改版）：选中文字按 `Ctrl+Alt+I`，词记进 Excel 旁边的「待加词.txt」。
+@@ -0,0 +1,378 @@
++//! 快捷加词到 Excel 码表（自改版）：在任意程序里选中文字按 `Ctrl+Alt+I`（系统全局热键），词记进 Excel 旁边的「待加词.txt」。
 +//!
 +//! 为什么不直接改 Excel：码表文件很大，每次打开都很慢，而且 Excel 开着时文件被占用。
 +//! 做法是先把 `编码<Tab>词` 追加到同文件夹的 [`PENDING_WORDS_FILE`]，输入法把它当作主码表之后的
@@ -396,6 +414,7 @@ index 0000000..21610f5
 +//! 流程（全部在后台线程，不占按键线程）：
 +//! 1. 等用户松开 Ctrl / Alt / Shift（否则合成的 Ctrl+C 会被宿主当成 Ctrl+Alt+C）；
 +//! 2. 合成 `Ctrl+C`，靠剪贴板序列号变化判断复制成功，读出选中文字，再还原原来的剪贴板文本；
++//!    复制不出来就读剪贴板里现有的文字；一次可含多个词（分隔规则见 [`split_words`]）；
 +//! 3. 校验（全汉字、2–10 字）→ 按方案 `[[encoder.rules]]` 取码 → 对已加载的全部工作表查重；
 +//! 4. 追加到待加词文件，重建方案词库，toast 回显。
 +
@@ -410,21 +429,6 @@ index 0000000..21610f5
 +/// 选中文字的字数范围。上限同加词界面（默认五笔 86 词组公式的上界）。
 +const MIN_CHARS: usize = 2;
 +const MAX_CHARS: usize = 10;
-+
-+/// 加词结果，供 toast 与测试使用。
-+#[derive(Debug, Clone, PartialEq, Eq)]
-+pub(crate) enum SheetWordOutcome {
-+    /// 已写入待加词文件并生效。
-+    Added { word: String, code: String },
-+    /// 词库里该编码下已有这个词，没有写。
-+    Exists { word: String, code: String },
-+    /// 反查索引还没建好，没法查重，请稍后再试。
-+    NotReady,
-+    /// 当前方案没有 Excel 码表可对应。
-+    NoSheet,
-+    /// 其他失败，附给用户看的原因（不含词本身以外的隐私内容）。
-+    Failed(String),
-+}
 +
 +/// 校验并整理剪贴板里取到的选中文字：去首尾空白，必须是单个词（无空白）、全汉字、2–10 字。
 +/// 返回的错误就是给用户看的提示。
@@ -527,6 +531,26 @@ index 0000000..21610f5
 +        words.join("\r\n")
 +    }
 +
++    /// 热键用的一行提示；第二项为 false 表示有失败。
++    pub(crate) fn toast_text(&self) -> (String, bool) {
++        let total = self.added.len() + self.exists.len() + self.failed.len();
++        let mut msg = match (total, &self.added[..], &self.exists[..], &self.failed[..]) {
++            (1, [(w, code)], _, _) => format!("已加入：{w}  {code}"),
++            (1, _, [(w, code)], _) => format!("已存在：{w}  {code}"),
++            (1, _, _, [(_, why)]) => why.clone(),
++            _ => format!(
++                "已加入 {} 个，已存在 {} 个，失败 {} 个",
++                self.added.len(),
++                self.exists.len(),
++                self.failed.len()
++            ),
++        };
++        if self.reload_failed {
++            msg.push_str("（词库重新读取失败，重启服务后生效）");
++        }
++        (msg, self.failed.is_empty() && !self.reload_failed)
++    }
++
 +    /// 窗口里显示的结果：先一行汇总，再逐词列出（失败的排在前面）。
 +    pub(crate) fn report(&self) -> String {
 +        let mut lines = vec![format!(
@@ -555,6 +579,9 @@ index 0000000..21610f5
 +    /// 一批词：逐个校验、取码、查重，合格的写进待加词文件，最后**只重建一次**词库。
 +    /// 会阻塞（建索引、重建词库为秒级），只能在后台线程调用。
 +    pub(crate) fn add_sheet_words(&self, words: &[String]) -> SheetBatch {
++        // 热键与窗口可能同时进来：串行处理，免得同一个词写两遍。
++        static ADDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
++        let _adding = ADDING.lock().unwrap_or_else(|e| e.into_inner());
 +        let mut batch = SheetBatch::default();
 +        let schema = self.engine_mgr.active_schema_id();
 +        let path = if self.engine_mgr.schema_engine_type(&schema).as_deref() != Some("codetable") {
@@ -634,49 +661,6 @@ index 0000000..21610f5
 +        }
 +    }
 +
-+    /// 对一个已校验的词走完「取码 → 查重 → 写待加词 → 重建词库」。会阻塞（重建词库约 1 秒内），
-+    /// 只能在后台线程调用。
-+    pub(crate) fn add_sheet_word(&self, word: &str) -> SheetWordOutcome {
-+        let schema = self.engine_mgr.active_schema_id();
-+        if self.engine_mgr.schema_engine_type(&schema).as_deref() != Some("codetable") {
-+            return SheetWordOutcome::Failed("当前方案不是码表方案".to_string());
-+        }
-+        let code = match self.engine_mgr.encode_word(&schema, word) {
-+            Ok(c) => c,
-+            // `Display` 带上卡住的那个字（如「码表中查不到「X」的编码」），是用户要的线索。
-+            Err(e) => return SheetWordOutcome::Failed(e.to_string()),
-+        };
-+        // 对已加载的全部工作表（含待加词本身）查重：反查索引来自引擎当前加载的整套词库。
-+        match self.engine_mgr.word_codes_in(&schema, word) {
-+            None => {
-+                self.spawn_index_warm(&schema, false);
-+                return SheetWordOutcome::NotReady;
-+            }
-+            Some(codes) if codes.split('/').any(|c| c == code) => {
-+                return SheetWordOutcome::Exists {
-+                    word: word.to_string(),
-+                    code,
-+                };
-+            }
-+            Some(_) => {}
-+        }
-+        let Some(path) = pending_path_from_sources(&self.engine_mgr.sheet_dict_sources(), &schema)
-+        else {
-+            return SheetWordOutcome::NoSheet;
-+        };
-+        if let Err(e) = append_pending(&path, &code, word) {
-+            // 日志不带词本身（隐私约定）。
-+            warn!("sheet-word: 写待加词文件失败: {e}");
-+            return SheetWordOutcome::Failed(format!("写待加词文件失败：{e}"));
-+        }
-+        // 方案若登记了待加词词库，重建后立即生效；没登记也无害（仅多重建一次）。
-+        self.engine_mgr.reload_sheet_schema(&schema);
-+        SheetWordOutcome::Added {
-+            word: word.to_string(),
-+            code,
-+        }
-+    }
-+
 +    fn toast_sheet_word(&self, text: &str, kind: ToastKind) {
 +        self.show_toast(text, ToastPosition::BottomCenter, kind);
 +    }
@@ -699,42 +683,40 @@ index 0000000..21610f5
 +    }
 +
 +    fn run_sheet_add_word(&self) {
-+        let raw = match self.copy_selection_text() {
++        let raw = match self.selection_or_clipboard_text() {
 +            Ok(t) => t,
 +            Err(msg) => {
 +                self.toast_sheet_word(&msg, ToastKind::Error);
 +                return;
 +            }
 +        };
-+        let word = match clean_selection(&raw) {
-+            Ok(w) => w,
-+            Err(msg) => {
-+                self.toast_sheet_word(&msg, ToastKind::Error);
-+                return;
-+            }
-+        };
-+        match self.add_sheet_word(&word) {
-+            SheetWordOutcome::Added { word, code } => {
-+                self.toast_sheet_word(&format!("已加入：{word}  {code}"), ToastKind::Success)
-+            }
-+            SheetWordOutcome::Exists { word, code } => {
-+                self.toast_sheet_word(&format!("已存在：{word}  {code}"), ToastKind::Info)
-+            }
-+            SheetWordOutcome::NotReady => {
-+                self.toast_sheet_word("词库索引还在准备，请稍后再试", ToastKind::Info)
-+            }
-+            SheetWordOutcome::NoSheet => {
-+                self.toast_sheet_word("当前方案没有 Excel 码表，无法加词", ToastKind::Error)
-+            }
-+            SheetWordOutcome::Failed(msg) => self.toast_sheet_word(&msg, ToastKind::Error),
++        let words = split_words(&raw);
++        if words.is_empty() {
++            self.toast_sheet_word("没有取到文字（请先选中或复制要加的词）", ToastKind::Error);
++            return;
 +        }
++        let schema = self.engine_mgr.active_schema_id();
++        if self.engine_mgr.reverse_index_if_ready(&schema).is_none() {
++            self.toast_sheet_word("正在准备词库，稍候自动加入…", ToastKind::Info);
++        }
++        let batch = self.add_sheet_words(&words);
++        let (msg, ok) = batch.toast_text();
++        let kind = if !ok {
++            ToastKind::Error
++        } else if batch.added.is_empty() {
++            ToastKind::Info
++        } else {
++            ToastKind::Success
++        };
++        self.toast_sheet_word(&msg, kind);
 +    }
 +
-+    /// 取前台程序里选中的文字：等修饰键松开 → 合成 Ctrl+C → 读剪贴板 → 还原原文本。
++    /// 取要加的文字：先取前台程序里选中的（等修饰键松开 → 合成 Ctrl+C → 读剪贴板 →
++    /// 还原原文本）；复制不出来就用剪贴板里现有的文字（用户先手动 Ctrl+C 的情形）。
 +    ///
 +    /// 靠剪贴板序列号是否变化判断「复制成功」：没选中文字时序列号不变，剪贴板原封不动。
 +    #[cfg(windows)]
-+    fn copy_selection_text(&self) -> Result<String, String> {
++    fn selection_or_clipboard_text(&self) -> Result<String, String> {
 +        use std::time::{Duration, Instant};
 +        use wind_cmdbar::KeyInjector;
 +        use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -764,9 +746,10 @@ index 0000000..21610f5
 +        let host = self.host_services();
 +        let old = host.clipboard_get_text().unwrap_or_default();
 +        let seq0 = unsafe { GetClipboardSequenceNumber() };
-+        wind_keys::key_inject::SysKeys
-+            .tap("Ctrl+c")
-+            .map_err(|e| format!("无法复制选中文字：{e}"))?;
++        // 合成按键失败（如前台是管理员程序）不算错，下面照样退回读剪贴板。
++        if let Err(e) = wind_keys::key_inject::SysKeys.tap("Ctrl+c") {
++            warn!("sheet-word: 合成 Ctrl+C 失败: {e}");
++        }
 +        let t1 = Instant::now();
 +        while unsafe { GetClipboardSequenceNumber() } == seq0
 +            && t1.elapsed() < Duration::from_millis(600)
@@ -774,7 +757,10 @@ index 0000000..21610f5
 +            std::thread::sleep(Duration::from_millis(10));
 +        }
 +        if unsafe { GetClipboardSequenceNumber() } == seq0 {
-+            return Err("没有取到选中的文字（请先选中要加的词）".to_string());
++            if old.trim().is_empty() {
++                return Err("没有取到文字（请先选中或复制要加的词）".to_string());
++            }
++            return Ok(old);
 +        }
 +
 +        // 3. 读出选中文字，再把原来的文本还原（原来不是文本或为空就不动，免得清掉图片等内容）。
@@ -788,7 +774,7 @@ index 0000000..21610f5
 +    }
 +
 +    #[cfg(not(windows))]
-+    fn copy_selection_text(&self) -> Result<String, String> {
++    fn selection_or_clipboard_text(&self) -> Result<String, String> {
 +        Err("快捷加词目前只支持 Windows".to_string())
 +    }
 +}
@@ -798,10 +784,10 @@ index 0000000..21610f5
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs
 new file mode 100644
-index 0000000..cce06a5
+index 0000000..c331bd5
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_tests.rs
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,140 @@
 +use super::*;
 +use std::path::PathBuf;
 +
@@ -921,6 +907,26 @@ index 0000000..cce06a5
 +            .starts_with("已加入 1 个，已存在 1 个，失败 2 个\r\n失败：好")
 +    );
 +    assert_eq!(SheetBatch::default().remaining_text(), "");
++}
++
++#[test]
++fn toast_text_names_the_single_word_or_counts_a_batch() {
++    let one = SheetBatch {
++        added: vec![("清风".into(), "ismq".into())],
++        ..Default::default()
++    };
++    assert_eq!(one.toast_text(), ("已加入：清风  ismq".to_string(), true));
++    let bad = SheetBatch {
++        failed: vec![("好".into(), "至少选 2 个字".into())],
++        ..Default::default()
++    };
++    assert_eq!(bad.toast_text(), ("至少选 2 个字".to_string(), false));
++    let mut many = one.clone();
++    many.failed = bad.failed.clone();
++    assert_eq!(
++        many.toast_text(),
++        ("已加入 1 个，已存在 0 个，失败 1 个".to_string(), false)
++    );
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs
 new file mode 100644

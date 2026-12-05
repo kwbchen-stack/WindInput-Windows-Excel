@@ -1,9 +1,25 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v22
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v23
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v23 变更（2026-12-05：热键改为系统全局，任何程序里选中即可加词）
+
+**现象**：① 浏览器网页正文里按 `Ctrl+Alt+I` 无效（Word 正常）；② 连续用热键常提示「词库索引还在准备」。
+**原因**：① 热键由输入法前端（TSF）接收，没有可输入焦点的地方按键到不了（按代码推断）；② 每次加词重建词库会清掉反查索引。
+
+**做法**
+- `build_global_hotkey_entries`（Windows）固定为 `keys.add_sheet_word` 注册系统全局热键（`RegisterHotKey`，事件驱动），不要求写进 `keys.global_hotkeys`；清空即不注册。原 TSF 路径保留（注册失败时在可输入处仍可用）。
+- 取词：先合成 Ctrl+C 取选中文字；剪贴板序列号没变（没取到）则用剪贴板现有文字（用户先手动 Ctrl+C）。
+- 热键与窗口共用 `add_sheet_words`：支持一次多个词；先等索引建好再加（会弹「正在准备词库」）；加了互斥锁串行处理。删除旧的单词版 `add_sheet_word` / `SheetWordOutcome`。
+- 提示：单个词显示词与编码，多个词显示数量汇总。
+
+**注意**：没选中任何内容时会把剪贴板里原有的汉字词加进去；在终端里没选中文字时，合成的 Ctrl+C 会中断正在运行的命令；热键被其他软件占用时全局注册失败（日志告警）。
+**验证**：离线跑了分词、结果文字、提示文字三个单元测试和补丁套用检查；编译与其余测试见云端构建。各程序里的实际取词需在 Windows 上实测。
 
 ---
 
@@ -42,7 +58,7 @@
 4. 追加一行 `编码<Tab>词` 到 Excel 同文件夹的 `待加词.txt`，随即 `reload_sheet_schema` 重建方案词库，词立即可打，排在同编码已有候选之后（待加词条权重 1，表格候选权重 10→1）；toast 回显「已加入：词 编码」。
 5. 方案文件 `install/wubi86.schema.toml` 新增第二个词库 `wubi86_pending`（`待加词.txt`）；`install.ps1` 在 Excel 旁自动建空文件。待加词文件也纳入文件变更通知（`sheet_dict_sources` 同时返回表格与 `待加词.txt`），宏清空它时输入法自动重读，无轮询。
 
-**Excel 端**：宏 `并入待加词`（`并入待加词-v22.bas`，导入到宏所在的工作簿 / 个人宏工作簿）：读 `待加词.txt`；对所有 A1 为「编码」的工作表再查一遍重复；该编码行已存在 → 写在这一行最后一个候选的后一格；行不存在 → 主码表最后一行新增；新写入单元格填充黄色；候选格已满的词保留在文件里；不自动保存，用户检查后自己 Ctrl+S。
+**Excel 端**：宏 `并入待加词`（`并入待加词-v23.bas`，导入到宏所在的工作簿 / 个人宏工作簿）：读 `待加词.txt`；对所有 A1 为「编码」的工作表再查一遍重复；该编码行已存在 → 写在这一行最后一个候选的后一格；行不存在 → 主码表最后一行新增；新写入单元格填充黄色；候选格已满的词保留在文件里；不自动保存，用户检查后自己 Ctrl+S。
 
 **文件改动**：新增 `wind-coordinator/src/coordinator/sheet_word.rs`（+tests）；`wind-dict/src/sheet_source.rs`（`PENDING_WORDS_FILE`、`parse_pending_words`、`pending_to_rime_text`）与 `codetable.rs::read_source`（待加词转 rime 文本，文件不存在按空处理）；`wind-engine/src/manager.rs`（`sheet_dict_sources` 纳入待加词，`sheet_caches_fresh` 只核对表格）；`wind-config`（`keys.add_sheet_word`、schema、热键编译、测试）；`coordinator.rs`（`dispatch_hotkey` 加 `add_sheet_word` 臂）；`data/config.toml`。
 **已知局限**：靠合成 Ctrl+C 取词，少数不支持复制的程序取不到；原剪贴板为空或非文本时，选中的词会留在剪贴板里；只支持码表方案、Windows。
