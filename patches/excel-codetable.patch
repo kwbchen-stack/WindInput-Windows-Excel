@@ -93,10 +93,20 @@ index 607cee1..744cdc6 100644
  
  [[package]]
 diff --git a/wind_input/crates/wind-config/src/config.rs b/wind_input/crates/wind-config/src/config.rs
-index eb04c50..2fbb3bc 100644
+index eb04c50..15cde18 100644
 --- a/wind_input/crates/wind-config/src/config.rs
 +++ b/wind_input/crates/wind-config/src/config.rs
-@@ -4980,6 +4980,10 @@ pub struct KeysConfig {
+@@ -1497,6 +1497,9 @@ impl BoundAction {
+         "open_settings",
+         "open_dictionary",
+         "take_screenshot",
++        // 自改版：选中文字加词到 Excel 码表。热键经 `dispatch_bound_action_hotkey` 解析动作名，
++        // 不在此列会被当成「未启用」而静默无反应。
++        "add_sheet_word",
+     ];
+ 
+     /// 该动作是否只能绑无字符键（修饰键）。
+@@ -4980,6 +4983,10 @@ pub struct KeysConfig {
      pub quick_input_select: String,
      #[serde(default = "default_take_screenshot")]
      pub take_screenshot: String,
@@ -107,7 +117,7 @@ index eb04c50..2fbb3bc 100644
      /// 软键盘面板开关热键。
      ///
      /// 默认绑定住在本字段而不是 [`Self::key_actions`]：那张表四层深合并表达不了删除，写在 L2 的
-@@ -5099,6 +5103,9 @@ fn default_toggle_t2s() -> String {
+@@ -5099,6 +5106,9 @@ fn default_toggle_t2s() -> String {
  fn default_take_screenshot() -> String {
      "ctrl+shift+f11".to_string()
  }
@@ -117,7 +127,7 @@ index eb04c50..2fbb3bc 100644
  fn default_softkeyboard() -> String {
      "ctrl+shift+k".to_string()
  }
-@@ -5277,6 +5284,7 @@ impl Default for KeysConfig {
+@@ -5277,6 +5287,7 @@ impl Default for KeysConfig {
              delete_candidate: default_delete_candidate(),
              quick_input_select: default_quick_input_select(),
              take_screenshot: default_take_screenshot(),
@@ -125,7 +135,7 @@ index eb04c50..2fbb3bc 100644
              softkeyboard: default_softkeyboard(),
              global_hotkeys: Vec::new(),
              legacy_schema_hotkeys: HashMap::new(),
-@@ -6773,6 +6781,10 @@ pub struct StatsConfig {
+@@ -6773,6 +6784,10 @@ pub struct StatsConfig {
      /// 填 ≥ 1 只会让显示值偏离真实手速。暂不进设置页。
      #[serde(default = "default_speed_factor")]
      pub speed_factor: f32,
@@ -136,7 +146,7 @@ index eb04c50..2fbb3bc 100644
  }
  
  fn default_speed_factor() -> f32 {
-@@ -6785,6 +6797,7 @@ impl Default for StatsConfig {
+@@ -6785,6 +6800,7 @@ impl Default for StatsConfig {
              enabled: true,
              track_english: true,
              speed_factor: default_speed_factor(),
@@ -144,6 +154,18 @@ index eb04c50..2fbb3bc 100644
          }
      }
  }
+diff --git a/wind_input/crates/wind-config/src/config_bound_action_chinese_only_tests.rs b/wind_input/crates/wind-config/src/config_bound_action_chinese_only_tests.rs
+index 4eb3653..de272bf 100644
+--- a/wind_input/crates/wind-config/src/config_bound_action_chinese_only_tests.rs
++++ b/wind_input/crates/wind-config/src/config_bound_action_chinese_only_tests.rs
+@@ -18,6 +18,7 @@ fn chinese_only_covers_every_dispatch_action() {
+         ("open_settings", false),
+         ("open_dictionary", false),
+         ("take_screenshot", false),
++        ("add_sheet_word", false),
+         // 只在中文态有意义。
+         ("toggle_punct", true),
+         ("toggle_s2t", true),
 diff --git a/wind_input/crates/wind-config/src/config_schema.rs b/wind_input/crates/wind-config/src/config_schema.rs
 index 9371aea..fc3a6d9 100644
 --- a/wind_input/crates/wind-config/src/config_schema.rs
@@ -177,10 +199,26 @@ index 6d13a6c..4be591f 100644
              if let Some(raw) = parse_hotkey(value) {
                  result.key_down.push(HotkeyEntry {
 diff --git a/wind_input/crates/wind-config/src/hotkey_tests.rs b/wind_input/crates/wind-config/src/hotkey_tests.rs
-index bbb0f13..82842a8 100644
+index bbb0f13..03f9b08 100644
 --- a/wind_input/crates/wind-config/src/hotkey_tests.rs
 +++ b/wind_input/crates/wind-config/src/hotkey_tests.rs
-@@ -1184,3 +1184,23 @@ fn reverse_hotkey_policy_is_global_chinese_only() {
+@@ -950,6 +950,7 @@ fn combo_keys_accept_the_whole_bound_action_domain() {
+         "open_settings",
+         "open_dictionary",
+         "take_screenshot",
++        "add_sheet_word",
+         // B 类进 overlay
+         "temp_pinyin",
+         "temp_english",
+@@ -1003,6 +1004,7 @@ fn combo_key_policy_bits_split_by_verb() {
+         ("open_settings", false, false),
+         ("open_dictionary", false, false),
+         ("take_screenshot", false, false),
++        ("add_sheet_word", false, false),
+         ("toggle_punct", true, false),
+         ("toggle_s2t", true, false),
+         ("toggle_t2s", true, false),
+@@ -1184,3 +1186,31 @@ fn reverse_hotkey_policy_is_global_chinese_only() {
      assert_eq!(p & HOTKEY_POLICY_CHINESE_ONLY, HOTKEY_POLICY_CHINESE_ONLY);
      assert_eq!(p & HOTKEY_POLICY_GLOBAL, HOTKEY_POLICY_GLOBAL);
  }
@@ -203,6 +241,14 @@ index bbb0f13..82842a8 100644
 +    assert_eq!(default[0], parse_hotkey("ctrl+alt+i").unwrap());
 +    assert!(bound("none").is_empty(), "none 即不绑");
 +    assert!(bound("").is_empty(), "清空即不绑");
++}
++
++#[test]
++fn add_sheet_word_action_parses_as_an_enabled_bound_action() {
++    // 热键命中后协调器按 `BoundAction::parse` 解析动作名；解析成「未启用」就会静默没反应。
++    let parsed = crate::config::BoundAction::parse("add_sheet_word");
++    assert!(parsed.is_enabled(), "add_sheet_word 必须是可分派的动作");
++    assert!(matches!(parsed, crate::config::BoundAction::Action(_)));
 +}
 diff --git a/wind_input/crates/wind-config/tests/it/resource_layer_gates.rs b/wind_input/crates/wind-config/tests/it/resource_layer_gates.rs
 index 7087877..d4fa9ed 100644

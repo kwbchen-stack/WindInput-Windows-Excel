@@ -1,9 +1,17 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v20
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v21
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v21 变更（2026-12-05：修复 Ctrl+Alt+I 按了没反应）
+
+**现象**：v20 里按 `Ctrl+Alt+I` 没有任何提示。**原因**：热键命中后，协调器先用 `BoundAction::parse` 解析动作名，只认 `BoundAction::DISPATCH_ACTIONS` 白名单里的动词；`add_sheet_word` 当时只加进了 `dispatch_hotkey` 的 match，没登记白名单，被判成「未启用」，热键被静默忽略。
+**修复**：把 `add_sheet_word` 加入 `DISPATCH_ACTIONS`（`config.rs`），并补测试：`config_bound_action_chinese_only_tests`（给新动词表态：两种中英态都生效）、`hotkey_tests`（动词表加一项；新增 `add_sheet_word_action_parses_as_an_enabled_bound_action` 回归测试）。
+**移植要点**：新增一个热键动词必须同时登记三处：`DISPATCH_ACTIONS`、`dispatch_hotkey` 的 match 臂、`Compiler::compile` 里的固定字段（并给 `chinese_only` 测试表态）。
 
 ---
 
@@ -18,7 +26,7 @@
 4. 追加一行 `编码<Tab>词` 到 Excel 同文件夹的 `待加词.txt`，随即 `reload_sheet_schema` 重建方案词库，词立即可打，排在同编码已有候选之后（待加词条权重 1，表格候选权重 10→1）；toast 回显「已加入：词 编码」。
 5. 方案文件 `install/wubi86.schema.toml` 新增第二个词库 `wubi86_pending`（`待加词.txt`）；`install.ps1` 在 Excel 旁自动建空文件。待加词文件也纳入文件变更通知（`sheet_dict_sources` 同时返回表格与 `待加词.txt`），宏清空它时输入法自动重读，无轮询。
 
-**Excel 端**：宏 `并入待加词`（`并入待加词-v20.bas`，导入到宏所在的工作簿 / 个人宏工作簿）：读 `待加词.txt`；对所有 A1 为「编码」的工作表再查一遍重复；该编码行已存在 → 写在这一行最后一个候选的后一格；行不存在 → 主码表最后一行新增；新写入单元格填充黄色；候选格已满的词保留在文件里；不自动保存，用户检查后自己 Ctrl+S。
+**Excel 端**：宏 `并入待加词`（`并入待加词-v21.bas`，导入到宏所在的工作簿 / 个人宏工作簿）：读 `待加词.txt`；对所有 A1 为「编码」的工作表再查一遍重复；该编码行已存在 → 写在这一行最后一个候选的后一格；行不存在 → 主码表最后一行新增；新写入单元格填充黄色；候选格已满的词保留在文件里；不自动保存，用户检查后自己 Ctrl+S。
 
 **文件改动**：新增 `wind-coordinator/src/coordinator/sheet_word.rs`（+tests）；`wind-dict/src/sheet_source.rs`（`PENDING_WORDS_FILE`、`parse_pending_words`、`pending_to_rime_text`）与 `codetable.rs::read_source`（待加词转 rime 文本，文件不存在按空处理）；`wind-engine/src/manager.rs`（`sheet_dict_sources` 纳入待加词，`sheet_caches_fresh` 只核对表格）；`wind-config`（`keys.add_sheet_word`、schema、热键编译、测试）；`coordinator.rs`（`dispatch_hotkey` 加 `add_sheet_word` 臂）；`data/config.toml`。
 **已知局限**：靠合成 Ctrl+C 取词，少数不支持复制的程序取不到；原剪贴板为空或非文本时，选中的词会留在剪贴板里；只支持码表方案、Windows。
