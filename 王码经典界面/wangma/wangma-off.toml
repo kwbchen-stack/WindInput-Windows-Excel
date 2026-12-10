@@ -3,11 +3,9 @@
 name = "default"
 
 [ui.candidate]
-layout = "horizontal"
 preedit_display = "app_inline"
 pager_in_preedit = false
 min_window_width_vertical = 0
-per_page = 7
 
 # 状态条恢复出厂顺序，并保留「王」「清」两个按钮
 [ui.toolbar]

@@ -1,5 +1,5 @@
 diff --git a/data/config.toml b/data/config.toml
-index 76a9da2..5efbc61 100644
+index 76a9da2..62b7e4e 100644
 --- a/data/config.toml
 +++ b/data/config.toml
 @@ -1170,6 +1170,13 @@ toggle_t2s = "none"
@@ -16,17 +16,7 @@ index 76a9da2..5efbc61 100644
  # 软键盘面板的开关键，清空表示不绑（面板仍可从工具栏与主菜单打开）。
  # 默认绑定写在这里而不是 key_actions：key_actions 逐键深合并，本文件里的条目用户在设置页
  # 删掉后每次加载都会被合并回来；本字段是普通标量，清空即禁用。
-@@ -1398,6 +1405,9 @@ flip_when_above = false
- swap_preedit_when_above = false
- # 完全不显示候选窗（与上翻无关的独立开关，盲打用）。
- hide_window = false
-+# 自改版：王码主题（ui.theme.name = "wangma"）下候选框横排（true）/ 竖排（false）。右键菜单「候选横排（王码）」切换并记住；
-+# 王码主题下横排每页 7 个、竖排每页 10 个，并覆盖上面的 layout / per_page。
-+wangma_horizontal = false
- # 双击候选窗空白处（编码栏、内边距）把候选窗画面截图到剪贴板。候选项上单击即选词，故只认空白处。
- double_click_screenshot = false
- 
-@@ -1752,6 +1762,9 @@ track_english = true
+@@ -1752,6 +1759,9 @@ track_english = true
  # 打字速度的修正系数，只作用于速度展示，不影响任何字数统计。
  # 打错后退格重打会让字符计两遍而耗时只算一遍，速度恒偏高，所以默认取小于 1 做折价；填 1 或更大会让显示值偏离真实手速。
  speed_factor = 0.85
@@ -107,7 +97,7 @@ index 607cee1..744cdc6 100644
  
  [[package]]
 diff --git a/wind_input/crates/wind-config/src/config.rs b/wind_input/crates/wind-config/src/config.rs
-index eb04c50..e40de3f 100644
+index eb04c50..f3b5894 100644
 --- a/wind_input/crates/wind-config/src/config.rs
 +++ b/wind_input/crates/wind-config/src/config.rs
 @@ -1497,6 +1497,9 @@ impl BoundAction {
@@ -170,36 +160,7 @@ index eb04c50..e40de3f 100644
              softkeyboard: default_softkeyboard(),
              global_hotkeys: Vec::new(),
              legacy_schema_hotkeys: HashMap::new(),
-@@ -5332,6 +5364,9 @@ impl Default for OverflowConfig {
- 
- // ───────────────────────── ui（外观）─────────────────────────
- 
-+/// 自改版：王码主题的目录名（`ui.theme.name`）。
-+pub const WANGMA_THEME_NAME: &str = "wangma";
-+
- fn default_per_page() -> usize {
-     7
- }
-@@ -6035,6 +6070,10 @@ pub struct UiCandidateConfig {
-     pub syllable_separator: String,
-     #[serde(default)]
-     pub hide_window: bool,
-+    /// 自改版：王码主题（`ui.theme.name = "wangma"`）下候选框用横排（true）还是竖排（false，默认）。
-+    /// 右键菜单「候选横排（王码）」切换并记住；只在主题为王码时生效，见 [`Config::apply_wangma_layout`]。
-+    #[serde(default)]
-+    pub wangma_horizontal: bool,
-     /// 候选文本字号：0（默认）= 跟随主题 `behavior.font_size`，>0 = 用户指定。
-     ///
-     /// 0 号字本身不合法，故可作「跟随」哨兵（R3「外观覆盖主题」）。旧的 `font_size_follow_theme`
-@@ -6318,6 +6357,7 @@ impl Default for UiCandidateConfig {
-             preedit_display: default_preedit_display(),
-             syllable_separator: default_syllable_separator(),
-             hide_window: false,
-+            wangma_horizontal: false,
-             font_size: 0.0,
-             pager_bar_display: ByLayout::default(),
-             page_number_display: ByLayout::default(),
-@@ -6773,6 +6813,10 @@ pub struct StatsConfig {
+@@ -6773,6 +6805,10 @@ pub struct StatsConfig {
      /// 填 ≥ 1 只会让显示值偏离真实手速。暂不进设置页。
      #[serde(default = "default_speed_factor")]
      pub speed_factor: f32,
@@ -210,7 +171,7 @@ index eb04c50..e40de3f 100644
  }
  
  fn default_speed_factor() -> f32 {
-@@ -6785,6 +6829,7 @@ impl Default for StatsConfig {
+@@ -6785,6 +6821,7 @@ impl Default for StatsConfig {
              enabled: true,
              track_english: true,
              speed_factor: default_speed_factor(),
@@ -218,33 +179,6 @@ index eb04c50..e40de3f 100644
          }
      }
  }
-@@ -8348,6 +8393,18 @@ impl Config {
-         parsed.value
-     }
- 
-+    /// 自改版：王码主题下的候选排布由 `ui.candidate.wangma_horizontal` 决定（横排每页 7 个、竖排每页 10 个），
-+    /// 覆盖文件里的 layout / per_page；其他主题不动。只改内存值，不写回用户文件。幂等。
-+    /// 这样「王」按钮 / Ctrl+Alt+W 切到王码时，自动恢复上次选的横排或竖排。
-+    pub fn apply_wangma_layout(&mut self) {
-+        if self.ui.theme.name.trim() != WANGMA_THEME_NAME {
-+            return;
-+        }
-+        let horizontal = self.ui.candidate.wangma_horizontal;
-+        self.ui.candidate.layout = if horizontal { "horizontal" } else { "vertical" }.to_string();
-+        self.ui.candidate.per_page = if horizontal { 7 } else { 10 };
-+    }
-+
-     /// 归一化 + 存量迁移（如 per_page=0 视为未设置）。幂等。
-     ///
-     /// 必须挂在所有配置生效的必经之路上，由 `ConfigBundle::build` 统一调用，而不只在 `load()`：
-@@ -8356,6 +8413,7 @@ impl Config {
-         if self.ui.candidate.per_page == 0 {
-             self.ui.candidate.per_page = default_per_page();
-         }
-+        self.apply_wangma_layout();
-         self.migrate_quick_mix_pinyin_member();
-         self.migrate_quick_input_legacy_member();
-         self.migrate_letter_trigger_keys();
 diff --git a/wind_input/crates/wind-config/src/config_bound_action_chinese_only_tests.rs b/wind_input/crates/wind-config/src/config_bound_action_chinese_only_tests.rs
 index 4eb3653..de272bf 100644
 --- a/wind_input/crates/wind-config/src/config_bound_action_chinese_only_tests.rs
@@ -258,7 +192,7 @@ index 4eb3653..de272bf 100644
          ("toggle_punct", true),
          ("toggle_s2t", true),
 diff --git a/wind_input/crates/wind-config/src/config_schema.rs b/wind_input/crates/wind-config/src/config_schema.rs
-index 9371aea..f5b4b8b 100644
+index 9371aea..1d3915f 100644
 --- a/wind_input/crates/wind-config/src/config_schema.rs
 +++ b/wind_input/crates/wind-config/src/config_schema.rs
 @@ -599,6 +599,9 @@ static REGISTRY: &[ConfigField] = &[
@@ -271,15 +205,7 @@ index 9371aea..f5b4b8b 100644
      f("keys.softkeyboard", Str),
      f("keys.global_hotkeys", StrList),
      // `keys.schema_hotkeys` 已废弃、不登记：改写进 key_actions（`switch_schema:<id>`），无兼容
-@@ -625,6 +628,7 @@ static REGISTRY: &[ConfigField] = &[
-     ),
-     f("ui.candidate.syllable_separator", Str),
-     f("ui.candidate.hide_window", Bool),
-+    f("ui.candidate.wangma_horizontal", Bool),
-     // 候选窗首显策略的全局默认档。per-app 覆盖走 compat.toml（右键菜单管理），
-     // 那里的「跟随全局」一档就是回到本键。
-     f(
-@@ -771,6 +775,7 @@ static REGISTRY: &[ConfigField] = &[
+@@ -771,6 +774,7 @@ static REGISTRY: &[ConfigField] = &[
      f("stats.enabled", Bool),
      f("stats.track_english", Bool),
      f("stats.speed_factor", Float),
@@ -308,7 +234,7 @@ index 6d13a6c..34649d7 100644
              if let Some(raw) = parse_hotkey(value) {
                  result.key_down.push(HotkeyEntry {
 diff --git a/wind_input/crates/wind-config/src/hotkey_tests.rs b/wind_input/crates/wind-config/src/hotkey_tests.rs
-index bbb0f13..8883278 100644
+index bbb0f13..8455da3 100644
 --- a/wind_input/crates/wind-config/src/hotkey_tests.rs
 +++ b/wind_input/crates/wind-config/src/hotkey_tests.rs
 @@ -950,6 +950,7 @@ fn combo_keys_accept_the_whole_bound_action_domain() {
@@ -327,7 +253,7 @@ index bbb0f13..8883278 100644
          ("toggle_punct", true, false),
          ("toggle_s2t", true, false),
          ("toggle_t2s", true, false),
-@@ -1184,3 +1186,90 @@ fn reverse_hotkey_policy_is_global_chinese_only() {
+@@ -1184,3 +1186,49 @@ fn reverse_hotkey_policy_is_global_chinese_only() {
      assert_eq!(p & HOTKEY_POLICY_CHINESE_ONLY, HOTKEY_POLICY_CHINESE_ONLY);
      assert_eq!(p & HOTKEY_POLICY_GLOBAL, HOTKEY_POLICY_GLOBAL);
  }
@@ -377,47 +303,6 @@ index bbb0f13..8883278 100644
 +    cfg.keys.add_sheet_word_enabled = true;
 +    assert_eq!(cfg.keys.active_add_sheet_word(), "ctrl+alt+j");
 +}
-+
-+#[test]
-+fn wangma_theme_layout_follows_the_remembered_switch() {
-+    // 非王码主题：开关再怎么设都不碰排布。
-+    let mut cfg = Config::default();
-+    cfg.ui.candidate.wangma_horizontal = true;
-+    cfg.ui.candidate.layout = "vertical".to_string();
-+    cfg.ui.candidate.per_page = 9;
-+    cfg.apply_wangma_layout();
-+    assert_eq!(cfg.ui.candidate.layout, "vertical");
-+    assert_eq!(cfg.ui.candidate.per_page, 9);
-+
-+    // 王码 + 竖排（默认）：竖排、每页 10。
-+    let mut cfg = Config::default();
-+    cfg.ui.theme.name = "wangma".to_string();
-+    cfg.normalize();
-+    assert!(!cfg.ui.candidate.wangma_horizontal, "默认竖排");
-+    assert_eq!(cfg.ui.candidate.layout, "vertical");
-+    assert_eq!(cfg.ui.candidate.per_page, 10);
-+
-+    // 王码 + 横排：横排、每页 7，覆盖文件里残留的竖排 / 10。
-+    cfg.ui.candidate.wangma_horizontal = true;
-+    cfg.normalize();
-+    assert_eq!(cfg.ui.candidate.layout, "horizontal");
-+    assert_eq!(cfg.ui.candidate.per_page, 7);
-+
-+    // 幂等；主题名带空白也认。
-+    cfg.ui.theme.name = " wangma ".to_string();
-+    cfg.normalize();
-+    cfg.normalize();
-+    assert_eq!(cfg.ui.candidate.layout, "horizontal");
-+    assert_eq!(cfg.ui.candidate.per_page, 7);
-+
-+    // 切回别的主题后，不再被覆盖（内存值留着也无妨，由文件里的值重新加载）。
-+    let mut other = Config::default();
-+    other.ui.theme.name = "default".to_string();
-+    other.ui.candidate.wangma_horizontal = true;
-+    other.normalize();
-+    assert_eq!(other.ui.candidate.layout, "horizontal");
-+    assert_eq!(other.ui.candidate.per_page, 7);
-+}
 diff --git a/wind_input/crates/wind-config/tests/it/resource_layer_gates.rs b/wind_input/crates/wind-config/tests/it/resource_layer_gates.rs
 index 7087877..d4fa9ed 100644
 --- a/wind_input/crates/wind-config/tests/it/resource_layer_gates.rs
@@ -457,7 +342,7 @@ index b93d3fe..e457495 100644
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
-index 42a03d6..3ff075f 100644
+index 42a03d6..95d34df 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
 @@ -22,9 +22,11 @@ pub(crate) mod fullscreen_watch;
@@ -519,7 +404,63 @@ index 42a03d6..3ff075f 100644
              stat_recorded: std::sync::atomic::AtomicBool::new(false),
              commit_code_pending: std::sync::atomic::AtomicBool::new(false),
              commit_code_forced: std::sync::atomic::AtomicBool::new(false),
-@@ -7621,6 +7642,7 @@ impl Coordinator {
+@@ -7066,19 +7087,28 @@ impl Coordinator {
+     /// ① 用户 `ui.candidate.index_labels` 显式设了该槽位 → 用之；
+     /// ② 否则当前主题 `views.index.labels` 有非空槽位 → 用之；
+     /// ③ 否则回退默认 (i+1)，第 10 个写 `0`，与选它的物理键对应。
++    ///
++    /// 自改版：横排时，**主题**给的序号去掉末尾的冒号（`1:` → `1`），竖排保持原样；用户自己设的
++    /// `index_labels` 一律原样。判据见 [`strip_index_colon`]。
+     fn resolve_index_label(
+         &self,
+         cand_cfg: &wind_config::config::UiCandidateConfig,
+         i: usize,
++        horizontal: bool,
+     ) -> String {
+-        pick_index_label(
++        let label = pick_index_label(
+             cand_cfg,
+             &self
+                 .theme_index_labels
+                 .lock()
+                 .unwrap_or_else(|e| e.into_inner()),
+             i,
+-        )
++        );
++        if horizontal && cand_cfg.user_index_label(i).is_none() {
++            strip_index_colon(&label)
++        } else {
++            label
++        }
+     }
+ 
+     /// 展开态带序号的格子（平铺下标区间 `(起点, 个数)`）：从高亮行行首起，按
+@@ -7241,6 +7271,8 @@ impl Coordinator {
+         // 展开态带序号的格子（平铺下标区间）：从高亮行行首起，按 `grid_index_fill` 往下顺延，
+         // 与数字键的选择范围 `select_range` 同源。
+         let grid_index = self.grid_index_of(state, grid_range);
++        // 自改版：当前是否横排（序号去冒号用）；与下发给渲染端的方向同源。
++        let horizontal = !self.desired_orientation(state).vertical;
+         // 候选序号标签：数字透镜录表达式时选词改用字母标签 a/b/c（实例关了字母选词除外），其余正常
+         // 序号。自由输入（Free 透镜）下没有键能按序号选，仍照常显示序号：外观一致，且快捷输入历史置
+         // 首、候选一多时序号是辨认「第几条」的唯一参照。选词靠空格、方向键与
+@@ -7369,12 +7401,12 @@ impl Coordinator {
+                         // 带序号的格子从高亮行行首起顺延编号；其余格子的序号渲染端画成透明，
+                         // 这里照列号给一个，只为占住同样的宽度。
+                         if (from..from + count).contains(&i) {
+-                            self.resolve_index_label(cand_cfg, i - from)
++                            self.resolve_index_label(cand_cfg, i - from, horizontal)
+                         } else {
+-                            self.resolve_index_label(cand_cfg, i % per_page)
++                            self.resolve_index_label(cand_cfg, i % per_page, horizontal)
+                         }
+                     } else {
+-                        self.resolve_index_label(cand_cfg, i)
++                        self.resolve_index_label(cand_cfg, i, horizontal)
+                     },
+                     tooltip,
+                     comment,
+@@ -7621,6 +7653,7 @@ impl Coordinator {
                  doc_fingerprint,
              } => self.show_tooltip_menu(x, y, candidate, hit, doc_fingerprint),
              UiEvent::RequestInputDiagMenu { x, y } => self.show_input_diag_menu(x, y),
@@ -527,7 +468,7 @@ index 42a03d6..3ff075f 100644
              UiEvent::SystemThemeChanged => self.on_system_theme_changed(),
              UiEvent::CandidateFlipped(v) => self
                  .candidate_flipped
-@@ -8706,6 +8728,11 @@ impl Coordinator {
+@@ -8706,6 +8739,11 @@ impl Coordinator {
                  self.trigger_screenshot();
                  true
              }
@@ -539,7 +480,7 @@ index 42a03d6..3ff075f 100644
              // macOS 桌面专属：Windows 上该动作由 ctfmon 原生处理，本进程收不到、也不该处理；
              // headless（无 desktop-ui）落 `_` 臂 debug 忽略。
              #[cfg(all(feature = "desktop-ui", target_os = "macos"))]
-@@ -8765,6 +8792,17 @@ impl Coordinator {
+@@ -8765,6 +8803,17 @@ impl Coordinator {
                  action: name.clone(),
              });
          }
@@ -557,7 +498,7 @@ index 42a03d6..3ff075f 100644
          // macOS：activate_ime 也走本进程的 Carbon 全局热键。它不读 keys.global_hotkeys（那个列表是
          // 「哪些动作要额外提升为全局」），其语义本来只有全局一种；Windows 上由 ctfmon 从注册表接管，
          // macOS 无对应机制，故配了就注册，与 sync_direct_switch_hotkey 的 Windows 分支一致。
-@@ -9688,6 +9726,8 @@ impl Coordinator {
+@@ -9688,6 +9737,8 @@ impl Coordinator {
          {
              log.push((source, text.to_string()));
          }
@@ -566,12 +507,45 @@ index 42a03d6..3ff075f 100644
          let collector = match self.stat_collector.as_ref() {
              Some(c) => c,
              None => return,
+@@ -10618,6 +10669,32 @@ mod exit_flush_tests {
+ #[path = "coordinator_syllable_separator_app_tests.rs"]
+ mod syllable_separator_app_tests;
+ 
++/// 自改版：去掉序号末尾的冒号（半角 `:` 或全角 `：`），只有「冒号之前还有内容」才去，
++/// 避免把纯 `:` 的序号变成空串。
++pub(crate) fn strip_index_colon(label: &str) -> String {
++    match label.strip_suffix([':', '：']) {
++        Some(rest) if !rest.is_empty() => rest.to_string(),
++        _ => label.to_string(),
++    }
++}
++
++#[cfg(test)]
++mod strip_index_colon_tests {
++    use super::strip_index_colon;
++
++    #[test]
++    fn strips_one_trailing_colon_only_when_something_precedes_it() {
++        assert_eq!(strip_index_colon("1:"), "1");
++        assert_eq!(strip_index_colon("0："), "0");
++        assert_eq!(strip_index_colon("(1)"), "(1)");
++        assert_eq!(strip_index_colon("1"), "1");
++        assert_eq!(strip_index_colon(":"), ":");
++        assert_eq!(strip_index_colon("："), "：");
++        assert_eq!(strip_index_colon("1::"), "1:");
++        assert_eq!(strip_index_colon(""), "");
++    }
++}
++
+ /// [`Coordinator::resolve_index_label`] 的裁决本体（主题槽位由调用方给）：设置端预览按
+ /// 被预览主题的槽位取，与实时候选窗同一条规则。
+ pub(crate) fn pick_index_label(
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
-index 0000000..e079b6e
+index 0000000..0935edf
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,505 @@
 +//! 快捷加词到 Excel 码表（自改版）：在任意程序里选中文字按 `Ctrl+Alt+I`（系统全局热键），词记进 Excel 旁边的「待加词.txt」。
 +//!
 +//! 为什么不直接改 Excel：码表文件很大，每次打开都很慢，而且 Excel 开着时文件被占用。
@@ -863,25 +837,34 @@ index 0000000..e079b6e
 +        }
 +    }
 +
-+    /// 菜单「候选横排（王码）」：切换并记住王码主题的横 / 竖排，立即生效。
-+    /// 只写 `ui.candidate.wangma_horizontal`，实际排布由 `Config::apply_wangma_layout` 在配置加载时推出，
-+    /// 所以与「王」按钮、Ctrl+Alt+W 的切换走同一条路，互不打架。
-+    pub(crate) fn toggle_wangma_horizontal(&self) {
-+        let next = !self.rt().config.ui.candidate.wangma_horizontal;
++    /// 菜单「候选横排」：在全局 `ui.candidate.layout` 的横排 / 竖排之间切换，立即生效。
++    /// 与设置页「候选窗排列」是同一个值，两边互相同步。
++    /// 方案文件 / 方案单独设置（`schema_overrides`）里写了排列的话，它优先于全局，这里会提示。
++    pub(crate) fn toggle_candidate_horizontal(&self) {
++        let now_horizontal = self.rt().config.ui.candidate.layout == "horizontal";
++        let next = if now_horizontal { "vertical" } else { "horizontal" };
 +        let saved = Config::set_user_value(
-+            &["ui", "candidate", "wangma_horizontal"],
-+            toml::Value::Boolean(next),
++            &["ui", "candidate", "layout"],
++            toml::Value::String(next.to_string()),
 +        );
 +        if let Err(e) = saved {
-+            warn!("wangma: 保存横排开关失败: {e}");
-+            self.toast_sheet_word("没能保存横排设置", ToastKind::Error);
++            warn!("候选横排: 保存排列失败: {e}");
++            self.toast_sheet_word("没能保存排列设置", ToastKind::Error);
 +            return;
 +        }
 +        self.reload_user_config_quiet(true);
-+        self.toast_sheet_word(
-+            if next { "王码候选：横排" } else { "王码候选：竖排" },
-+            ToastKind::Info,
-+        );
++        let blocked = self.schema_layout_intent() != wind_config::LayoutIntent::Follow;
++        if blocked {
++            self.toast_sheet_word(
++                "当前方案单独设了候选排列，优先于这里；请在设置里把该方案改成「跟随全局」",
++                ToastKind::Error,
++            );
++        } else {
++            self.toast_sheet_word(
++                if next == "horizontal" { "候选：横排" } else { "候选：竖排" },
++                ToastKind::Info,
++            );
++        }
 +    }
 +
 +    /// 菜单「打开待加词」：用记事本打开待加词文件，没有就先建一个空的。
@@ -2115,7 +2098,7 @@ index 0000000..332fbaf
 +    let _ = std::fs::remove_dir_all(&user);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..4795c49 100644
+index 4687140..7852b7c 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
 @@ -252,6 +252,13 @@ impl Coordinator {
@@ -2128,32 +2111,31 @@ index 4687140..4795c49 100644
 +            MenuCmd::ToggleSheetWordHotkey => self.toggle_sheet_word_hotkey(),
 +            MenuCmd::OpenMainSheet => self.open_main_sheet(),
 +            MenuCmd::OpenSheetSortTool => self.open_sheet_sort_tool(),
-+            MenuCmd::ToggleWangmaHorizontal => self.toggle_wangma_horizontal(),
++            MenuCmd::ToggleCandidateHorizontal => self.toggle_candidate_horizontal(),
              MenuCmd::OpenSettings => self.open_settings(None),
              MenuCmd::OpenDictionary => self.open_dictionary(),
              MenuCmd::OpenAbout => self.open_settings(Some("about")),
-@@ -1955,7 +1962,19 @@ impl Coordinator {
+@@ -1955,7 +1962,18 @@ impl Coordinator {
                  self.soft_keyboard_menu_item(),
              ]);
          }
 -        items.extend([M::submenu("主题", theme_children), M::separator()]);
 +        items.push(M::submenu("主题", theme_children));
 +        {
-+            // 自改版：王码主题的候选横排 / 竖排开关；非王码主题下置灰（它只管王码）。
-+            let cfg = &self.rt().config;
-+            let is_wangma = cfg.ui.theme.name.trim() == wind_config::config::WANGMA_THEME_NAME;
++            // 自改版：候选横排 / 竖排开关，直接读写全局 `ui.candidate.layout`（与设置页同一个值）。
++            let horizontal = self.rt().config.ui.candidate.layout == "horizontal";
 +            items.push(M::leaf(
-+                "候选横排（王码）",
-+                cmd(MenuCmd::ToggleWangmaHorizontal),
-+                is_wangma,
-+                is_wangma && cfg.ui.candidate.wangma_horizontal,
++                "候选横排",
++                cmd(MenuCmd::ToggleCandidateHorizontal),
++                true,
++                horizontal,
 +            ));
 +        }
 +        items.push(M::separator());
          // 立即同步单独一组，放在重载配置 / 重启服务之上
          if self.sync_enabled() {
              items.push(M::leaf(
-@@ -1973,6 +1992,28 @@ impl Coordinator {
+@@ -1973,6 +1991,28 @@ impl Coordinator {
              M::submenu("应用独立配置", per_app_children),
              M::submenu("高级", advanced_children),
              M::separator(),
@@ -5205,7 +5187,7 @@ index b43bad3..ae546ad 100644
  pub use toolbar::*;
 +pub use word_freq::*;
 diff --git a/wind_input/crates/wind-ui-types/src/menu.rs b/wind_input/crates/wind-ui-types/src/menu.rs
-index 520b42c..6f2e34f 100644
+index 520b42c..d48dbfb 100644
 --- a/wind_input/crates/wind-ui-types/src/menu.rs
 +++ b/wind_input/crates/wind-ui-types/src/menu.rs
 @@ -109,6 +109,20 @@ pub enum MenuCmd {
@@ -5224,8 +5206,8 @@ index 520b42c..6f2e34f 100644
 +    OpenMainSheet,
 +    /// 打开黄行调序工具（自改版）。
 +    OpenSheetSortTool,
-+    /// 王码主题候选框横排 / 竖排切换（自改版）。
-+    ToggleWangmaHorizontal,
++    /// 候选框横排 / 竖排切换（自改版，改全局 ui.candidate.layout）。
++    ToggleCandidateHorizontal,
      /// 打开用户数据目录（配置/词库等用户数据所在目录）
      OpenConfigDir,
      /// 打开应用程序目录（exe 所在目录，高级菜单）
@@ -5239,7 +5221,7 @@ index 520b42c..6f2e34f 100644
 +                MenuCmd::ToggleSheetWordHotkey => 141,
 +                MenuCmd::OpenMainSheet => 142,
 +                MenuCmd::OpenSheetSortTool => 143,
-+                MenuCmd::ToggleWangmaHorizontal => 144,
++                MenuCmd::ToggleCandidateHorizontal => 144,
                  MenuCmd::IconBadgeStyle(i) => 10000 + i as i32,
                  MenuCmd::SoftKeyboardPage(i) => 11000 + i as i32,
                  MenuCmd::InputDiagToggleSection(i) => 8000 + i as i32,
@@ -5253,7 +5235,7 @@ index 520b42c..6f2e34f 100644
 +            141 => MenuCmd::ToggleSheetWordHotkey,
 +            142 => MenuCmd::OpenMainSheet,
 +            143 => MenuCmd::OpenSheetSortTool,
-+            144 => MenuCmd::ToggleWangmaHorizontal,
++            144 => MenuCmd::ToggleCandidateHorizontal,
              10000..=10099 => MenuCmd::IconBadgeStyle((id - 10000) as u8),
              11000..=11999 => MenuCmd::SoftKeyboardPage((id - 11000) as usize),
              8000..=8999 => MenuCmd::InputDiagToggleSection((id - 8000) as u8),
@@ -5406,7 +5388,7 @@ index c397d5c..054e119 100644
                          if let Some(h) = input_diag_hud.as_ref() {
                              h.copy_text();
 diff --git a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-index a9fd82b..0e306a1 100644
+index a9fd82b..f6d43da 100644
 --- a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
 +++ b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
 @@ -16,6 +16,13 @@ fn menu_cmd_id_roundtrip() {
@@ -5419,7 +5401,7 @@ index a9fd82b..0e306a1 100644
 +        MenuCmd::ToggleSheetWordHotkey,
 +        MenuCmd::OpenMainSheet,
 +        MenuCmd::OpenSheetSortTool,
-+        MenuCmd::ToggleWangmaHorizontal,
++        MenuCmd::ToggleCandidateHorizontal,
          MenuCmd::OpenConfigDir,
          MenuCmd::OpenAppDir,
          MenuCmd::OpenLogDir,

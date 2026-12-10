@@ -1,9 +1,20 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v27
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v28
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（v26 起另有 `patches/tsf-keyup-mirror.patch`，两个都要套）（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v28 变更（2026-12-09：候选横排改为全局开关 + 横排序号去冒号）
+
+**起因**：v27 的「候选横排（王码）」是王码专用的独立开关（`ui.candidate.wangma_horizontal`），会覆盖设置页的排列与每页个数，两边不同步。实测还发现：方案自己单独设的排列（`schema_overrides\wubi86.toml` 里 `[candidate] layout = "vertical"`）优先于全局，开关因此不生效（改成跟随全局并「重启服务」后恢复）。
+**做法**：①撤掉 `wangma_horizontal`、`apply_wangma_layout` 及相关配置键、预置项、测试。②右键菜单项改为「候选横排」（`MenuCmd::ToggleCandidateHorizontal`，id 仍为 144，所有主题可用），打勾 = 全局 `ui.candidate.layout == "horizontal"`；点击在 `horizontal` / `vertical` 间切换并写回用户配置、静默热重载。方案级排列优先于全局，所以切换后若 `schema_layout_intent() != Follow` 会弹提示，告诉用户改成「跟随全局」。③`resolve_index_label` 新增 `horizontal` 参数：横排且序号来自主题（用户自设的 `index_labels` 不动）时，`strip_index_colon` 去掉末尾 `:` / `：`（冒号前有内容才去）；`horizontal = !desired_orientation(state).vertical`，与实际下发给渲染端的方向同源。④「王」「清」的 `wangma-on/off.toml` 不再写 `layout` / `per_page`。
+**取舍**：横竖排与每页个数不再随主题切换（王码、清风共用）；横排去冒号是全局规则，只影响序号带冒号的主题（目前只有王码），竖排不变。用户配置里残留的 `wangma_horizontal` 是未知键，被忽略，无害。
+**验证**：新增 `strips_one_trailing_colon_only_when_something_precedes_it`；`wind-config` 800 项、`wind-coordinator` lib 1566 项与集成测试（`CI=1`，本机缺默认词库数据时会跳过，属环境原因）、菜单 id 往返测试通过；补丁在干净 v0.136.0 + 本补丁 + DLL 补丁上能套用。⚠ Windows 下菜单显示与横排实际效果需实机验。
+**部署**：只换 `wind_input.exe`（DLL 同 v26）；王码界面包 v13（`wangma-on/off.toml` 变了：需重新运行安装脚本或把两份 toml 覆盖到配置目录里的 `wangma\`，才不会再被「王」「清」按钮改回排列）。
+**回退**：`双击-还原原版.bat`；或回到 GitHub 上上一个提交（v27）。
 
 ---
 
