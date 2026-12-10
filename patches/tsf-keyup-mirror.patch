@@ -1,0 +1,255 @@
+diff --git a/wind_tsf/include/KeyEventSink.h b/wind_tsf/include/KeyEventSink.h
+index c13fd91..80779aa 100644
+--- a/wind_tsf/include/KeyEventSink.h
++++ b/wind_tsf/include/KeyEventSink.h
+@@ -4,6 +4,7 @@
+ #include "IPCClient.h"
+ #include "SkipKeyTable.h"
+ #include "PassthroughNote.h"
++#include "KeyUpMirrorPolicy.h"
+ #include "InputSequenceChar.h"
+ #include "ObservedKeyGate.h"
+ #include "ToggleTapPolicy.h"
+@@ -386,6 +387,7 @@ private:
+     static_assert(WindPassthrough::kVkLMenu == VK_LMENU, "VK 漂移");
+     static_assert(WindPassthrough::kVkRMenu == VK_RMENU, "VK 漂移");
+     static_assert(WindPassthrough::kVkPacket == VK_PACKET, "VK 漂移");
++    static_assert(wind::keyupmirror::kVkCapital == VK_CAPITAL, "VK 漂移");
+     static_assert(WindInputSeq::kVkSpace == VK_SPACE, "VK 漂移");
+     static_assert(WindInputSeq::kVkNumpad0 == VK_NUMPAD0, "VK 漂移");
+     static_assert(WindInputSeq::kVkNumpad9 == VK_NUMPAD9, "VK 漂移");
+@@ -415,6 +417,8 @@ private:
+             if (sink != nullptr && eaten != nullptr)
+             {
+                 sink->_passthrough.NoteKeyDown((uint32_t)vk, *eaten != FALSE, suppressed);
++                // keyup 镜像吃键：按最终结论记「这个键的 keydown 是否被我们吃下」，见 KeyUpMirrorPolicy.h。
++                sink->_keyUpMirror.NoteKeyDown((uint32_t)vk, *eaten != FALSE, suppressed);
+                 sink->_NoteInputSequenceAtExit(vk, *eaten != FALSE, suppressed);
+                 sink->_ReportObservedKeyAtExit(vk, lParam, fromTest, *eaten != FALSE, suppressed);
+             }
+@@ -499,6 +503,10 @@ private:
+     // 「自上一个 keydown 送达服务端以来有键进了宿主」的记账。规则与理由见 PassthroughNote.h；
+     // 消费点在 _SendKeyToService（仅 keydown 那一发），清理点在 ResetComposingState。
+     WindPassthrough::PassthroughState _passthrough;
++    // 「keydown 被我们吃下的键，其 keyup 也吃下」的记账（清风 Excel 码表版 v26 增补）。规则与理由见
++    // KeyUpMirrorPolicy.h；写入点是 PassthroughNoter 守卫，读取点是 OnTestKeyUp / OnKeyUp 末端。
++    // 刻意不进 ResetComposingState：提交收口发生在 keydown，之后才轮到这个键的 keyup。
++    wind::keyupmirror::KeyUpMirror _keyUpMirror;
+     uint32_t _pendingKeyUpKey;   // Key code of pending KeyUp toggle key
+     uint32_t _pendingKeyUpModifiers; // Modifiers when KeyDown was pressed
+     DWORD    _pendingKeyDownTime;    // GetTickCount() when toggle key was pressed down
+diff --git a/wind_tsf/include/KeyUpMirrorPolicy.h b/wind_tsf/include/KeyUpMirrorPolicy.h
+new file mode 100644
+index 0000000..f2a8e0f
+--- /dev/null
++++ b/wind_tsf/include/KeyUpMirrorPolicy.h
+@@ -0,0 +1,75 @@
++#pragma once
++
++#include <bitset>
++#include <cstdint>
++
++#include "PassthroughNote.h"
++
++// ============================================================================
++// KeyUpMirror —— 「keydown 被我们吃下的键，它的 keyup 也吃下」
++// ============================================================================
++//
++// 背景（清风 Excel 码表版 v26 增补，非官方行为）：
++//   普通键的 keydown 被 IME 吃下后，宿主只会看到 `key=Process` 的 keydown。keyup 若我们不吃，
++//   Chromium 系浏览器还会再收到一次**真实按键**的 keyup（`key=r` / `key=空格`），紧挨着
++//   `key=Process` 那一次。微软拼音 / 五笔、豆包都把 keyup 一并吃掉，宿主只看到一次。
++//   「我爱打字网」这类页面在**每次非组合态 keyup** 上判一次「是否打完」且不防重入：打完最后
++//   一个字（空格上屏）时两次 keyup 都不在组合中，结束逻辑执行两次，第二次开始时间已清零，
++//   用时被累加成当前时间戳，极速战场上传的成绩速度为 0。
++//
++// 规则：
++//   - keydown 出口（OnTestKeyDown / OnKeyDown 的 PassthroughNoter 守卫）按**最终** `*pfEaten`
++//     记账：吃下 → 记；没吃 → 清。后到者覆盖先到者，所以「Test 吃下、OnKeyDown 又吐回」
++//     （数字键吃了又吐）与「Test 放行、OnKeyDown 才吃」（Chrome / QQ 类宿主）都以最终结论为准。
++//   - keyup 末端：记账为「吃下」就 `*pfEaten = TRUE`。只在既有分支都没处理时才轮到本策略，
++//     既有的 keyup 逻辑（切换键、顶码、CapsLock、功能键）一律先跑完。
++//   - 自己注入的键（skip 表命中，`suppressed`）按没吃记：重放键（`_ReplayKeyToHost`）注入的
++//     down+up 要原样到达宿主，不能被本策略吃掉。
++//   - 纯修饰键（含 Win）、CapsLock、自注入专用 VK（VK_PACKET / 异步提交触发键 / Alt 屏蔽键）
++//     永不插手：它们的 down/up 必须一致放行，由既有状态机负责。
++//
++// 刻意**不**在 ResetComposingState 里清记账：空格 / 数字键的 keydown 把组合提交，提交收口
++// 时会调 ResetComposingState，随后这个键的 keyup 才到。若在那里清，恰好漏掉本策略要治的
++// 那一次 keyup。记账只会被同一个 VK 的下一次 keydown 覆盖；陈旧的「吃下」记账最多让一个
++// 宿主从未见过 keydown 的 keyup 被吃掉，无害。
++//
++// 不含 Win32 头，以便 tests/key_up_mirror_test.cpp 用 g++ 直接编译。与 SkipKeyTable.h /
++// PassthroughNote.h 同一局限：只管记账语义，守卫挂在哪、keyup 末端在哪调，单测覆盖不到。
++namespace wind::keyupmirror
++{
++
++// 与 <winuser.h> 同值（KeyEventSink.h 有 static_assert 对账）。
++constexpr uint32_t kVkCapital = 0x14;
++
++/// 这个键的 keyup 是否归本策略管（排除项见文件头）。
++inline bool IsMirrorable(uint32_t vk)
++{
++    return vk < 256 && vk != kVkCapital && !WindPassthrough::IsBareModifier(vk) &&
++           !WindPassthrough::IsSelfInjectedVk(vk);
++}
++
++class KeyUpMirror
++{
++public:
++    /// 一次 keydown 的最终结论。
++    ///   `eaten`      —— 最终的 `*pfEaten`。
++    ///   `suppressed` —— skip 表命中（我们自己注入的键），一律按没吃记。
++    void NoteKeyDown(uint32_t vk, bool eaten, bool suppressed)
++    {
++        if (!IsMirrorable(vk))
++            return;
++        _eaten.set(vk, eaten && !suppressed);
++    }
++
++    /// keyup 末端调用：这个键的 keydown 最终被我们吃下了吗？对同一个键重复调用无妨
++    /// （宿主可能只调 OnTestKeyUp、只调 OnKeyUp，或两个都调）。
++    bool ShouldEatKeyUp(uint32_t vk) const { return IsMirrorable(vk) && _eaten.test(vk); }
++
++    /// 整表清空。目前没有调用点（见文件头：不进 ResetComposingState），留给测试与日后需要。
++    void Clear() { _eaten.reset(); }
++
++private:
++    std::bitset<256> _eaten;
++};
++
++} // namespace wind::keyupmirror
+diff --git a/wind_tsf/src/KeyEventSink.cpp b/wind_tsf/src/KeyEventSink.cpp
+index f97cec3..59b962e 100644
+--- a/wind_tsf/src/KeyEventSink.cpp
++++ b/wind_tsf/src/KeyEventSink.cpp
+@@ -1719,6 +1719,9 @@ STDAPI CKeyEventSink::OnTestKeyUp(ITfContext* pContext, WPARAM wParam, LPARAM lP
+         return S_OK;
+     }
+ 
++    // v26：keydown 被我们吃下的键，keyup 也吃下（见 KeyUpMirrorPolicy.h）。放在所有既有 keyup 分支之后。
++    if (_keyUpMirror.ShouldEatKeyUp((uint32_t)wParam))
++        *pfEaten = TRUE;
+     return S_OK;
+ }
+ 
+@@ -1853,6 +1856,9 @@ STDAPI CKeyEventSink::OnKeyUp(ITfContext* pContext, WPARAM wParam, LPARAM lParam
+         return S_OK;
+     }
+ 
++    // v26：keydown 被我们吃下的键，keyup 也吃下（见 KeyUpMirrorPolicy.h）。放在所有既有 keyup 分支之后。
++    if (_keyUpMirror.ShouldEatKeyUp((uint32_t)wParam))
++        *pfEaten = TRUE;
+     return S_OK;
+ }
+ 
+diff --git a/wind_tsf/tests/key_up_mirror_test.cpp b/wind_tsf/tests/key_up_mirror_test.cpp
+new file mode 100644
+index 0000000..3d54adf
+--- /dev/null
++++ b/wind_tsf/tests/key_up_mirror_test.cpp
+@@ -0,0 +1,104 @@
++// KeyUpMirror 单元测试（v26）
++// 跑法：g++ -std=c++17 -Wall -Wextra -I../include -o key_up_mirror_test key_up_mirror_test.cpp && ./key_up_mirror_test
++#include "KeyUpMirrorPolicy.h"
++
++#include <cstdio>
++
++namespace
++{
++int g_failures = 0;
++const char* g_case = "";
++#define CHECK(expr)                                                                      \
++    do                                                                                   \
++    {                                                                                    \
++        if (!(expr))                                                                     \
++        {                                                                                \
++            std::printf("  FAIL  %s:%d  [%s]  %s\n", __FILE__, __LINE__, g_case, #expr); \
++            g_failures++;                                                                \
++        }                                                                                \
++    } while (0)
++#define CASE(name) g_case = name;
++
++using wind::keyupmirror::KeyUpMirror;
++constexpr uint32_t VK_A = 0x41, VK_B = 0x42, VK_SPACE_ = 0x20, VK_SHIFT_ = 0x10, VK_CTRL_ = 0x11,
++                   VK_LSHIFT_ = 0xA0, VK_CAPS = 0x14, VK_PACKET_ = 0xE7;
++} // namespace
++
++int main()
++{
++    {
++        CASE("keydown 被吃 -> keyup 被吃");
++        KeyUpMirror m;
++        m.NoteKeyDown(VK_A, true, false);
++        CHECK(m.ShouldEatKeyUp(VK_A));
++    }
++    {
++        CASE("keydown 放行 -> keyup 放行");
++        KeyUpMirror m;
++        m.NoteKeyDown(VK_A, false, false);
++        CHECK(!m.ShouldEatKeyUp(VK_A));
++    }
++    {
++        CASE("先吃后放行：以最后一次为准");
++        KeyUpMirror m;
++        m.NoteKeyDown(VK_A, true, false);
++        m.NoteKeyDown(VK_A, false, false);
++        CHECK(!m.ShouldEatKeyUp(VK_A));
++    }
++    {
++        CASE("先放行后吃：以最后一次为准");
++        KeyUpMirror m;
++        m.NoteKeyDown(VK_A, false, false);
++        m.NoteKeyDown(VK_A, true, false);
++        CHECK(m.ShouldEatKeyUp(VK_A));
++    }
++    {
++        CASE("回放注入的 keydown（suppressed）清掉标记");
++        KeyUpMirror m;
++        m.NoteKeyDown(VK_SPACE_, true, false);
++        m.NoteKeyDown(VK_SPACE_, true, true);
++        CHECK(!m.ShouldEatKeyUp(VK_SPACE_));
++    }
++    {
++        CASE("修饰键/CapsLock/自注入 VK 不镜像");
++        KeyUpMirror m;
++        m.NoteKeyDown(VK_SHIFT_, true, false);
++        m.NoteKeyDown(VK_CTRL_, true, false);
++        m.NoteKeyDown(VK_LSHIFT_, true, false);
++        m.NoteKeyDown(VK_CAPS, true, false);
++        m.NoteKeyDown(VK_PACKET_, true, false);
++        CHECK(!m.ShouldEatKeyUp(VK_SHIFT_));
++        CHECK(!m.ShouldEatKeyUp(VK_CTRL_));
++        CHECK(!m.ShouldEatKeyUp(VK_LSHIFT_));
++        CHECK(!m.ShouldEatKeyUp(VK_CAPS));
++        CHECK(!m.ShouldEatKeyUp(VK_PACKET_));
++    }
++    {
++        CASE("各键互不影响");
++        KeyUpMirror m;
++        m.NoteKeyDown(VK_A, true, false);
++        CHECK(!m.ShouldEatKeyUp(VK_B));
++    }
++    {
++        CASE("重复 keydown 幂等");
++        KeyUpMirror m;
++        for (int i = 0; i < 5; i++) m.NoteKeyDown(VK_A, true, false);
++        CHECK(m.ShouldEatKeyUp(VK_A));
++    }
++    {
++        CASE("vk>=256 安全");
++        KeyUpMirror m;
++        m.NoteKeyDown(300, true, false);
++        CHECK(!m.ShouldEatKeyUp(300));
++        CHECK(!m.ShouldEatKeyUp(0xFFFFFFFFu));
++    }
++    {
++        CASE("Clear");
++        KeyUpMirror m;
++        m.NoteKeyDown(VK_A, true, false);
++        m.Clear();
++        CHECK(!m.ShouldEatKeyUp(VK_A));
++    }
++    std::printf(g_failures ? "FAILED %d\n" : "OK\n", g_failures);
++    return g_failures ? 1 : 0;
++}

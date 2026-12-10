@@ -1,9 +1,21 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v25
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v26
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
-> `patches/excel-codetable.patch`（标准 `git diff` 格式），能直接套用时优先套用；
+> `patches/excel-codetable.patch`（v26 起另有 `patches/tsf-keyup-mirror.patch`，两个都要套）（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v26 变更（2026-12-09：修复我爱打字网「极速战场」成绩为 0 / 时间异常）
+
+**现象**：Chrome 里用清风打「极速战场」，榜单速度 0.00、用时 29946511:11.266；微软五笔、豆包正常。
+**原因**（读站点 JS + 三个输入法的 keydown/keyup 日志推出）：站点对每个非组字状态的 `keyup` 都判一次「是否打完」，且没有防重入；`finish` 会执行 `time += Date.now() - start`，第二次执行时 `start` 已清零，于是把当前时间戳整个加进用时。清风的 TSF 组件（`wind_tsf.dll`）对「keydown 被它吃掉」的键，其 keyup 仍放行给网页，网页因此多收到一次真实 keyup → 判定两次。豆包、微软只有一次 keyup。官方设计如此（Rust 服务端看不到普通 keyup），不是 v25 前的补丁引入。
+**做法**：新补丁 `patches/tsf-keyup-mirror.patch`（与 Excel 补丁无文件重叠，需两个都套）。新增纯逻辑头 `wind_tsf/include/KeyUpMirrorPolicy.h`：`KeyUpMirror` 按键记「keydown 最终是否被我们吃下」（最后一次写入为准；回放注入的 keydown 即 suppressed 会清标记），`OnTestKeyUp` / `OnKeyUp` 的末端：标记为真则 `*pfEaten = TRUE`。接线：`PassthroughNoter` 析构里记账；`KeyEventSink.h` 加成员与 `static_assert(kVkCapital == VK_CAPITAL)`。不镜像：纯修饰键、CapsLock（有自己的分支）、自注入 VK（`IsSelfInjectedVk`）、VK≥256。刻意**不**在 `ResetComposingState` 里清标记——空格/数字上屏会先收口、之后才到该键的 keyup，清了就白修。
+**部署变化**：构建包除 `wind_input.exe` 还含 `wind_tsf.dll`（x64）。`install.ps1` 把它换进 `System32\IME\WindInput\wind_tsf.dll`（原版备份为 `wind_tsf.dll.原版-<版本>.bak`；被占用则改名让路）。**换完要重启 Chrome / 注销重登**才加载新 DLL。32 位 `wind_tsf_x86.dll` 不改。还原脚本同时还原 exe 与 DLL。
+**验证**：新增 `wind_tsf/tests/key_up_mirror_test.cpp`（10 组，g++/MSVC 均通过，云端构建里用 MSVC 再跑一遍）；补丁在干净 v0.136.0 + Excel 补丁上 `git apply --check` 通过。⚠ **DLL 本身未在本地编译**（本地无 MSVC，MinGW 缺 TSF 头），以云端构建为准；`OnTestKeyUp` 对 Chrome 的实际效果需实机验。
+**实机验证清单**：① 重新跑监听脚本，每个键应只有一次 keyup；② 极速战场成绩正常；③ 回归：Ctrl+Alt+I 加词、Shift 中英切换、数字键选词、空格上屏、Word / 记事本 / CAD。
+**回退**：运行 `双击-还原原版.bat`；或用 GitHub 上的 v25 标签。
 
 ---
 

@@ -1,5 +1,5 @@
 # 在 GitHub 的 Windows 构建机上，基于清风输入法官方某个版本的源码，
-# 套用「Excel 码表」补丁，编译出 wind_input.exe，打包成可直接替换的压缩包。
+# 套用「Excel 码表」补丁 + 「keyup 镜像」补丁（v26），编译出 wind_input.exe 与 wind_tsf.dll，打包成可直接替换的压缩包。
 #
 # 用法：仓库页面 → Actions → 「构建 Excel 码表版核心程序」→ Run workflow，
 #       填入与你电脑上已安装的清风输入法相同的版本标签（如 v0.133.0）。
@@ -15,7 +15,7 @@ on:
 
 jobs:
   build:
-    name: wind_input.exe (x64, MSVC)
+    name: wind_input.exe + wind_tsf.dll (x64, MSVC)
     # 与作者发布流程同款构建机：原生 MSVC，产物与官方安装包里的同一套工具链
     runs-on: windows-2022
     timeout-minutes: 90
@@ -48,6 +48,20 @@ jobs:
           git apply ../kit/patches/excel-codetable.patch
           git status --short
 
+      # v26：TSF 组件补丁。keydown 被输入法吃掉的键，keyup 也吃掉，
+      # 避免网页（我爱打字网极速战场）收到多余的真实 keyup 而重复结算。与上面补丁无文件重叠。
+      - name: 套用 keyup 镜像补丁（wind_tsf）
+        working-directory: WindInput
+        shell: pwsh
+        run: |
+          git apply --check ../kit/patches/tsf-keyup-mirror.patch
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::keyup 镜像补丁无法套用到 ${{ inputs.tag }}（KeyEventSink 相关代码已变化），需要重新移植。"
+            exit 1
+          }
+          git apply ../kit/patches/tsf-keyup-mirror.patch
+          git status --short
+
       # 官方发布流程同样是用标签覆盖 docs/VERSION 再构建（仓库里的值只是开发占位）。
       # 这决定了 exe 的版本号，替换脚本靠它核对与已安装版本是否一致。
       - name: 写入版本号
@@ -67,6 +81,34 @@ jobs:
             if ($errs) { $bad = $true; $errs | ForEach-Object { Write-Host "::error::$($f.Name): $_" } }
           }
           if ($bad) { exit 1 }
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: 运行 keyup 镜像策略单元测试（MSVC）
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory build-test -Force | Out-Null
+          cl /nologo /std:c++17 /EHsc /W4 /utf-8 /IWindInput\wind_tsf\include /Fe:build-test\key_up_mirror_test.exe /Fo:build-test\ WindInput\wind_tsf\tests\key_up_mirror_test.cpp
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\build-test\key_up_mirror_test.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: 编译 wind_tsf.dll（x64，与官方同款 CMake + VS2022）
+        shell: pwsh
+        run: |
+          $v = "${{ inputs.tag }}".TrimStart('v')
+          $p = $v.Split('.')
+          cmake -S WindInput\wind_tsf -B build-tsf -G "Visual Studio 17 2022" -A x64 `
+            "-DAPP_VERSION_STR=$v" "-DAPP_VERSION_MAJOR=$($p[0])" "-DAPP_VERSION_MINOR=$($p[1])" "-DAPP_VERSION_PATCH=$($p[2])"
+          if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败" }
+          cmake --build build-tsf --config Release
+          if ($LASTEXITCODE -ne 0) { throw "wind_tsf.dll 编译失败" }
+          $dll = Get-ChildItem WindInput -Recurse -Filter wind_tsf.dll | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $dll) { throw "没有找到编译出的 wind_tsf.dll" }
+          Write-Host "DLL：$($dll.FullName)"
+          Copy-Item $dll.FullName "$PWD\wind_tsf.dll"
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -95,7 +137,7 @@ jobs:
         shell: pwsh
         run: |
           $target = (cargo metadata --format-version 1 --no-deps --manifest-path WindInput/wind_input/Cargo.toml | ConvertFrom-Json).target_directory
-          ./kit/patches/ci.ps1 pack -Exe "$target\release\wind_input.exe" -Out out
+          ./kit/patches/ci.ps1 pack -Exe "$target\release\wind_input.exe" -Dll "$PWD\wind_tsf.dll" -Out out
 
       - name: 上传
         uses: actions/upload-artifact@v4

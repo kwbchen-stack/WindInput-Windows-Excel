@@ -4,10 +4,11 @@
 # 以后补丁增删测试、增删安装文件，只需重新上传 patches/ 和 install/，不必再手改 build.yml。
 #
 #   ci.ps1 test                      在 WindInput\wind_input 下运行补丁相关的测试
-#   ci.ps1 pack -Exe <exe> -Out <目录> 把 exe 与安装脚本收集到输出目录
+#   ci.ps1 pack -Exe <exe> -Dll <dll> -Out <目录> 把 exe、wind_tsf.dll 与安装脚本收集到输出目录
 param(
     [Parameter(Mandatory)][ValidateSet('test', 'pack')][string]$Step,
     [string]$Exe,
+    [string]$Dll,
     [string]$Out
 )
 $ErrorActionPreference = 'Stop'
@@ -41,6 +42,8 @@ if ($Step -eq 'test') {
 # pack：只收集明确列出的文件（仓库里残留的旧文件不会混进下载包）
 New-Item -ItemType Directory $Out -Force | Out-Null
 Copy-Item $Exe $Out
+if (-not $Dll -or -not (Test-Path $Dll)) { throw '缺少 wind_tsf.dll（-Dll）' }
+Copy-Item $Dll $Out
 $installDir = Join-Path $PSScriptRoot '..\install'
 foreach ($f in 'install.ps1', 'wubi86.schema.toml', '双击-替换核心程序.bat', '双击-还原原版.bat') {
     Copy-Item (Join-Path $installDir $f) $Out

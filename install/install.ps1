@@ -1,4 +1,4 @@
-﻿# 清风输入法 · Excel 码表版核心程序 —— 替换 / 还原脚本（v6：固定表格路径 + 保存后由系统通知自动重新读取）
+﻿# 清风输入法 · Excel 码表版核心程序 —— 替换 / 还原脚本（v26：新增替换 wind_tsf.dll，修复我爱打字网极速战场成绩异常）
 #
 # 用法（一般直接双击同目录的 .bat 即可）：
 #   install.ps1                    替换为本目录的 wind_input.exe（自动备份原版）
@@ -6,7 +6,9 @@
 #   install.ps1 -InstallDir <目录>  手动指定安装目录
 #   install.ps1 -Force             版本号不一致时也强行替换（不建议）
 #
-# 只动一个文件：<安装目录>\wind_input.exe。TSF 输入法组件、设置程序、词库数据都不碰。
+# 动两个文件：<安装目录>\wind_input.exe，和 %SystemRoot%\System32\IME\WindInput\wind_tsf.dll（64 位 TSF 组件，
+# v26 起：按键被输入法吃掉时，松开也一并吃掉）。32 位组件、设置程序、词库数据都不碰。
+# 换 DLL 后：Chrome 等已打开的程序需要重启（其他程序重启或注销重登）才会加载新 DLL。
 # 标准安装、便携版、自定义数据目录三种情况都支持。
 
 param(
@@ -145,6 +147,37 @@ if ($Restore) {
     }
 }
 
+# ---------- TSF DLL（v26） ----------
+$tsfDir = Join-Path $env:SystemRoot 'System32\IME\WindInput'
+$tsfDst = Join-Path $tsfDir 'wind_tsf.dll'
+
+# 把 $srcDll 换进系统目录。DLL 被宿主进程常驻加载时不能覆盖，但可以改名让路（后缀唯一）。
+function Replace-TsfDll ([string]$srcDll) {
+    if (-not (Test-Path $tsfDst)) {
+        Warn "没有找到 $tsfDst ，跳过 DLL 替换（输入法 TSF 组件未装在默认位置）。"
+        return $false
+    }
+    try {
+        Copy-Item $srcDll $tsfDst -Force -ErrorAction Stop
+    } catch {
+        $oldDll = "$tsfDst.old_$(Get-Random -Maximum 99999999)"
+        try {
+            Move-Item $tsfDst $oldDll -Force -ErrorAction Stop
+            Copy-Item $srcDll $tsfDst -Force -ErrorAction Stop
+            Warn "  旧 DLL 仍被程序占用，已改名为 $(Split-Path -Leaf $oldDll)；新 DLL 在程序重启后生效。"
+        } catch {
+            if ((Test-Path $oldDll) -and -not (Test-Path $tsfDst)) { Move-Item $oldDll $tsfDst -Force -ErrorAction SilentlyContinue }
+            Warn "替换 wind_tsf.dll 失败：$_"
+            return $false
+        }
+    }
+    # 与官方部署一致：允许 UWP / 受限进程（开始菜单、搜索等）读取
+    & icacls $tsfDst /grant '*S-1-15-2-1:(RX)' '*S-1-15-2-2:(RX)' /c 2>&1 | Out-Null
+    Get-ChildItem $tsfDir -Filter 'wind_tsf.dll.old_*' -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+    return $true
+}
+
 # ---------- 4. 替换（运行中的 exe 可以改名，但不能覆盖） ----------
 function Restart-Service-Process {
     Get-Process -Name wind_input -ErrorAction SilentlyContinue |
@@ -168,6 +201,37 @@ try {
 Restart-Service-Process
 Get-ChildItem $InstallDir -Filter 'wind_input.exe.old_*' -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+
+# DLL：还原时用备份，替换时用本目录的 wind_tsf.dll
+$dllDone = $false
+if ($Restore) {
+    $dllBaks = @(Get-ChildItem $tsfDir -Filter 'wind_tsf.dll.原版-*.bak' -ErrorAction SilentlyContinue |
+                 Sort-Object LastWriteTime -Descending)
+    if ($dllBaks.Count -gt 0) {
+        if (Replace-TsfDll $dllBaks[0].FullName) { Say "已还原原版 wind_tsf.dll：$($dllBaks[0].Name)"; $dllDone = $true }
+    } else {
+        Warn "没有找到备份的原版 wind_tsf.dll（本次之前装的若是 v25 及更早版本则本来就没换过 DLL）。"
+    }
+} else {
+    $dllSrc = Join-Path $here 'wind_tsf.dll'
+    if (Test-Path $dllSrc) {
+        # 备份原版 DLL（每个版本只备份一次）
+        if (Test-Path $tsfDst) {
+            $dv = [Diagnostics.FileVersionInfo]::GetVersionInfo($tsfDst)
+            $dllBak = Join-Path $tsfDir "wind_tsf.dll.原版-$($dv.FileMajorPart).$($dv.FileMinorPart).$($dv.FileBuildPart).bak"
+            if (-not (Test-Path $dllBak)) {
+                Copy-Item $tsfDst $dllBak -Force
+                Say "已备份原版 DLL：$(Split-Path -Leaf $dllBak)"
+            }
+        }
+        if (Replace-TsfDll $dllSrc) { Say "已替换 wind_tsf.dll"; $dllDone = $true }
+    } else {
+        Warn "本目录没有 wind_tsf.dll，只替换了 wind_input.exe。"
+    }
+}
+if ($dllDone) {
+    Warn "`n重要：请关闭并重新打开 Chrome（以及其他正在用输入法的程序），或注销重登，新 DLL 才会生效。"
+}
 
 if ($Restore) {
     $s = Join-Path $userSchemas 'wubi86.schema.toml'
