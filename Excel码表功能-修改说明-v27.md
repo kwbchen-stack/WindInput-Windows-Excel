@@ -1,9 +1,20 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v26
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v27
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（v26 起另有 `patches/tsf-keyup-mirror.patch`，两个都要套）（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v27 变更（2026-12-09：右键菜单「候选横排（王码）」）
+
+**需求**：王码主题能在横排、竖排之间由用户切换，并记住；开关放在状态条右键菜单、「主题」下面。
+**做法**：新配置键 `ui.candidate.wangma_horizontal`（bool，默认 false）。`Config::apply_wangma_layout()` 由 `normalize()` 调用（所以「王」按钮 / Ctrl+Alt+W 的 `config import`、设置页保存、热重载都走它）：当 `ui.theme.name == "wangma"`（常量 `WANGMA_THEME_NAME`）时，把内存里的 `ui.candidate.layout` / `per_page` 覆盖为横排 7 / 竖排 10，不写回用户文件；其它主题不动。右键菜单新增 `MenuCmd::ToggleWangmaHorizontal`（id 144，打勾项，非王码主题置灰）→ `toggle_wangma_horizontal()`：写该键、`reload_user_config_quiet(true)`、弹提示。`data/config.toml` 补该键（预置文件须列全已登记键，有测试把关）。
+**取舍**：不另做「王码横排」第二套主题；王码主题下设置页里的每页个数与手动 layout 会被覆盖（这是「记住」的代价，其它主题不受影响）。`ime.toggle` 的布局热键在王码主题下改的是文件值，重载后仍以开关为准。
+**验证**：新增 `wangma_theme_layout_follows_the_remembered_switch`；`cargo test -p wind-config`（800 项）与菜单 id 往返测试通过；`wind-coordinator` Linux 下 `cargo check` 通过。⚠ Windows 下菜单实际显示与点击需实机验；横排下现有候选框图（按竖排画的）是否贴合需实机看。
+**部署**：只需换 `wind_input.exe`（DLL 与 v26 相同，脚本会一并再换一次，无害）。王码界面包升到 v12（说明里补了用法）。
+**回退**：`双击-还原原版.bat`，或 GitHub 上 v26 标签（推送后打）。
 
 ---
 

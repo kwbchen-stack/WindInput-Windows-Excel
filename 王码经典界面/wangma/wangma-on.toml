@@ -3,7 +3,7 @@
 name = "wangma"
 
 [ui.candidate]
-layout = "vertical"
+layout = "vertical"           # v27 程序下由右键菜单「候选横排（王码）」决定，这里的 layout / per_page 会被覆盖
 preedit_display = "candidate_top"
 pager_in_preedit = true
 min_window_width_vertical = 180   # 候选框最小宽度（候选短时不至于太窄）
