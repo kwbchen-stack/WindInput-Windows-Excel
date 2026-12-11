@@ -14,7 +14,6 @@ C:\协同文件\09 码表\清风输入法\小兵五笔86（完整）.xlsx
 | 文件 | 作用 |
 |---|---|
 | `.github/workflows/build.yml` | 云端构建配置 |
-| `userscripts/52dazi-guard.user.js` | Tampermonkey 用户脚本（独立版本，当前 v2.0）：我爱打字网「成绩防护与录制」，拦截重复完成、录制异常记录；Tampermonkey 里新建脚本粘贴，或用仓库地址自动更新 |
 | `patches/tsf-keyup-mirror.patch` | v26 新增：TSF 组件补丁，keydown 被吃的键 keyup 也吃（修我爱打字网极速战场成绩异常）；换 DLL 后须重启 Chrome 等程序 |
 | `patches/excel-codetable.patch` | 源码补丁（Excel 读取 + 完整路径 + 自动重新读取 + 经典状态条 + 词频排行 + 快捷加词） |
 | `patches/ci.ps1` | 构建时运行的测试与打包步骤 |
