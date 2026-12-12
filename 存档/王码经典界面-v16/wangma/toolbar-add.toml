@@ -1,0 +1,16 @@
+# 安装时导入一次：在状态条「设置」按钮前加「王」「清」两个按钮。
+# ${USER_DATA} = 用户配置目录（清风自带变量，便携版 / 自定义数据目录自动跟随）。
+[ui.toolbar]
+items = ["mode", "punct", "full_width", "-s2t", "-t2s", "soft_keyboard", "custom:wangma", "custom:qingfeng", "settings"]
+
+[[ui.toolbar.buttons]]
+id = "wangma"
+label = "王"
+action = 'wind.cli("config", "import", "${USER_DATA}/themes/wangma/wangma-on.toml", toast="error")'
+enabled = true
+
+[[ui.toolbar.buttons]]
+id = "qingfeng"
+label = "清"
+action = 'wind.cli("config", "import", "${USER_DATA}/themes/wangma/wangma-off.toml", toast="error")'
+enabled = true

@@ -1,0 +1,4 @@
+# 卸载时导入：状态条恢复出厂（去掉「王」「清」两个按钮）。
+[ui.toolbar]
+items = ["mode", "punct", "full_width", "-s2t", "-t2s", "soft_keyboard", "settings"]
+buttons = []

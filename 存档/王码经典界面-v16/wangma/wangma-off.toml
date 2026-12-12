@@ -1,0 +1,12 @@
+# 「清」按钮：切回清风出厂界面
+[ui.theme]
+name = "default"
+
+[ui.candidate]
+preedit_display = "app_inline"
+pager_in_preedit = false
+min_window_width_vertical = 0
+
+# 状态条恢复出厂顺序，并保留「王」「清」两个按钮
+[ui.toolbar]
+items = ["mode", "punct", "full_width", "-s2t", "-t2s", "soft_keyboard", "custom:wangma", "custom:qingfeng", "settings"]

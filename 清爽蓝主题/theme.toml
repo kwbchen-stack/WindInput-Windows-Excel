@@ -1,0 +1,78 @@
+# 清爽蓝 v1：仿 Windows 11 微软拼音观感——浅灰圆角底、蓝色圆角选中块配白字、灰色小号序号、右侧「‹ ›」翻页。
+# 候选间距比参考图压紧（item 左右内边距 5px，序号与候选字之间只留 1px）。
+# 继承 _base（里面带翻页箭头 SVG）；颜色一律成对给 light/dark。顶层标量键 base 必须在任何 [table] 之前。
+base = "_base"
+
+[meta]
+name = "清爽蓝"
+version = "1"
+author = "柯文兵"
+order = 20
+
+[behavior]
+always_show_pager = true     # 只有一页也显示「‹ ›」，与参考图一致
+show_page_number = false
+
+[colors]
+primary = { light = "#1363D8", dark = "#2F7BEB" }   # 选中块的蓝
+
+bg = { light = "#F3F3F3", dark = "#2B2B2B" }
+border = { light = "#D0D1D2", dark = "#464646" }
+text = { light = "#1A1A1A", dark = "#E8E8E8" }
+text_dim = { light = "#6B6B6B", dark = "#B3B0AD" }
+text_hint = { light = "#8A8A8A", dark = "#8A8A8A" }
+shadow = { light = "#00000026", dark = "#00000059" }
+
+selection = "${primary}"           # 选中项：蓝底
+selection_text = "#FFFFFF"         # 白字
+hover = { light = "#E4E4E4", dark = "#3A3A3A" }
+
+[window]
+padding = [3, 4]
+radius = 8
+border = { width = "1px", color = "${border}" }
+background = "${bg}"
+shadow = { offset = [0, 1], blur = 6, color = "${shadow}" }   # blur 越大窗口整体下移越多，保持小
+
+[preedit_bar]
+padding = [3, 3, 3, 3]
+background = "transparent"
+
+[item]
+padding = [5, 5]                   # 上下 5px、左右 5px：候选之间约 10px（参考图约 22px）
+radius = 5
+
+[item.selected]
+background = "${selection}"
+color = "${selection_text}"
+
+[item.hover]
+background = "${hover}"
+
+[index]
+color = "${text_hint}"             # 灰色小号序号
+font_size = -2
+padding = { left = 0, right = 1 }  # 序号后只留 1px
+
+[index.selected]
+color = "#FFFFFF"                 # 选中块里序号也是白色
+
+[text]
+margin = { left = 1 }
+color = "${text}"
+font_family = "Microsoft YaHei UI"
+
+[text.selected]
+color = "#FFFFFF"
+
+[comment]
+font_size = -2
+
+[footer_bar]
+font_size = -2
+margin = { left = 4 }
+prev_image = { ref = "chevron_prev.svg", mode = "center", tint = "${text_hint}", disabled_tint = "#C0C0C0" }
+next_image = { ref = "chevron_next.svg", mode = "center", tint = "${text}", disabled_tint = "#C0C0C0" }
+
+[accent_bar]
+enabled = false                    # 蓝色选中块已经表明选中，不再画左侧竖条
