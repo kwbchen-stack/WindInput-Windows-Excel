@@ -588,10 +588,10 @@ index 42a03d6..0225e7d 100644
  pub(crate) fn pick_index_label(
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
 new file mode 100644
-index 0000000..66306b2
+index 0000000..ef3eb00
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
-@@ -0,0 +1,670 @@
+@@ -0,0 +1,954 @@
 +//! 调序写回 Excel 码表 + 词频自动调序（自改版）。
 +//!
 +//! 按键线程只做一件事：把「刚调过 / 刚上屏了哪个词」发给后台线程（一次通道发送）。
@@ -599,7 +599,9 @@ index 0000000..66306b2
 +//! [`QUIET`] 后一次性写回，**没有任何定时轮询**。
 +//!
 +//! - 右键调序（前移 / 后移 / 置顶 / 固定到第 N 位）：当场生效（官方的调序记录）→ 写回表格 →
-+//!   词库重新读取后清掉该调序记录，此后以表格为准。删除词条不写回。
++//!   词库重新读取后清掉该调序记录，此后以表格为准。
++//! - 右键删除：当场隐藏 → **立即**从各工作表和待加词里删掉（后面的词左移），记入
++//!   `调序备份\已删除词.txt`，可「撤销上次删除」。
 +//! - 词频自动调序（默认关）：某词比排在它前面的词多用 [`LEAD`] 次就前移一位。手动调过的编码
 +//!   锁定不再自动调；一简、二简的首选不会被挤掉。开启时先存一份快照，可「恢复开启前顺序」。
 +//! - 表格被 Excel / WPS 占用时保留待写内容，表格所在文件夹再有变动（如关闭表格）时重试。
@@ -609,7 +611,9 @@ index 0000000..66306b2
 +use std::path::{Path, PathBuf};
 +use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 +use std::time::{Duration, SystemTime};
-+use wind_dict::sheet_order::{WriteError, load_order, reorder_sheet};
++use wind_dict::sheet_order::{
++    Spot, WriteError, insert_word, load_order, remove_word, reorder_sheet,
++};
 +use wind_ui_types::CandidateOp;
 +
 +/// 停手多久后写回。
@@ -626,6 +630,8 @@ index 0000000..66306b2
 +const SNAPSHOT_PREFIX: &str = "快照-";
 +const BACKUP_KEEP: usize = 7;
 +const SNAPSHOT_KEEP: usize = 5;
++/// 删除记录（撤销用），在备份文件夹里。
++const DELETED_LOG: &str = "已删除词.txt";
 +
 +/// 发给后台线程的事件。`schema` 是数据方案 id（与官方调序记录同一归属）。
 +#[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,6 +643,14 @@ index 0000000..66306b2
 +        word: String,
 +        visible: Vec<String>,
 +    },
++    /// 右键删除了一个码表词。
++    Delete {
++        schema: String,
++        code: String,
++        word: String,
++    },
++    /// 撤销上次删除。
++    Undo,
 +    /// 「恢复默认」：撤销该编码的锁定。
 +    Reset { schema: String, code: String },
 +    /// 上屏了一个词（只在自动调序开启时发）。
@@ -705,6 +719,10 @@ index 0000000..66306b2
 +    counts: HashMap<(String, String, String), u32>,
 +    /// 写回了、等词库重新读取后清调序记录的 `(键, 表格里的词)`。
 +    awaiting: Vec<(Key, Vec<String>)>,
++    /// 还没从表格里删掉的 `(键, 词)`（表格被占用时积压）。
++    deletes: Vec<(Key, String)>,
++    /// 已删掉、等词库重新读取后清隐藏记录的 `(键, 词)`。
++    awaiting_deleted: Vec<(Key, String)>,
 +    /// 表格当前顺序缓存：方案 → (表格路径, 修改时间与大小, 编码 → 词)。
 +    cache: HashMap<String, (PathBuf, (SystemTime, u64), HashMap<String, Vec<String>>)>,
 +    busy: bool,
@@ -735,6 +753,10 @@ index 0000000..66306b2
 +                ["l", s, c] => {
 +                    w.locked.insert((s.to_string(), c.to_string()));
 +                }
++                ["d", s, c, word] => {
++                    w.deletes
++                        .push(((s.to_string(), c.to_string()), word.to_string()));
++                }
 +                ["p", s, c, moved, words @ ..] => {
 +                    w.pending.insert(
 +                        (s.to_string(), c.to_string()),
@@ -747,7 +769,7 @@ index 0000000..66306b2
 +                _ => {}
 +            }
 +        }
-+        w.busy = !w.pending.is_empty();
++        w.busy = !w.pending.is_empty() || !w.deletes.is_empty();
 +        w
 +    }
 +
@@ -767,6 +789,11 @@ index 0000000..66306b2
 +        }
 +        for (s, c) in &self.locked {
 +            out.push_str(&format!("l\t{s}\t{c}\n"));
++        }
++        for ((s, c), word) in &self.deletes {
++            if clean(word) {
++                out.push_str(&format!("d\t{s}\t{c}\t{word}\n"));
++            }
 +        }
 +        for ((s, c), p) in &self.pending {
 +            let words: Vec<&str> = p
@@ -833,6 +860,23 @@ index 0000000..66306b2
 +                );
 +                self.dirty = true;
 +            }
++            Msg::Delete { schema, code, word } => {
++                let key = (schema, code);
++                if let Some(p) = self.pending.get_mut(&key) {
++                    p.wanted.retain(|w| w != &word);
++                }
++                self.counts
++                    .remove(&(key.0.clone(), key.1.clone(), word.clone()));
++                self.deletes.push((key, word));
++                self.dirty = true;
++                // 删除不等停手，立刻写。
++                self.flush_deletes(c);
++                self.save();
++            }
++            Msg::Undo => {
++                self.undo_delete(c);
++                self.save();
++            }
 +            Msg::Reset { schema, code } => {
 +                let key = (schema, code);
 +                self.locked.remove(&key);
@@ -850,6 +894,9 @@ index 0000000..66306b2
 +                    if !self.pending.contains_key(&key) {
 +                        clear_rules(c, &key, &words);
 +                    }
++                }
++                for (key, word) in std::mem::take(&mut self.awaiting_deleted) {
++                    clear_hidden(c, &key, &word);
 +                }
 +                // 重读词库的瞬间表格可能被判成占用：读完了再试一次。
 +                if self.busy {
@@ -906,6 +953,7 @@ index 0000000..66306b2
 +    /// 把积压的调序写进表格。
 +    pub(crate) fn flush(&mut self, c: &Coordinator) {
 +        let was_busy = std::mem::take(&mut self.busy);
++        self.flush_deletes(c);
 +        let schemas: std::collections::BTreeSet<String> =
 +            self.pending.keys().map(|(s, _)| s.clone()).collect();
 +        for schema in schemas {
@@ -979,6 +1027,104 @@ index 0000000..66306b2
 +                }
 +            }
 +        }
++    }
++
++    /// 把积压的删除写进表格与待加词文件。被占用的留到下次。
++    fn flush_deletes(&mut self, c: &Coordinator) {
++        for (key, word) in std::mem::take(&mut self.deletes) {
++            let Some(path) = self.main_sheet(c, &key.0) else {
++                self.deletes.push((key, word));
++                self.busy = true;
++                continue;
++            };
++            backup_today(&path);
++            let removed = match remove_word(&path, &key.1, &word) {
++                Ok(r) => r,
++                Err(WriteError::Busy) => {
++                    if !self.busy {
++                        c.toast_sheet_word("码表正被占用，关闭后自动删除", ToastKind::Info);
++                    }
++                    self.busy = true;
++                    self.deletes.push((key, word));
++                    continue;
++                }
++                Err(WriteError::Other(e)) => {
++                    warn!("sheet-order: 删除写回失败: {e}");
++                    c.toast_sheet_word(&format!("从码表删除失败：{e}"), ToastKind::Error);
++                    self.dirty = true;
++                    continue;
++                }
++            };
++            self.dirty = true;
++            self.cache.remove(&key.0);
++            let was_pending = pending_file(c, &key.0)
++                .is_some_and(|p| remove_pending(&p, &key.1, &word).unwrap_or(false));
++            if removed.is_empty() && !was_pending {
++                c.toast_sheet_word("这个词不在码表里，只在清风内隐藏", ToastKind::Info);
++                continue;
++            }
++            let entry = Deleted {
++                code: key.1.clone(),
++                word: word.clone(),
++                spots: removed,
++                pending: was_pending,
++            };
++            if let Err(e) = append_deleted(&path, &entry) {
++                warn!("sheet-order: 写删除记录失败: {e}");
++            }
++            c.toast_sheet_word(&format!("已从码表删除「{word}」"), ToastKind::Success);
++            self.awaiting_deleted.push((key, word));
++        }
++    }
++
++    fn undo_delete(&mut self, c: &Coordinator) {
++        // 还没写进表格的删除，直接撤掉即可。
++        if let Some((key, word)) = self.deletes.pop() {
++            clear_hidden(c, &key, &word);
++            self.dirty = true;
++            c.toast_sheet_word(&format!("已撤销删除「{word}」"), ToastKind::Success);
++            return;
++        }
++        let schema = c
++            .engine_mgr
++            .data_schema_id(&c.engine_mgr.active_schema_id());
++        let Some(path) = self.main_sheet(c, &schema) else {
++            c.toast_sheet_word("当前方案没有 Excel 码表", ToastKind::Error);
++            return;
++        };
++        let mut log = read_deleted(&path);
++        let Some(last) = log.pop() else {
++            c.toast_sheet_word("没有可撤销的删除", ToastKind::Info);
++            return;
++        };
++        if !last.spots.is_empty() {
++            match insert_word(&path, &last.code, &last.word, &last.spots) {
++                Ok(()) => {}
++                Err(WriteError::Busy) => {
++                    c.toast_sheet_word("码表正被占用，请关闭后再撤销", ToastKind::Error);
++                    return;
++                }
++                Err(WriteError::Other(e)) => {
++                    c.toast_sheet_word(&format!("撤销失败：{e}"), ToastKind::Error);
++                    return;
++                }
++            }
++        }
++        if last.pending
++            && let Some(p) = pending_file(c, &schema)
++            && let Err(e) = super::sheet_word::append_pending(&p, &last.code, &last.word)
++        {
++            warn!("sheet-order: 恢复待加词失败: {e}");
++        }
++        let key = (schema.clone(), last.code.clone());
++        self.awaiting_deleted
++            .retain(|(k, w)| k != &key || w != &last.word);
++        clear_hidden(c, &key, &last.word);
++        self.cache.remove(&schema);
++        if let Err(e) = write_deleted(&path, &log) {
++            warn!("sheet-order: 写删除记录失败: {e}");
++        }
++        c.toast_sheet_word(&format!("已撤销删除「{}」", last.word), ToastKind::Success);
 +    }
 +
 +    fn enable_auto(&mut self, c: &Coordinator) {
@@ -1085,6 +1231,120 @@ index 0000000..66306b2
 +    }
 +}
 +
++/// 去掉某个词在该编码下的隐藏记录（已从表格删掉，或撤销删除）。
++fn clear_hidden(c: &Coordinator, (schema, code): &Key, word: &str) {
++    if let Some(store) = c.store.as_ref()
++        && let Err(e) = store.remove_shadow_rule(schema, code, word, None)
++    {
++        warn!("sheet-order: 清隐藏记录失败: {e}");
++    }
++}
++
++fn pending_file(c: &Coordinator, schema: &str) -> Option<PathBuf> {
++    super::sheet_word::pending_path_from_sources(&c.engine_mgr.sheet_dict_sources(), schema)
++}
++
++/// 从待加词文件里删掉 `编码<Tab>词` 行，其余原样保留。返回是否删到。
++fn remove_pending(path: &Path, code: &str, word: &str) -> std::io::Result<bool> {
++    let text = match std::fs::read_to_string(path) {
++        Ok(t) => t,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
++        Err(e) => return Err(e),
++    };
++    let kept: String = text
++        .split_inclusive('\n')
++        .filter(|line| {
++            let line = line.trim_start_matches('\u{feff}').trim_end();
++            !line
++                .split_once('\t')
++                .is_some_and(|(c, w)| c.trim().eq_ignore_ascii_case(code) && w.trim() == word)
++        })
++        .collect();
++    if kept.len() == text.len() {
++        return Ok(false);
++    }
++    std::fs::write(path, kept)?;
++    Ok(true)
++}
++
++/// 一条删除记录。
++#[derive(Debug, Clone, PartialEq, Eq)]
++struct Deleted {
++    code: String,
++    word: String,
++    /// 在表格里删掉的各个位置；只在待加词里的词为空。
++    spots: Vec<Spot>,
++    pending: bool,
++}
++
++/// 行格式：`时间<Tab>编码<Tab>词<Tab>位置<Tab>待加词`；位置是若干个 `表.行.格.样式`，分号分隔。
++fn read_deleted(sheet: &Path) -> Vec<Deleted> {
++    std::fs::read_to_string(backup_dir(sheet).join(DELETED_LOG))
++        .unwrap_or_default()
++        .lines()
++        .filter_map(|line| {
++            let f: Vec<&str> = line.trim_start_matches('\u{feff}').split('\t').collect();
++            let [_, code, word, spots, pending] = f.as_slice() else {
++                return None;
++            };
++            Some(Deleted {
++                code: code.to_string(),
++                word: word.to_string(),
++                spots: spots.split(';').filter_map(parse_spot).collect(),
++                pending: *pending == "1",
++            })
++        })
++        .collect()
++}
++
++fn parse_spot(text: &str) -> Option<Spot> {
++    let mut f = text.splitn(4, '.');
++    Some(Spot {
++        table: f.next()?.parse().ok()?,
++        row: f.next()?.parse().ok()?,
++        slot: f.next()?.parse().ok()?,
++        style: f.next().filter(|s| !s.is_empty()).map(str::to_string),
++    })
++}
++
++fn deleted_line(d: &Deleted) -> String {
++    let spots: Vec<String> = d
++        .spots
++        .iter()
++        .map(|s| {
++            let style = s.style.as_deref().unwrap_or("");
++            format!("{}.{}.{}.{style}", s.table, s.row, s.slot)
++        })
++        .collect();
++    format!(
++        "{}\t{}\t{}\t{}\t{}\r\n",
++        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
++        d.code,
++        d.word,
++        spots.join(";"),
++        u8::from(d.pending),
++    )
++}
++
++fn append_deleted(sheet: &Path, entry: &Deleted) -> std::io::Result<()> {
++    use std::io::Write;
++    let dir = backup_dir(sheet);
++    std::fs::create_dir_all(&dir)?;
++    std::fs::OpenOptions::new()
++        .append(true)
++        .create(true)
++        .open(dir.join(DELETED_LOG))?
++        .write_all(deleted_line(entry).as_bytes())
++}
++
++/// 撤销后把剩下的记录写回（时间列保留原样）。
++fn write_deleted(sheet: &Path, rest: &[Deleted]) -> std::io::Result<()> {
++    let path = backup_dir(sheet).join(DELETED_LOG);
++    let text = std::fs::read_to_string(&path)?;
++    let kept: String = text.split_inclusive('\n').take(rest.len()).collect();
++    std::fs::write(path, kept)
++}
++
 +/// 清掉已经固化进表格的调序记录（删除记录不动）。
 +fn clear_rules(c: &Coordinator, (schema, code): &Key, words: &[String]) {
 +    let Some(store) = c.store.as_ref() else {
@@ -1149,6 +1409,18 @@ index 0000000..66306b2
 +    }
 +}
 +
++/// 来自码表本身、且编码就是当前输入的词（右键删除要改表格的那类）。
++pub(crate) fn is_table_word(cand: &Candidate, code: &str) -> bool {
++    // 补全词的 `code` 是它自己的全码，比当前输入长。
++    !((!cand.code.is_empty() && !cand.code.eq_ignore_ascii_case(code))
++        || cand.is_prefix
++        || cand.is_phrase
++        || cand.is_command
++        || cand.is_emoji_suggestion
++        || cand.meta.is_user_dict
++        || cand.meta.is_temp_dict)
++}
++
 +impl Coordinator {
 +    pub(crate) fn sheet_order_send(&self, msg: Msg) {
 +        let tx = self.sheet_order.tx.get_or_init(|| {
@@ -1180,10 +1452,14 @@ index 0000000..66306b2
 +        state: &State,
 +        op: CandidateOp,
 +        code: &str,
-+        word: &str,
++        cand: &Candidate,
 +    ) {
++        let word = cand.freq_text();
 +        let reset = matches!(op, CandidateOp::Reset);
++        // 删除只处理码表词：补全词（编码更长）只隐藏不改表格；用户词 / 短语等不在表格里。
++        let delete = matches!(op, CandidateOp::Delete) && is_table_word(cand, code);
 +        if !reset
++            && !delete
 +            && !matches!(
 +                op,
 +                CandidateOp::MoveTop
@@ -1204,6 +1480,14 @@ index 0000000..66306b2
 +        let code = code.to_ascii_lowercase();
 +        if reset {
 +            self.sheet_order_send(Msg::Reset { schema, code });
++            return;
++        }
++        if delete {
++            self.sheet_order_send(Msg::Delete {
++                schema,
++                code,
++                word: word.to_string(),
++            });
 +            return;
 +        }
 +        let visible = Self::reorder_full_list(state)
@@ -1264,10 +1548,10 @@ index 0000000..66306b2
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..c709ec4
+index 0000000..5121089
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,287 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -1497,11 +1781,63 @@ index 0000000..c709ec4
 +        w.flush(&c);
 +        assert_eq!(load_order(&xlsx).unwrap()["aaaa"], ["工", "七", "戈"]);
 +
++        // 删除：当场隐藏，通知后台从表格删掉；撤销后回到原位。
++        assert!(c.engine_mgr.reload_sheet_schema(&id));
++        assert_eq!(type_code(&c, "aaaa")[..3], ["工", "七", "戈"]);
++        while rx.try_recv().is_ok() {}
++        c.candidate_op(CandidateOp::Delete, 1);
++        let msg = rx.try_recv().expect("删除应通知后台");
++        assert_eq!(
++            msg,
++            Msg::Delete {
++                schema: id.clone(),
++                code: "aaaa".into(),
++                word: "七".into(),
++            }
++        );
++        w.handle(&c, msg);
++        assert_eq!(load_order(&xlsx).unwrap()["aaaa"], ["工", "戈"]);
++        assert!(c.engine_mgr.reload_sheet_schema(&id));
++        w.handle(&c, Msg::Reloaded);
++        let rules = c
++            .store
++            .as_ref()
++            .unwrap()
++            .get_shadow_rules(&id, "aaaa")
++            .unwrap();
++        assert!(rules.is_none_or(|r| r.deleted.is_empty()), "隐藏记录应清掉");
++        assert_eq!(type_code(&c, "aaaa"), ["工", "戈"]);
++        w.handle(&c, Msg::Undo);
++        assert_eq!(load_order(&xlsx).unwrap()["aaaa"], ["工", "七", "戈"]);
++        assert!(read_deleted(&xlsx).is_empty());
++        assert!(c.engine_mgr.reload_sheet_schema(&id));
++        assert_eq!(type_code(&c, "aaaa")[..3], ["工", "七", "戈"]);
++
++        // 补全词（编码更长）只隐藏，不发给后台。
++        while rx.try_recv().is_ok() {}
++        let shown = type_code(&c, "aaa");
++        assert!(!shown.is_empty(), "应有补全候选");
++        c.candidate_op(CandidateOp::Delete, 0);
++        assert!(rx.try_recv().is_err(), "补全词不改表格");
++
 +        let _ = std::fs::remove_dir_all(&root);
 +        if let Some(cache) = Config::cache_dir() {
 +            let _ = std::fs::remove_dir_all(cache.join(&id));
 +        }
 +    }
++}
++
++#[test]
++fn pending_words_lines_are_removed_exactly() {
++    let path = std::env::temp_dir().join(format!("qf-pending-{}.txt", std::process::id()));
++    std::fs::write(&path, "aa\t甲\r\naa\t甲乙\r\nbb\t甲\r\n").unwrap();
++    assert!(remove_pending(&path, "aa", "甲").unwrap());
++    assert_eq!(
++        std::fs::read_to_string(&path).unwrap(),
++        "aa\t甲乙\r\nbb\t甲\r\n"
++    );
++    assert!(!remove_pending(&path, "cc", "甲").unwrap());
++    let _ = std::fs::remove_file(path);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
@@ -3069,7 +3405,7 @@ index 0000000..332fbaf
 +    let _ = std::fs::remove_dir_all(&user);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/handle_candidate.rs b/wind_input/crates/wind-coordinator/src/handle_candidate.rs
-index bc2ee96..0c482f0 100644
+index bc2ee96..98c8b33 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_candidate.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_candidate.rs
 @@ -3745,6 +3745,10 @@ impl Coordinator {
@@ -3098,18 +3434,18 @@ index bc2ee96..0c482f0 100644
                  word
              );
          }
-+        // 自改版：调序结果写回 Excel 码表（后台进行）。
++        // 自改版：调序 / 删除结果写回 Excel 码表（后台进行）。
 +        if !special {
-+            self.sheet_order_after_op(state, op, &code, cand.freq_text());
++            self.sheet_order_after_op(state, op, &code, &cand);
 +        }
          self.notify_ui_update(state);
      }
  
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..93642dc 100644
+index 4687140..f6882ac 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-@@ -252,6 +252,17 @@ impl Coordinator {
+@@ -252,6 +252,20 @@ impl Coordinator {
              }
              MenuCmd::RestartService => self.restart_service(),
              MenuCmd::SyncNow => self.sync_now(),
@@ -3121,13 +3457,16 @@ index 4687140..93642dc 100644
 +            MenuCmd::OpenSheetSortTool => self.open_sheet_sort_tool(),
 +            MenuCmd::ToggleCandidateHorizontal => self.toggle_candidate_horizontal(),
 +            MenuCmd::ToggleSheetAutoSort => self.toggle_sheet_auto_sort(),
++            MenuCmd::UndoSheetDelete => {
++                self.sheet_order_send(crate::coordinator::sheet_order::Msg::Undo)
++            }
 +            MenuCmd::RestoreSheetOrder => {
 +                self.sheet_order_send(crate::coordinator::sheet_order::Msg::Restore)
 +            }
              MenuCmd::OpenSettings => self.open_settings(None),
              MenuCmd::OpenDictionary => self.open_dictionary(),
              MenuCmd::OpenAbout => self.open_settings(Some("about")),
-@@ -1955,7 +1966,18 @@ impl Coordinator {
+@@ -1955,7 +1969,18 @@ impl Coordinator {
                  self.soft_keyboard_menu_item(),
              ]);
          }
@@ -3147,7 +3486,7 @@ index 4687140..93642dc 100644
          // 立即同步单独一组，放在重载配置 / 重启服务之上
          if self.sync_enabled() {
              items.push(M::leaf(
-@@ -1973,6 +1995,40 @@ impl Coordinator {
+@@ -1973,6 +1998,41 @@ impl Coordinator {
              M::submenu("应用独立配置", per_app_children),
              M::submenu("高级", advanced_children),
              M::separator(),
@@ -3184,10 +3523,30 @@ index 4687140..93642dc 100644
 +                true,
 +                false,
 +            ),
++            M::leaf("撤销上次删除", cmd(MenuCmd::UndoSheetDelete), true, false),
 +            M::leaf("词频排行", cmd(MenuCmd::OpenWordFreq), true, false),
              M::leaf("词库管理...", cmd(MenuCmd::OpenDictionary), true, false),
              M::leaf("设置...", cmd(MenuCmd::OpenSettings), true, false),
              M::separator(),
+@@ -2394,6 +2454,18 @@ impl Coordinator {
+                 None => (candidate_delete_menu(&cand, blocks_word).0, false),
+             };
+             let has_rule = has_rule && !emoji;
++            // 自改版：码表里当前编码的词会真的从 Excel 删掉，菜单直说「删除」；补全词仍是
++            // 「在此编码下隐藏」（只隐藏，不改表格）。
++            let delete_label = if delete_label == "在此编码下隐藏"
++                && delete_enabled
++                && !scope.special
++                && matches!(scope.engine_type, Some(wind_engine::EngineType::CodeTable))
++                && crate::coordinator::sheet_order::is_table_word(&cand, &scope.code)
++            {
++                "删除"
++            } else {
++                delete_label
++            };
+ 
+             let mut items = vec![
+                 // 位置按完整列表计（分类筛选中 `idx` 只是子集下标），与写端同源。
 diff --git a/wind_input/crates/wind-coordinator/src/lib.rs b/wind_input/crates/wind-coordinator/src/lib.rs
 index 2aeb60a..c89194d 100644
 --- a/wind_input/crates/wind-coordinator/src/lib.rs
@@ -3515,10 +3874,10 @@ index 752e0e3..96d045a 100644
  pub mod weight_norm;
 diff --git a/wind_input/crates/wind-dict/src/sheet_order.rs b/wind_input/crates/wind-dict/src/sheet_order.rs
 new file mode 100644
-index 0000000..3478cf6
+index 0000000..773307c
 --- /dev/null
 +++ b/wind_input/crates/wind-dict/src/sheet_order.rs
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,868 @@
 +//! 把调好的候选顺序写回 Excel 码表（自改版）。
 +//!
 +//! 只支持「一码多词」横排表（`编码 | 候选1 … 候选N`，无权重列）。
@@ -3875,19 +4234,38 @@ index 0000000..3478cf6
 +    // 写出去之前自检：改完的工作表必须仍是合法 XML。
 +    parse_xml(&new_xml)?;
 +
++    save_parts(
++        path,
++        zip,
++        before,
++        &HashMap::from([(entries[0].clone(), new_xml)]),
++    )?;
++    Ok(outcome)
++}
++
++/// 把改过的工作表换进压缩包：先写临时文件再改名；期间文件被别人改过则放弃（按占用处理）。
++fn save_parts<R: io::Read + io::Seek>(
++    path: &Path,
++    mut zip: zip::ZipArchive<R>,
++    before: (std::time::SystemTime, u64),
++    parts: &HashMap<String, String>,
++) -> Result<(), WriteError> {
 +    let tmp = path.with_file_name(".qf-reorder.tmp");
 +    let mut write = || -> Result<(), WriteError> {
 +        let zerr = |e: zip::result::ZipError| WriteError::Other(e.to_string());
 +        let mut out = zip::ZipWriter::new(io::BufWriter::new(std::fs::File::create(&tmp)?));
 +        for i in 0..zip.len() {
 +            let file = zip.by_index_raw(i).map_err(zerr)?;
-+            if file.name().eq_ignore_ascii_case(&entries[0]) {
++            let changed = parts
++                .iter()
++                .find(|(n, _)| file.name().eq_ignore_ascii_case(n));
++            if let Some((_, xml)) = changed {
 +                let name = file.name().to_string();
 +                drop(file);
 +                let opts = zip::write::SimpleFileOptions::default()
 +                    .compression_method(zip::CompressionMethod::Deflated);
 +                out.start_file(name, opts).map_err(zerr)?;
-+                out.write_all(new_xml.as_bytes())?;
++                out.write_all(xml.as_bytes())?;
 +            } else {
 +                out.raw_copy_file(file).map_err(zerr)?;
 +            }
@@ -3906,7 +4284,7 @@ index 0000000..3478cf6
 +    if result.is_err() {
 +        let _ = std::fs::remove_file(&tmp);
 +    }
-+    result.map(|()| outcome)
++    result
 +}
 +
 +/// 参与合并的各工作表在压缩包里的条目名。
@@ -4094,6 +4472,279 @@ index 0000000..3478cf6
 +    }
 +    out.push_str(&xml[done..]);
 +    Ok(out)
++}
++
++/// 删掉的一个单元格原来在哪，撤销时原样放回。
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Spot {
++    /// 第几张参与合并的工作表（0 = 主表）。
++    pub table: usize,
++    /// 该表里这个编码的第几行。
++    pub row: usize,
++    /// 第几个候选格。
++    pub slot: usize,
++    /// 样式号（`s="7"` 里的 7），黄色底色靠它保留。
++    pub style: Option<String>,
++}
++
++/// 单元格的样式号。
++fn style_of(cell: &str) -> Option<String> {
++    let tag = &cell[..cell.find('>').unwrap_or(cell.len())];
++    let from = tag.find(" s=\"")? + 4;
++    let len = tag[from..].find('"')?;
++    Some(tag[from..from + len].to_string())
++}
++
++/// 一行的候选列内容（按 `layout.texts` 顺序，空位为 `None`）：`(单元格 XML, 是否含公式, 词)`。
++type Slot = Option<(String, bool, Option<String>)>;
++
++fn row_slots(table: &Table, ri: usize, row: Option<&RowXml>, xml: &str) -> Vec<Slot> {
++    table
++        .layout
++        .texts
++        .iter()
++        .map(|&ci| {
++            let cell = row?.cell(ci)?;
++            let word = table.rows[ri].get(ci).and_then(|c| cell_word(c));
++            Some((xml[cell.range.clone()].to_string(), cell.formula, word))
++        })
++        .collect()
++}
++
++/// 用新的候选列内容重写一行。
++fn rebuild_row(
++    table: &Table,
++    r: usize,
++    row: &RowXml,
++    xml: &str,
++    prefix: &str,
++    slots: &[Slot],
++) -> String {
++    let num = r + 1;
++    let mut all: Vec<(usize, String)> = row
++        .cells
++        .iter()
++        .filter(|c| !table.layout.texts.contains(&c.col))
++        .map(|c| (c.col, xml[c.range.clone()].to_string()))
++        .collect();
++    for (slot, &ci) in slots.iter().zip(&table.layout.texts) {
++        if let Some((cell, ..)) = slot {
++            all.push((ci, with_ref(cell, &format!("{}{num}", col_letter(ci)))));
++        }
++    }
++    all.sort_by_key(|(c, _)| *c);
++    let body: String = all.into_iter().map(|(_, x)| x).collect();
++    let open = row_open_tag(&xml[row.range.clone()]);
++    format!("{open}{body}</{prefix}row>")
++}
++
++fn code_of(table: &Table, ri: usize) -> String {
++    table.rows[ri]
++        .get(table.layout.code)
++        .map_or("", String::as_str)
++        .trim()
++        .to_ascii_lowercase()
++}
++
++/// 从各工作表的 `code` 行里删掉 `word`，后面的词左移补位。返回删掉的各个位置（按删除先后）；
++/// 表格里没有这个词时为空。
++pub fn remove_word(path: &Path, code: &str, word: &str) -> Result<Vec<Spot>, WriteError> {
++    check_writable(path)?;
++    let before = stamp(path)?;
++    let sheets = read_workbook(path)?;
++    let tables = supported_tables(&sheets)?;
++    if !merge(&tables, Some(&HashSet::from([code])))
++        .get(code)
++        .is_some_and(|e| e.words.iter().any(|w| w == word))
++    {
++        return Ok(Vec::new());
++    }
++    let mut zip = zip::ZipArchive::new(io::BufReader::new(std::fs::File::open(path)?))
++        .map_err(|e| WriteError::Other(e.to_string()))?;
++    let entries = table_entries(&mut zip, &tables)?;
++    let mut parts = HashMap::new();
++    let mut spots = Vec::new();
++    for (ti, table) in tables.iter().enumerate() {
++        let xml = read_entry(&mut zip, &entries[ti])?
++            .ok_or_else(|| WriteError::Other(format!("表格里缺少 {}", entries[ti])))?;
++        let doc = parse_xml(&xml)?;
++        let rows = index_rows(&doc);
++        let prefix = element_prefix(&xml);
++        let offset = sheets
++            .iter()
++            .find(|s| s.name == table.sheet_name)
++            .map_or(0, |s| s.rows.len() - table.rows.len());
++        let mut patched = BTreeMap::new();
++        for (nth, ri) in code_rows(table, code).into_iter().enumerate() {
++            let Some(row) = rows.get(&(ri + offset)) else {
++                continue;
++            };
++            let mut slots = row_slots(table, ri, Some(row), &xml);
++            let mut hit = false;
++            while let Some(at) = slots
++                .iter()
++                .position(|s| matches!(s, Some((_, _, Some(w))) if w == word))
++            {
++                if slots[at..].iter().flatten().any(|s| s.1) {
++                    return Err(WriteError::Other("这一行含公式，没有删除".into()));
++                }
++                if let Some((cell, ..)) = slots.remove(at) {
++                    spots.push(Spot {
++                        table: ti,
++                        row: nth,
++                        slot: at,
++                        style: style_of(&cell),
++                    });
++                }
++                slots.push(None);
++                hit = true;
++            }
++            if hit {
++                let r = ri + offset;
++                patched.insert(r, rebuild_row(table, r, row, &xml, &prefix, &slots));
++            }
++        }
++        if !patched.is_empty() {
++            let new_xml = splice(&xml, &doc, &rows, patched, &prefix)?;
++            parse_xml(&new_xml)?;
++            parts.insert(entries[ti].clone(), new_xml);
++        }
++    }
++    save_parts(path, zip, before, &parts)?;
++    Ok(spots)
++}
++
++fn code_rows(table: &Table, code: &str) -> Vec<usize> {
++    (0..table.rows.len())
++        .filter(|&ri| code_of(table, ri) == code)
++        .collect()
++}
++
++/// 撤销删除：把 `word` 按记录的位置放回去（同一行后面的词右移）。表格里已经有这个词时不动；
++/// 记录的行都不在了（表格被改过）就放进主表该编码行的空位，没有该编码行则新增一行。
++pub fn insert_word(path: &Path, code: &str, word: &str, spots: &[Spot]) -> Result<(), WriteError> {
++    check_writable(path)?;
++    let before = stamp(path)?;
++    let sheets = read_workbook(path)?;
++    let tables = supported_tables(&sheets)?;
++    if merge(&tables, Some(&HashSet::from([code])))
++        .get(code)
++        .is_some_and(|e| e.words.iter().any(|w| w == word))
++    {
++        return Ok(());
++    }
++    let mut zip = zip::ZipArchive::new(io::BufReader::new(std::fs::File::open(path)?))
++        .map_err(|e| WriteError::Other(e.to_string()))?;
++    let entries = table_entries(&mut zip, &tables)?;
++    let mut parts = HashMap::new();
++    let full = || WriteError::Other("这一行的候选列已满".into());
++
++    let new_cell = |prefix: &str, reference: &str, style: Option<&str>, text: &str| {
++        let style = style.map_or(String::new(), |s| format!(" s=\"{}\"", xml_escape(s)));
++        format!(
++            "<{prefix}c r=\"{reference}\"{style} t=\"inlineStr\"><{prefix}is><{prefix}t xml:space=\"preserve\">{}</{prefix}t></{prefix}is></{prefix}c>",
++            xml_escape(text),
++        )
++    };
++    let present = |table: &Table, n: usize| code_rows(table, code).len() > n;
++    let restorable = spots
++        .iter()
++        .any(|s| tables.get(s.table).is_some_and(|t| present(t, s.row)));
++
++    for (ti, table) in tables.iter().enumerate() {
++        let here: Vec<&Spot> = spots.iter().filter(|s| s.table == ti).collect();
++        if here.is_empty() && (restorable || ti != 0) {
++            continue;
++        }
++        let xml = read_entry(&mut zip, &entries[ti])?
++            .ok_or_else(|| WriteError::Other(format!("表格里缺少 {}", entries[ti])))?;
++        let doc = parse_xml(&xml)?;
++        let rows = index_rows(&doc);
++        let prefix = element_prefix(&xml);
++        let offset = sheets
++            .iter()
++            .find(|s| s.name == table.sheet_name)
++            .map_or(0, |s| s.rows.len() - table.rows.len());
++        let of_code = code_rows(table, code);
++        // 行号 → 该行的候选格。
++        let mut edited: BTreeMap<usize, Vec<Slot>> = BTreeMap::new();
++        let slots_of = |ri: usize| row_slots(table, ri, rows.get(&(ri + offset)), &xml);
++        if restorable {
++            // 倒序放回，正好抵消删除时一个个左移。
++            for spot in here.iter().rev() {
++                let Some(&ri) = of_code.get(spot.row) else {
++                    continue;
++                };
++                let slots = edited.entry(ri).or_insert_with(|| slots_of(ri));
++                let at = spot.slot.min(slots.len());
++                if slots[at..].iter().flatten().any(|s| s.1) {
++                    return Err(WriteError::Other("这一行含公式，没有恢复".into()));
++                }
++                let cell = new_cell(&prefix, "A1", spot.style.as_deref(), word);
++                slots.insert(at, Some((cell, false, Some(word.to_string()))));
++                if matches!(slots.pop(), Some(Some((_, _, Some(_))))) {
++                    return Err(full());
++                }
++            }
++        } else if let Some(&ri) = of_code.first() {
++            let slots = edited.entry(ri).or_insert_with(|| slots_of(ri));
++            let free = slots
++                .iter()
++                .position(|s| !matches!(s, Some((_, _, Some(_)))))
++                .ok_or_else(full)?;
++            let style = spots.first().and_then(|s| s.style.as_deref());
++            let cell = new_cell(&prefix, "A1", style, word);
++            slots[free] = Some((cell, false, Some(word.to_string())));
++        }
++
++        let mut patched: BTreeMap<usize, String> = edited
++            .into_iter()
++            .filter_map(|(ri, slots)| {
++                let r = ri + offset;
++                let row = rows.get(&r)?;
++                Some((r, rebuild_row(table, r, row, &xml, &prefix, &slots)))
++            })
++            .collect();
++        if !restorable && of_code.is_empty() {
++            let r = rows
++                .iter()
++                .rev()
++                .find(|(_, r)| r.has_value)
++                .map_or(offset, |(i, _)| i + 1);
++            let num = r + 1;
++            let style = spots.first().and_then(|s| s.style.as_deref());
++            let (code_col, word_col) = (table.layout.code, table.layout.texts[0]);
++            let mut cells = [
++                (
++                    code_col,
++                    new_cell(
++                        &prefix,
++                        &format!("{}{num}", col_letter(code_col)),
++                        None,
++                        code,
++                    ),
++                ),
++                (
++                    word_col,
++                    new_cell(
++                        &prefix,
++                        &format!("{}{num}", col_letter(word_col)),
++                        style,
++                        word,
++                    ),
++                ),
++            ];
++            cells.sort_by_key(|(c, _)| *c);
++            let body: String = cells.into_iter().map(|(_, x)| x).collect();
++            patched.insert(r, format!("<{prefix}row r=\"{num}\">{body}</{prefix}row>"));
++        }
++        if !patched.is_empty() {
++            let new_xml = splice(&xml, &doc, &rows, patched, &prefix)?;
++            parse_xml(&new_xml)?;
++            parts.insert(entries[ti].clone(), new_xml);
++        }
++    }
++    save_parts(path, zip, before, &parts)
 +}
 diff --git a/wind_input/crates/wind-dict/src/sheet_source.rs b/wind_input/crates/wind-dict/src/sheet_source.rs
 new file mode 100644
@@ -5641,16 +6292,16 @@ index 0000000..1aafc5a
 +}
 diff --git a/wind_input/crates/wind-dict/tests/sheet_order.rs b/wind_input/crates/wind-dict/tests/sheet_order.rs
 new file mode 100644
-index 0000000..8ff032f
+index 0000000..33b7e6b
 --- /dev/null
 +++ b/wind_input/crates/wind-dict/tests/sheet_order.rs
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,250 @@
 +//! 调序写回 Excel：现场写出多工作表的横排码表，重排后用读词库的同一路径复查。
 +
 +use std::collections::BTreeMap;
 +use std::io::{Read, Write};
 +use std::path::Path;
-+use wind_dict::sheet_order::{arrange, load_order, reorder_sheet};
++use wind_dict::sheet_order::{arrange, insert_word, load_order, remove_word, reorder_sheet};
 +
 +const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 +const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -5820,6 +6471,56 @@ index 0000000..8ff032f
 +    let out = reorder_sheet(&path, &want(&[("aa", &["式", "戒"]), ("zz", &["无"])])).unwrap();
 +    assert!(out.changed.is_empty() && out.skipped.is_empty());
 +    assert_eq!(std::fs::read(&path).unwrap(), before);
++}
++
++#[test]
++fn delete_shifts_the_rest_left_in_every_sheet_and_undo_restores_order_and_style() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("码表.xlsx");
++    write_xlsx(
++        &path,
++        &[
++            &[HEADER, &["cc", "又", "*双", "叒"], &["bb", "子"]],
++            &[HEADER, &["cc", "双", "叕"]],
++        ],
++    );
++    let removed = remove_word(&path, "cc", "双").unwrap();
++    assert_eq!(removed.len(), 2, "两张表各一处");
++    assert_eq!(removed[0].style.as_deref(), Some("7"));
++    assert_eq!(load_order(&path).unwrap()["cc"], words(&["又", "叒", "叕"]));
++    let main = entry(&path, "xl/worksheets/sheet1.xml");
++    assert!(
++        main.contains(r#"<c r="C2" t="inlineStr"><is><t>叒</t>"#),
++        "{main}"
++    );
++    assert!(!main.contains("D2"), "{main}");
++    assert!(!entry(&path, "xl/worksheets/sheet2.xml").contains("双"));
++    assert!(remove_word(&path, "cc", "无").unwrap().is_empty());
++
++    insert_word(&path, "cc", "双", &removed).unwrap();
++    assert!(entry(&path, "xl/worksheets/sheet2.xml").contains("双"));
++    assert_eq!(
++        load_order(&path).unwrap()["cc"],
++        words(&["又", "双", "叒", "叕"])
++    );
++    assert!(entry(&path, "xl/worksheets/sheet1.xml").contains(r#"<c r="C2" s="7" t="inlineStr">"#));
++}
++
++#[test]
++fn deleting_the_only_word_can_be_undone() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = fixture(dir.path());
++    let r = remove_word(&path, "bb", "子").unwrap();
++    assert!(!load_order(&path).unwrap().contains_key("bb"));
++    insert_word(&path, "bb", "子", &r).unwrap();
++    assert_eq!(load_order(&path).unwrap()["bb"], words(&["子"]));
++    // 只在后表、且排在主表词之后的词，撤销后仍回到原位置。
++    let r = remove_word(&path, "aa", "乙").unwrap();
++    insert_word(&path, "aa", "乙", &r).unwrap();
++    assert_eq!(
++        load_order(&path).unwrap()["aa"],
++        words(&["式", "戒", "甲", "乙"])
++    );
 +}
 +
 +mod tempfile {
@@ -7014,10 +7715,10 @@ index b43bad3..ae546ad 100644
  pub use toolbar::*;
 +pub use word_freq::*;
 diff --git a/wind_input/crates/wind-ui-types/src/menu.rs b/wind_input/crates/wind-ui-types/src/menu.rs
-index 520b42c..f8e4ce5 100644
+index 520b42c..9544144 100644
 --- a/wind_input/crates/wind-ui-types/src/menu.rs
 +++ b/wind_input/crates/wind-ui-types/src/menu.rs
-@@ -109,6 +109,24 @@ pub enum MenuCmd {
+@@ -109,6 +109,26 @@ pub enum MenuCmd {
      RestartService,
      /// 立即同步数据（仅数据同步启用时出现在菜单里）
      SyncNow,
@@ -7039,10 +7740,12 @@ index 520b42c..f8e4ce5 100644
 +    ToggleSheetAutoSort,
 +    /// 恢复开启自动调序前的顺序（自改版）。
 +    RestoreSheetOrder,
++    /// 撤销上次从码表删除的词（自改版）。
++    UndoSheetDelete,
      /// 打开用户数据目录（配置/词库等用户数据所在目录）
      OpenConfigDir,
      /// 打开应用程序目录（exe 所在目录，高级菜单）
-@@ -307,6 +325,15 @@ impl MenuKind {
+@@ -307,6 +327,16 @@ impl MenuKind {
                  MenuCmd::TooltipCopyLine => 135,
                  MenuCmd::TooltipCommitLine => 136,
                  MenuCmd::SyncNow => 137,
@@ -7055,10 +7758,11 @@ index 520b42c..f8e4ce5 100644
 +                MenuCmd::ToggleCandidateHorizontal => 144,
 +                MenuCmd::ToggleSheetAutoSort => 145,
 +                MenuCmd::RestoreSheetOrder => 146,
++                MenuCmd::UndoSheetDelete => 147,
                  MenuCmd::IconBadgeStyle(i) => 10000 + i as i32,
                  MenuCmd::SoftKeyboardPage(i) => 11000 + i as i32,
                  MenuCmd::InputDiagToggleSection(i) => 8000 + i as i32,
-@@ -383,6 +410,15 @@ impl MenuKind {
+@@ -383,6 +413,16 @@ impl MenuKind {
              135 => MenuCmd::TooltipCopyLine,
              136 => MenuCmd::TooltipCommitLine,
              137 => MenuCmd::SyncNow,
@@ -7071,6 +7775,7 @@ index 520b42c..f8e4ce5 100644
 +            144 => MenuCmd::ToggleCandidateHorizontal,
 +            145 => MenuCmd::ToggleSheetAutoSort,
 +            146 => MenuCmd::RestoreSheetOrder,
++            147 => MenuCmd::UndoSheetDelete,
              10000..=10099 => MenuCmd::IconBadgeStyle((id - 10000) as u8),
              11000..=11999 => MenuCmd::SoftKeyboardPage((id - 11000) as usize),
              8000..=8999 => MenuCmd::InputDiagToggleSection((id - 8000) as u8),
@@ -7223,10 +7928,10 @@ index c397d5c..054e119 100644
                          if let Some(h) = input_diag_hud.as_ref() {
                              h.copy_text();
 diff --git a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-index a9fd82b..cc7803c 100644
+index a9fd82b..efee89c 100644
 --- a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
 +++ b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-@@ -16,6 +16,15 @@ fn menu_cmd_id_roundtrip() {
+@@ -16,6 +16,16 @@ fn menu_cmd_id_roundtrip() {
          MenuCmd::ReloadConfig,
          MenuCmd::RestartService,
          MenuCmd::SyncNow,
@@ -7239,6 +7944,7 @@ index a9fd82b..cc7803c 100644
 +        MenuCmd::ToggleCandidateHorizontal,
 +        MenuCmd::ToggleSheetAutoSort,
 +        MenuCmd::RestoreSheetOrder,
++        MenuCmd::UndoSheetDelete,
          MenuCmd::OpenConfigDir,
          MenuCmd::OpenAppDir,
          MenuCmd::OpenLogDir,
