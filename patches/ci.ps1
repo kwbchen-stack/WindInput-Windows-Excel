@@ -36,6 +36,8 @@ if ($Step -eq 'test') {
     # 快捷加词：热键编译 / 协调器纯逻辑（全部 wind-config 测试顺带跑，防新增配置键破坏默认值检查）
     Run 'cargo test -p wind-config'
     Run 'cargo test -p wind-coordinator --lib sheet_word'
+    # 调序写回 Excel / 词频自动调序（写回本身在 wind-dict 里已随首项测过）
+    Run 'cargo test -p wind-coordinator --lib sheet_order'
     exit 0
 }
 
