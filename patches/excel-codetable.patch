@@ -1,5 +1,5 @@
 diff --git a/data/config.toml b/data/config.toml
-index 76a9da2..547c491 100644
+index 76a9da2..e44c4c7 100644
 --- a/data/config.toml
 +++ b/data/config.toml
 @@ -1170,6 +1170,15 @@ toggle_t2s = "none"
@@ -13,7 +13,7 @@ index 76a9da2..547c491 100644
 +add_sheet_word_enabled = true
 +# 右键菜单「黄行调序工具」打开的程序（自改版）。留空 = 主码表文件夹下的「主码表-待加词\黄行调序工具.exe」。
 +sheet_tool_path = ""
-+# 词频自动调序（自改版）：某词比它前面的词多用 3 次就前移一位，并写回 Excel 码表。右键菜单可开关。
++# 词频自动调序（自改版）：某词比它前面的词多用 3 次就超过它（常用单字位置不让给词组），并写回 Excel 码表。右键菜单可开关。
 +sheet_auto_sort = false
  # 软键盘面板的开关键，清空表示不绑（面板仍可从工具栏与主菜单打开）。
  # 默认绑定写在这里而不是 key_actions：key_actions 逐键深合并，本文件里的条目用户在设置页
@@ -383,7 +383,7 @@ index b93d3fe..e457495 100644
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
-index 42a03d6..0225e7d 100644
+index 42a03d6..287ebba 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
 @@ -22,9 +22,12 @@ pub(crate) mod fullscreen_watch;
@@ -449,7 +449,15 @@ index 42a03d6..0225e7d 100644
              stat_recorded: std::sync::atomic::AtomicBool::new(false),
              commit_code_pending: std::sync::atomic::AtomicBool::new(false),
              commit_code_forced: std::sync::atomic::AtomicBool::new(false),
-@@ -7066,19 +7091,28 @@ impl Coordinator {
+@@ -6524,6 +6549,7 @@ impl Coordinator {
+             // 见 `main_freq_code`。
+             let freq_code = self.main_freq_code(&state.input_buffer, &cand);
+             self.record_selection_cand(&freq_code, &cand);
++            self.sheet_order_note_top(state, &cand);
+             out.push_str(&self.cand_convert_text(state, &cand));
+         }
+         state.input_buffer.clear();
+@@ -7066,19 +7092,28 @@ impl Coordinator {
      /// ① 用户 `ui.candidate.index_labels` 显式设了该槽位 → 用之；
      /// ② 否则当前主题 `views.index.labels` 有非空槽位 → 用之；
      /// ③ 否则回退默认 (i+1)，第 10 个写 `0`，与选它的物理键对应。
@@ -480,7 +488,7 @@ index 42a03d6..0225e7d 100644
      }
  
      /// 展开态带序号的格子（平铺下标区间 `(起点, 个数)`）：从高亮行行首起，按
-@@ -7241,6 +7275,8 @@ impl Coordinator {
+@@ -7241,6 +7276,8 @@ impl Coordinator {
          // 展开态带序号的格子（平铺下标区间）：从高亮行行首起，按 `grid_index_fill` 往下顺延，
          // 与数字键的选择范围 `select_range` 同源。
          let grid_index = self.grid_index_of(state, grid_range);
@@ -489,7 +497,7 @@ index 42a03d6..0225e7d 100644
          // 候选序号标签：数字透镜录表达式时选词改用字母标签 a/b/c（实例关了字母选词除外），其余正常
          // 序号。自由输入（Free 透镜）下没有键能按序号选，仍照常显示序号：外观一致，且快捷输入历史置
          // 首、候选一多时序号是辨认「第几条」的唯一参照。选词靠空格、方向键与
-@@ -7369,12 +7405,12 @@ impl Coordinator {
+@@ -7369,12 +7406,12 @@ impl Coordinator {
                          // 带序号的格子从高亮行行首起顺延编号；其余格子的序号渲染端画成透明，
                          // 这里照列号给一个，只为占住同样的宽度。
                          if (from..from + count).contains(&i) {
@@ -505,7 +513,7 @@ index 42a03d6..0225e7d 100644
                      },
                      tooltip,
                      comment,
-@@ -7621,6 +7657,7 @@ impl Coordinator {
+@@ -7621,6 +7658,7 @@ impl Coordinator {
                  doc_fingerprint,
              } => self.show_tooltip_menu(x, y, candidate, hit, doc_fingerprint),
              UiEvent::RequestInputDiagMenu { x, y } => self.show_input_diag_menu(x, y),
@@ -513,7 +521,7 @@ index 42a03d6..0225e7d 100644
              UiEvent::SystemThemeChanged => self.on_system_theme_changed(),
              UiEvent::CandidateFlipped(v) => self
                  .candidate_flipped
-@@ -8706,6 +8743,11 @@ impl Coordinator {
+@@ -8706,6 +8744,11 @@ impl Coordinator {
                  self.trigger_screenshot();
                  true
              }
@@ -525,7 +533,7 @@ index 42a03d6..0225e7d 100644
              // macOS 桌面专属：Windows 上该动作由 ctfmon 原生处理，本进程收不到、也不该处理；
              // headless（无 desktop-ui）落 `_` 臂 debug 忽略。
              #[cfg(all(feature = "desktop-ui", target_os = "macos"))]
-@@ -8765,6 +8807,17 @@ impl Coordinator {
+@@ -8765,6 +8808,17 @@ impl Coordinator {
                  action: name.clone(),
              });
          }
@@ -543,7 +551,7 @@ index 42a03d6..0225e7d 100644
          // macOS：activate_ime 也走本进程的 Carbon 全局热键。它不读 keys.global_hotkeys（那个列表是
          // 「哪些动作要额外提升为全局」），其语义本来只有全局一种；Windows 上由 ctfmon 从注册表接管，
          // macOS 无对应机制，故配了就注册，与 sync_direct_switch_hotkey 的 Windows 分支一致。
-@@ -9688,6 +9741,8 @@ impl Coordinator {
+@@ -9688,6 +9742,8 @@ impl Coordinator {
          {
              log.push((source, text.to_string()));
          }
@@ -552,7 +560,7 @@ index 42a03d6..0225e7d 100644
          let collector = match self.stat_collector.as_ref() {
              Some(c) => c,
              None => return,
-@@ -10618,6 +10673,33 @@ mod exit_flush_tests {
+@@ -10618,6 +10674,33 @@ mod exit_flush_tests {
  #[path = "coordinator_syllable_separator_app_tests.rs"]
  mod syllable_separator_app_tests;
  
@@ -586,12 +594,32 @@ index 42a03d6..0225e7d 100644
  /// [`Coordinator::resolve_index_label`] 的裁决本体（主题槽位由调用方给）：设置端预览按
  /// 被预览主题的槽位取，与实时候选窗同一条规则。
  pub(crate) fn pick_index_label(
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs b/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs
+index d5a0ff3..6dc8735 100644
+--- a/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs
++++ b/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs
+@@ -2331,6 +2331,7 @@ impl MessageHandler for Coordinator {
+                                 // 通配组码记全码。见 `main_freq_code`。
+                                 let freq_code = self.main_freq_code(&state.input_buffer, &cand);
+                                 self.record_selection_cand(&freq_code, &cand);
++                                self.sheet_order_note_top(&state, &cand);
+                                 self.record_commit(
+                                     &cand.text,
+                                     state.input_buffer.len() as u32,
+@@ -2422,6 +2423,7 @@ impl MessageHandler for Coordinator {
+                         // 见 `main_freq_code`。
+                         let freq_code = self.main_freq_code(&state.input_buffer, &cand);
+                         self.record_selection_cand(&freq_code, &cand);
++                        self.sheet_order_note_top(&state, &cand);
+                         // 标点上屏前先记被顶出的高亮候选（来源候选）。
+                         self.record_commit(
+                             &cand.text,
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
 new file mode 100644
-index 0000000..ef3eb00
+index 0000000..a31e31d
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
-@@ -0,0 +1,954 @@
+@@ -0,0 +1,990 @@
 +//! 调序写回 Excel 码表 + 词频自动调序（自改版）。
 +//!
 +//! 按键线程只做一件事：把「刚调过 / 刚上屏了哪个词」发给后台线程（一次通道发送）。
@@ -602,8 +630,9 @@ index 0000000..ef3eb00
 +//!   词库重新读取后清掉该调序记录，此后以表格为准。
 +//! - 右键删除：当场隐藏 → **立即**从各工作表和待加词里删掉（后面的词左移），记入
 +//!   `调序备份\已删除词.txt`，可「撤销上次删除」。
-+//! - 词频自动调序（默认关）：某词比排在它前面的词多用 [`LEAD`] 次就前移一位。手动调过的编码
-+//!   锁定不再自动调；一简、二简的首选不会被挤掉。开启时先存一份快照，可「恢复开启前顺序」。
++//! - 词频自动调序（默认关）：某词比排在它前面的词多用 [`LEAD`] 次就超过它，一次移到应在的
++//!   位置。单字规则见 [`auto_step`]。手动调过的编码锁定不再自动调；一简、二简的首选不会被
++//!   挤掉。开启时先存一份快照，可「恢复开启前顺序」。
 +//! - 表格被 Excel / WPS 占用时保留待写内容，表格所在文件夹再有变动（如关闭表格）时重试。
 +
 +use super::*;
@@ -618,7 +647,7 @@ index 0000000..ef3eb00
 +
 +/// 停手多久后写回。
 +const QUIET: Duration = Duration::from_secs(3);
-+/// 比前一个词多用几次就前移一位。
++/// 比前一个词多用几次就超过它。
 +const LEAD: u32 = 3;
 +/// 码长不超过它的编码（一简、二简），首选不参与自动调序。
 +const PROTECT_CODE_LEN: usize = 2;
@@ -675,7 +704,13 @@ index 0000000..ef3eb00
 +    pub(crate) tx: std::sync::OnceLock<Sender<Msg>>,
 +}
 +
-+/// 按使用次数决定要不要前移一位。返回新顺序；不该动时返回 `None`。
++/// 按使用次数决定刚用过的词要不要前移。返回新顺序；不该动时返回 `None`。
++///
++/// - 前面没有词组的单字是常用字：词组排不到它前面，常用单字之间按次数排。
++/// - 前面有词组的单字是生僻字：自己不因次数前移，后面的词组可以超过它。
++/// - 没有单字时，词组之间按次数排。
++///
++/// 超过前一个词要多用 [`LEAD`] 次；够几个就一次超过几个。
 +pub(crate) fn auto_step(
 +    code: &str,
 +    order: &[String],
@@ -683,15 +718,34 @@ index 0000000..ef3eb00
 +    count_of: impl Fn(&str) -> u32,
 +) -> Option<Vec<String>> {
 +    let at = order.iter().position(|w| w == word)?;
-+    if at == 0 || (at == 1 && code.len() <= PROTECT_CODE_LEN) {
++    // 开头连续的单字个数（常用字）。
++    let common = order.iter().take_while(|w| is_single(w)).count();
++    // 能走到的最靠前位置。
++    let mut floor = if at < common {
++        0
++    } else if is_single(word) {
 +        return None;
++    } else {
++        common
++    };
++    if code.len() <= PROTECT_CODE_LEN {
++        floor = floor.max(1);
 +    }
-+    if count_of(word) < count_of(&order[at - 1]).saturating_add(LEAD) {
++    let mine = count_of(word);
++    let mut to = at;
++    while to > floor && mine >= count_of(&order[to - 1]).saturating_add(LEAD) {
++        to -= 1;
++    }
++    if to == at {
 +        return None;
 +    }
 +    let mut out = order.to_vec();
-+    out.swap(at, at - 1);
++    out[to..=at].rotate_right(1);
 +    Some(out)
++}
++
++fn is_single(word: &str) -> bool {
++    word.chars().count() == 1
 +}
 +
 +/// 表格里的词是否占着候选的最前面几位：是，则只靠表格顺序就能复现，调序记录可以清掉。
@@ -1503,6 +1557,16 @@ index 0000000..ef3eb00
 +        });
 +    }
 +
++    /// 顶屏带出的高亮候选也算一次使用（标点、进模式、小键盘数字等顶屏）。联想与独占模式不算。
++    /// 须在清掉 `input_buffer` 之前调用。
++    pub(crate) fn sheet_order_note_top(&self, state: &State, cand: &Candidate) {
++        if state.assoc_active() || state.active.is_some() {
++            return;
++        }
++        let code = Self::cand_code(&state.input_buffer, cand);
++        self.sheet_order_note_use(&code, cand.freq_text());
++    }
++
 +    /// 一个词上屏之后。开关关着时只读一个布尔值就返回。
 +    pub(crate) fn sheet_order_note_use(&self, code: &str, word: &str) {
 +        if !self.rt().config.keys.sheet_auto_sort || self.learning_suspended() {
@@ -1548,10 +1612,10 @@ index 0000000..ef3eb00
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..5121089
+index 0000000..bdef84f
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,411 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -1562,29 +1626,85 @@ index 0000000..5121089
 +    move |w| list.iter().find(|(x, _)| *x == w).map_or(0, |(_, n)| *n)
 +}
 +
++/// 按次数跑一次 `auto_step`。
++fn step(
++    code: &str,
++    order: &[&str],
++    word: &str,
++    n: &'static [(&'static str, u32)],
++) -> Option<Vec<String>> {
++    auto_step(code, &v(order), word, counts(n))
++}
++
 +#[test]
-+fn auto_step_needs_a_lead_of_three_and_moves_one_place() {
-+    let order = v(&["甲", "乙", "丙"]);
-+    assert_eq!(auto_step("abcd", &order, "丙", counts(&[("丙", 2)])), None);
++fn auto_step_needs_a_lead_of_three_and_moves_as_far_as_it_earns() {
++    let o = ["甲词", "乙词", "丙词"];
++    assert_eq!(step("abcd", &o, "丙词", &[("丙词", 2)]), None);
 +    assert_eq!(
-+        auto_step("abcd", &order, "丙", counts(&[("丙", 3)])),
-+        Some(v(&["甲", "丙", "乙"]))
++        step("abcd", &o, "丙词", &[("丙词", 3)]),
++        Some(v(&["丙词", "甲词", "乙词"]))
 +    );
 +    assert_eq!(
-+        auto_step("abcd", &order, "丙", counts(&[("丙", 5), ("乙", 3)])),
++        step("abcd", &o, "丙词", &[("甲词", 5), ("丙词", 7)]),
++        Some(v(&["甲词", "丙词", "乙词"]))
++    );
++    assert_eq!(
++        step("abcd", &o, "丙词", &[("甲词", 5), ("丙词", 8)]),
++        Some(v(&["丙词", "甲词", "乙词"]))
++    );
++    assert_eq!(step("abcd", &o, "丙词", &[("丙词", 5), ("乙词", 3)]), None);
++}
++
++#[test]
++fn words_never_pass_a_common_single() {
++    // 单字前面没有词组：常用字，后面的词组次数再高也过不去。
++    let n = &[("词乙", 99)];
++    assert_eq!(
++        step("abcd", &["云", "词甲", "词乙"], "词乙", n),
++        Some(v(&["云", "词乙", "词甲"]))
++    );
++    assert_eq!(step("abcd", &["云", "词乙"], "词乙", n), None);
++    assert_eq!(step("abcd", &["云", "去", "词乙"], "词乙", n), None);
++}
++
++#[test]
++fn words_pass_a_rare_single_which_never_moves_up_itself() {
++    let o = ["词甲", "僻", "词乙"];
++    assert_eq!(step("abcd", &o, "词乙", &[("词乙", 2)]), None);
++    assert_eq!(
++        step("abcd", &o, "词乙", &[("词乙", 3)]),
++        Some(v(&["词乙", "词甲", "僻"]))
++    );
++    assert_eq!(step("abcd", &o, "僻", &[("僻", 99)]), None);
++    // 第二个单字前面已有词组，同样是生僻字。
++    assert_eq!(
++        step("abcd", &["云", "词甲", "僻"], "僻", &[("僻", 99)]),
 +        None
 +    );
 +}
 +
 +#[test]
++fn common_singles_reorder_among_themselves() {
++    assert_eq!(
++        step("abcd", &["云", "去", "词甲"], "去", &[("去", 3)]),
++        Some(v(&["去", "云", "词甲"]))
++    );
++}
++
++#[test]
 +fn auto_step_never_displaces_the_first_of_a_short_code() {
-+    let order = v(&["甲", "乙"]);
++    let o = ["甲词", "乙词", "丙词"];
 +    for code in ["a", "ab"] {
-+        assert_eq!(auto_step(code, &order, "乙", counts(&[("乙", 99)])), None);
++        assert_eq!(step(code, &o[..2], "乙词", &[("乙词", 99)]), None);
++        // 首选不动，后面的仍可前移到第二位。
++        assert_eq!(
++            step(code, &o, "丙词", &[("丙词", 99)]),
++            Some(v(&["甲词", "丙词", "乙词"]))
++        );
 +    }
 +    assert_eq!(
-+        auto_step("abc", &order, "乙", counts(&[("乙", 3)])),
-+        Some(v(&["乙", "甲"]))
++        step("abc", &o[..2], "乙词", &[("乙词", 3)]),
++        Some(v(&["乙词", "甲词"]))
 +    );
 +}
 +
@@ -1685,6 +1805,74 @@ index 0000000..5121089
 +    }
 +
 +    #[test]
++    fn top_commits_count_the_highlighted_word() {
++        let id = format!("zz_sheet_top_{}", std::process::id());
++        let root = std::env::temp_dir().join(&id);
++        let data = root.join("data");
++        let table = root.join(&id);
++        std::fs::create_dir_all(data.join("schemas")).unwrap();
++        std::fs::create_dir_all(&table).unwrap();
++        let xlsx = table.join("码表.xlsx");
++        write_xlsx(&xlsx, &[&["编码", "候选1", "候选2"], &["aaaa", "工", "七"]]);
++        std::fs::write(
++            data.join(format!("schemas/{id}.schema.toml")),
++            format!(
++                "[schema]\nid = \"{id}\"\nname = \"测\"\n[engine]\ntype = \"codetable\"\n\
++                 [engine.codetable]\nmax_code_length = 4\nbase_sort = \"weight\"\n\
++                 [[dictionaries]]\nid = \"{id}_m\"\npath = '{}'\n\
++                 type = \"rime_codetable\"\ndefault = true\n",
++                xlsx.display()
++            ),
++        )
++        .unwrap();
++        let mut cfg = Config::default();
++        cfg.schema.available = vec![id.clone()];
++        cfg.schema.active = id.clone();
++        cfg.keys.sheet_auto_sort = true;
++        cfg.schema.codetable.punct_commit = true; // 代码默认关，出厂配置开
++        let store = Arc::new(Store::open(root.join("user.redb")).unwrap());
++        let c = Coordinator::new_headless_with_store(cfg, Some(data.as_path()), store);
++        assert!(c.engine_mgr.prewarm_schema(&id));
++        let (tx, rx) = std::sync::mpsc::channel();
++        c.sheet_order.tx.set(tx).unwrap();
++        let used = |word: &str| Msg::Used {
++            schema: id.clone(),
++            code: "aaaa".into(),
++            word: word.into(),
++        };
++        let drain = || std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
++
++        // 标点顶屏首选与次选（方向键移高亮）。
++        assert_eq!(type_code(&c, "aaaa")[..2], ["工", "七"]);
++        drain();
++        press(&c, 0xBC);
++        assert_eq!(drain(), [used("工")]);
++        type_code(&c, "aaaa");
++        press(&c, 0x28);
++        press(&c, 0xBC);
++        assert_eq!(drain(), [used("七")]);
++
++        // 进模式顶屏与字符顶屏两个公共出口。
++        type_code(&c, "aaaa");
++        {
++            let mut st = c.state.lock().unwrap();
++            c.take_committed_with_highlight(&mut st);
++        }
++        assert_eq!(drain(), [used("工")]);
++        type_code(&c, "aaaa");
++        {
++            let mut st = c.state.lock().unwrap();
++            c.commit_highlight_then_char(&mut st, '1', true);
++        }
++        assert_eq!(drain(), [used("工")]);
++
++        let _ = std::fs::remove_dir_all(&root);
++        if let Some(cache) = Config::cache_dir() {
++            let _ = std::fs::remove_dir_all(cache.join(&id));
++        }
++    }
++
++    #[test]
 +    fn right_click_move_is_written_to_the_sheet_and_rules_are_cleared() {
 +        let id = format!("zz_sheet_order_{}", std::process::id());
 +        let root = std::env::temp_dir().join(&id);
@@ -1762,7 +1950,7 @@ index 0000000..5121089
 +        }
 +        assert!(w.pending.is_empty());
 +
-+        // 撤销锁定后：七比前一个多用够次数就前移一位。
++        // 撤销锁定后：七比前面的多用够次数就超过它。
 +        w.handle(
 +            &c,
 +            Msg::Reset {
@@ -1779,13 +1967,13 @@ index 0000000..5121089
 +            },
 +        );
 +        w.flush(&c);
-+        assert_eq!(load_order(&xlsx).unwrap()["aaaa"], ["工", "七", "戈"]);
++        assert_eq!(load_order(&xlsx).unwrap()["aaaa"], ["七", "工", "戈"]);
 +
 +        // 删除：当场隐藏，通知后台从表格删掉；撤销后回到原位。
 +        assert!(c.engine_mgr.reload_sheet_schema(&id));
-+        assert_eq!(type_code(&c, "aaaa")[..3], ["工", "七", "戈"]);
++        assert_eq!(type_code(&c, "aaaa")[..3], ["七", "工", "戈"]);
 +        while rx.try_recv().is_ok() {}
-+        c.candidate_op(CandidateOp::Delete, 1);
++        c.candidate_op(CandidateOp::Delete, 0);
 +        let msg = rx.try_recv().expect("删除应通知后台");
 +        assert_eq!(
 +            msg,
@@ -1808,10 +1996,10 @@ index 0000000..5121089
 +        assert!(rules.is_none_or(|r| r.deleted.is_empty()), "隐藏记录应清掉");
 +        assert_eq!(type_code(&c, "aaaa"), ["工", "戈"]);
 +        w.handle(&c, Msg::Undo);
-+        assert_eq!(load_order(&xlsx).unwrap()["aaaa"], ["工", "七", "戈"]);
++        assert_eq!(load_order(&xlsx).unwrap()["aaaa"], ["七", "工", "戈"]);
 +        assert!(read_deleted(&xlsx).is_empty());
 +        assert!(c.engine_mgr.reload_sheet_schema(&id));
-+        assert_eq!(type_code(&c, "aaaa")[..3], ["工", "七", "戈"]);
++        assert_eq!(type_code(&c, "aaaa")[..3], ["七", "工", "戈"]);
 +
 +        // 补全词（编码更长）只隐藏，不发给后台。
 +        while rx.try_recv().is_ok() {}
@@ -3405,7 +3593,7 @@ index 0000000..332fbaf
 +    let _ = std::fs::remove_dir_all(&user);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/handle_candidate.rs b/wind_input/crates/wind-coordinator/src/handle_candidate.rs
-index bc2ee96..98c8b33 100644
+index bc2ee96..319c310 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_candidate.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_candidate.rs
 @@ -3745,6 +3745,10 @@ impl Coordinator {
@@ -3430,7 +3618,15 @@ index bc2ee96..98c8b33 100644
              self.record_selection_shown_in(
                  None,
                  prefix,
-@@ -4778,6 +4786,10 @@ impl Coordinator {
+@@ -4398,6 +4406,7 @@ impl Coordinator {
+         // 记账码见 `main_freq_code`（码表按输入码，拼音/英文按候选码，通配组码记全码）。
+         let freq_code = self.main_freq_code(&state.input_buffer, &cand);
+         self.record_selection_cand(&freq_code, &cand);
++        self.sheet_order_note_top(state, &cand);
+         // 顶屏上屏的是一条来源候选（prefix 段已在选词时记过）。`saturating_sub` 只为不给纯展示量
+         // 留下溢 panic。
+         self.record_commit(
+@@ -4778,6 +4787,10 @@ impl Coordinator {
                  word
              );
          }
