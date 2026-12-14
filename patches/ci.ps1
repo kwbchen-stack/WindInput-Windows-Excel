@@ -38,6 +38,8 @@ if ($Step -eq 'test') {
     Run 'cargo test -p wind-coordinator --lib sheet_word'
     # 调序写回 Excel / 词频自动调序（写回本身在 wind-dict 里已随首项测过）
     Run 'cargo test -p wind-coordinator --lib sheet_order'
+    # 临时调序
+    Run 'cargo test -p wind-coordinator --lib sheet_temp'
     exit 0
 }
 
