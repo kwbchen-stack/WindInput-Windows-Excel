@@ -20,7 +20,7 @@ v33 未单独构建；v34 包含 v33 的内容，以本节为准。
 
 **做法**：`Msg::Delete` 直接调 `flush`；`flush` 里删除总是执行，排序只在 `requested`（点过保存）时执行；启动时有待删项也会重试。新增 `drop_settled`。
 
-**验证**：端到端测试覆盖删除立即写、不带走暂存调序、放弃不恢复删除、撤销、批量保存；`wind-dict` / `wind-config` / `wind-store` 全量（`CI=1`）通过；`wind-coordinator` 全量 3324 通过、1 项失败——`mode_comment_e2e_tests`（与本功能无关）偶发，改动前的代码单独跑 10 次也失败 2 次。两个补丁在干净 v0.136.0 上能套用。表格被占用时的等待只能在 Windows 实机确认。
+**验证**：端到端测试覆盖删除立即写、不带走暂存调序、放弃不恢复删除、撤销、批量保存；`wind-dict` / `wind-config` / `wind-store` 全量（`CI=1`）通过；`wind-coordinator` 全量 3324 通过、1 项失败——`mode_comment_e2e_tests`（与本功能无关）偶发，改动前的代码单独跑 10 次也失败 2 次。两个补丁在干净 v0.136.0 上能套用。云端构建 49232717698 成功（含 Windows 测试与编译）。表格被占用时的等待只能在 Windows 实机确认。
 
 **部署**：只换 `wind_input.exe`。
 
