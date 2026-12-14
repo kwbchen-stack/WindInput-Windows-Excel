@@ -28,7 +28,7 @@
 
 **做法**：新增 `coordinator/sheet_temp.rs`（`TempOrder`：按 (方案, 编码) 记次数与最近序号）；`build_candidates` 在出简让全之后叠加；`candidate_op_in` 开头调 `sheet_temp_yield`；没有定时器。配置 `keys.sheet_temp_sort`、`keys.sheet_temp_minutes`（0 = 当天），与 `keys.sheet_auto_sort` 互斥（两个都开时按永久）。菜单 id：145 永久调序、151 关闭、152 临时调序、153 结束本次、154～158 清零时间。
 
-**验证**：新增 3 个单元测试 + 1 个端到端（数字键上屏两次后提前、不写记录和表格、手调不混入临时次序、结束后回到手调次序）；`wind-coordinator` 单元测试 1581 项连跑 6 次全过；全量（`CI=1`）3325 通过、4 项失败——都在 `mode_comment_e2e_tests`（与本功能无关的偶发项）；`wind-config` / `wind-dict` / `wind-store` / `wind-ui-types` / `wind-ui` / `wind-engine` 全过。两个补丁在干净 v0.136.0 上能套用。Windows 上的菜单显示与实际使用需实机确认。
+**验证**：新增 3 个单元测试 + 1 个端到端（数字键上屏两次后提前、不写记录和表格、手调不混入临时次序、结束后回到手调次序）；`wind-coordinator` 单元测试 1581 项连跑 6 次全过；全量（`CI=1`）3325 通过、4 项失败——都在 `mode_comment_e2e_tests`（与本功能无关的偶发项）；`wind-config` / `wind-dict` / `wind-store` / `wind-ui-types` / `wind-ui` / `wind-engine` 全过。两个补丁在干净 v0.136.0 上能套用。云端构建 49284658081 成功（含 Windows 测试与编译）。Windows 上的菜单显示与实际使用需实机确认。
 
 **部署**：只换 `wind_input.exe`。
 
