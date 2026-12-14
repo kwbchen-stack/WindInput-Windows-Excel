@@ -1,5 +1,5 @@
 diff --git a/data/config.toml b/data/config.toml
-index 76a9da2..55f8704 100644
+index 76a9da2..db57004 100644
 --- a/data/config.toml
 +++ b/data/config.toml
 @@ -1170,6 +1170,15 @@ toggle_t2s = "none"
@@ -13,7 +13,7 @@ index 76a9da2..55f8704 100644
 +add_sheet_word_enabled = true
 +# 右键菜单「黄行调序工具」打开的程序（自改版）。留空 = 主码表文件夹下的「主码表-待加词\黄行调序工具.exe」。
 +sheet_tool_path = ""
-+# 词频自动调序（自改版）：某词比它前面的词多用 3 次就超过它（常用单字位置不让给词组）；先暂存，右键菜单「写回 Excel」时才写进码表。右键菜单可开关。
++# 词频自动调序（自改版）：某词比它前面的词多用 3 次就超过它（常用单字位置不让给词组）；先暂存，右键菜单「保存调序到码表」时才写进码表。右键菜单可开关。
 +sheet_auto_sort = false
  # 软键盘面板的开关键，清空表示不绑（面板仍可从工具栏与主菜单打开）。
  # 默认绑定写在这里而不是 key_actions：key_actions 逐键深合并，本文件里的条目用户在设置页
@@ -616,26 +616,26 @@ index d5a0ff3..6dc8735 100644
                              &cand.text,
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
 new file mode 100644
-index 0000000..cb29add
+index 0000000..7869a27
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
-@@ -0,0 +1,1281 @@
+@@ -0,0 +1,1311 @@
 +//! 调序写回 Excel 码表 + 词频自动调序（自改版）。
 +//!
 +//! 按键线程只做一件事：把「刚调过 / 刚上屏了哪个词」发给后台线程（一次通道发送）。
 +//! 读表、写表、备份、计数全在后台线程。后台线程平时阻塞在通道上，有活才醒，**没有任何定时
 +//! 轮询**。
 +//!
-+//! 调整先**暂存**，点「写回 Excel」才动表格：
++//! 调序先**暂存**，点「保存调序到码表」才动表格；删除**立即**写表格。
 +//! - 右键调序：当场生效（官方的调序记录），目标顺序记在 `sheet_order.tsv`。
-+//! - 右键删除：当场隐藏，记进待删队列；「撤销上次删除」可撤。
++//! - 右键删除：当场隐藏并马上写表格（表格被占用时等关闭后写）；「撤销上次删除」可撤。
 +//! - 词频自动调序（默认关）：某词比排在它前面的词多用 [`LEAD`] 次就超过它，一次移到应在的
 +//!   位置（单字规则见 [`auto_step`]），同样靠调序记录生效。手动调过的编码锁定不再自动调；
 +//!   一简、二简的首选不会被挤掉。开启时先存一份快照，可「恢复开启前顺序」。
-+//! - 「写回 Excel」：删除一次写完、顺序一次写完（整个文件最多读写两遍，与处数无关），
-+//!   词库重新读取后批量清掉调序记录，此后以表格为准。表格被 Excel / WPS 占用时保留，
-+//!   表格所在文件夹再有变动（如关闭表格）时接着写。
-+//! - 「导出待写回清单」「放弃未写回的调整」。
++//! - 「保存调序到码表」：整个文件只读写一次，与编码个数无关；词库重新读取后批量清掉调序
++//!   记录，此后以表格为准。表格被 Excel / WPS 占用时保留，表格所在文件夹再有变动（如关闭
++//!   表格）时接着写。
++//! - 「查看未保存的调序」「放弃未保存的调序」。
 +
 +use super::*;
 +use std::collections::{BTreeMap, HashMap, HashSet};
@@ -665,9 +665,9 @@ index 0000000..cb29add
 +const SNAPSHOT_KEEP: usize = 5;
 +/// 删除记录（撤销用），在备份文件夹里。
 +const DELETED_LOG: &str = "已删除词.txt";
-+/// 待写回清单与放弃前的存底，都在备份文件夹里。
-+const PENDING_LIST: &str = "待写回清单.txt";
-+const DISCARDED_PREFIX: &str = "已放弃清单-";
++/// 未保存调序的清单与放弃前的存底，都在备份文件夹里。
++const PENDING_LIST: &str = "未保存的调序.txt";
++const DISCARDED_PREFIX: &str = "已放弃的调序-";
 +
 +/// 发给后台线程的事件。`schema` 是数据方案 id（与官方调序记录同一归属）。
 +#[derive(Debug, Clone, PartialEq, Eq)]
@@ -697,11 +697,11 @@ index 0000000..cb29add
 +    },
 +    /// 把暂存的调整写进表格。
 +    WriteBack,
-+    /// 导出待写回清单。
++    /// 查看未保存的调序（导出清单并打开）。
 +    Export,
-+    /// 放弃未写回的调整。
++    /// 放弃未保存的调序。
 +    Discard,
-+    /// 表格所在文件夹有变动 / 服务启动：写回被占用时接着写。
++    /// 表格所在文件夹有变动 / 服务启动：被占用时没写成的接着写。
 +    Retry,
 +    /// 词库已按新表格重新读取：清掉已写回编码的调序记录。
 +    Reloaded,
@@ -715,7 +715,7 @@ index 0000000..cb29add
 +#[derive(Default)]
 +pub(crate) struct SheetOrder {
 +    pub(crate) tx: std::sync::OnceLock<Sender<Msg>>,
-+    /// 还没写回的编码个数（菜单显示用，后台线程更新）。
++    /// 调序还没保存的编码个数（菜单显示用，后台线程更新）。
 +    pub(crate) waiting: Arc<AtomicUsize>,
 +}
 +
@@ -792,9 +792,9 @@ index 0000000..cb29add
 +    deletes: Vec<(Key, String)>,
 +    /// 已删掉、等词库重新读取后清隐藏记录的 `(键, 词)`。
 +    awaiting_deleted: Vec<(Key, String)>,
-+    /// 点过「写回 Excel」、还没写完。
++    /// 点过「保存调序到码表」、还没写完。
 +    requested: bool,
-+    /// 待写回的处数（与 [`SheetOrder::waiting`] 共享）。
++    /// 调序未保存的编码个数（与 [`SheetOrder::waiting`] 共享）。
 +    count: Arc<AtomicUsize>,
 +    /// 表格当前顺序缓存：方案 → (表格路径, 修改时间与大小, 编码 → 词)。
 +    cache: HashMap<String, (PathBuf, (SystemTime, u64), HashMap<String, Vec<String>>)>,
@@ -843,15 +843,13 @@ index 0000000..cb29add
 +                _ => {}
 +            }
 +        }
-+        w.busy = w.requested;
++        w.busy = w.requested || !w.deletes.is_empty();
 +        w
 +    }
 +
-+    /// 待写回的编码个数。
++    /// 调序还没保存的编码个数（删除是立即写的，不算）。
 +    fn waiting(&self) -> usize {
-+        let mut keys: HashSet<&Key> = self.pending.keys().collect();
-+        keys.extend(self.deletes.iter().map(|(k, _)| k));
-+        keys.len()
++        self.pending.len()
 +    }
 +
 +    fn publish(&self) {
@@ -943,12 +941,9 @@ index 0000000..cb29add
 +                let key = (schema, code);
 +                self.counts
 +                    .remove(&(key.0.clone(), key.1.clone(), word.clone()));
-+                c.toast_sheet_word(
-+                    &format!("已删除「{word}」，写回 Excel 后从码表去掉"),
-+                    ToastKind::Success,
-+                );
 +                self.deletes.push((key, word));
 +                self.dirty = true;
++                self.flush(c);
 +                self.save();
 +            }
 +            Msg::Undo => {
@@ -1103,10 +1098,10 @@ index 0000000..cb29add
 +    }
 +
 +    /// 把积压的调序写进表格。
-+    /// 菜单「写回 Excel」。
++    /// 菜单「保存调序到码表」。
 +    fn write_back(&mut self, c: &Coordinator) {
 +        if self.waiting() == 0 {
-+            c.toast_sheet_word("没有要写回的调整", ToastKind::Info);
++            c.toast_sheet_word("没有未保存的调序", ToastKind::Info);
 +            return;
 +        }
 +        self.requested = true;
@@ -1115,40 +1110,44 @@ index 0000000..cb29add
 +        self.flush(c);
 +    }
 +
-+    /// 写回暂存的调整（只在点过「写回 Excel」之后）。
++    /// 写表格：积压的删除马上写；暂存的调序只在点过「保存调序到码表」之后写。
 +    pub(crate) fn flush(&mut self, c: &Coordinator) {
-+        if !self.requested {
-+            return;
-+        }
 +        let was_busy = std::mem::take(&mut self.busy);
-+        let before = self.waiting();
 +        let mut problems = Vec::new();
-+        self.flush_deletes(c, &mut problems);
-+        let schemas: std::collections::BTreeSet<String> =
-+            self.pending.keys().map(|(s, _)| s.clone()).collect();
-+        for schema in schemas {
-+            self.flush_schema(c, &schema, &mut problems);
++        let removed = self.flush_deletes(c, &mut problems);
++        let before = self.waiting();
++        if self.requested {
++            let schemas: std::collections::BTreeSet<String> =
++                self.pending.keys().map(|(s, _)| s.clone()).collect();
++            for schema in schemas {
++                self.flush_schema(c, &schema, &mut problems);
++            }
 +        }
 +        let left = self.waiting();
 +        if self.busy {
 +            if !was_busy {
 +                c.toast_sheet_word("码表正被占用，关闭后自动写入", ToastKind::Info);
 +            }
-+        } else {
-+            // 写不了的留在队列里，改好表格后再点一次。
++        } else if !problems.is_empty() {
++            // 写不了的留着，改好表格后再点一次（删除则随下次写表格重试）。
 +            self.requested = false;
-+            if problems.is_empty() {
-+                c.toast_sheet_word(&format!("已写回 Excel（{before} 处）"), ToastKind::Success);
-+            } else {
-+                problems.truncate(3);
-+                c.toast_sheet_word(
-+                    &format!(
-+                        "写回 {} 处，剩 {left} 处：{}",
-+                        before.saturating_sub(left),
-+                        problems.join("；")
-+                    ),
-+                    ToastKind::Error,
-+                );
++            problems.truncate(3);
++            c.toast_sheet_word(&problems.join("；"), ToastKind::Error);
++        } else if std::mem::take(&mut self.requested) {
++            c.toast_sheet_word(
++                &format!("已保存调序到码表（{} 个）", before.saturating_sub(left)),
++                ToastKind::Success,
++            );
++        } else {
++            match removed.as_slice() {
++                [] => {}
++                [word] => {
++                    c.toast_sheet_word(&format!("已从码表删除「{word}」"), ToastKind::Success)
++                }
++                _ => c.toast_sheet_word(
++                    &format!("已从码表删除 {} 个词", removed.len()),
++                    ToastKind::Success,
++                ),
 +            }
 +        }
 +        self.dirty = true;
@@ -1210,8 +1209,9 @@ index 0000000..cb29add
 +        clear_rules(c, &clear_now);
 +    }
 +
-+    /// 把积压的删除写进表格与待加词文件，每个方案的表格只读写一次。
-+    fn flush_deletes(&mut self, c: &Coordinator, problems: &mut Vec<String>) {
++    /// 把积压的删除写进表格与待加词文件，每个方案的表格只读写一次。返回删掉的词。
++    fn flush_deletes(&mut self, c: &Coordinator, problems: &mut Vec<String>) -> Vec<String> {
++        let mut done = Vec::new();
 +        let schemas: std::collections::BTreeSet<String> =
 +            self.deletes.iter().map(|((s, _), _)| s.clone()).collect();
 +        for schema in schemas {
@@ -1262,14 +1262,53 @@ index 0000000..cb29add
 +                if let Err(e) = append_deleted(&path, &entry) {
 +                    warn!("sheet-order: 写删除记录失败: {e}");
 +                }
++                done.push(word.clone());
 +                self.awaiting_deleted.push(((schema.clone(), code), word));
 +            }
++            self.drop_settled(c, &schema);
 +        }
++        done
 +    }
 +
-+    /// 暂存内容的清单文本。
++    /// 删词之后表格顺序已与目标一致的暂存调序，不必再保存。
++    fn drop_settled(&mut self, c: &Coordinator, schema: &str) {
++        let codes: Vec<String> = self
++            .pending
++            .keys()
++            .filter(|(s, _)| s == schema)
++            .map(|(_, code)| code.clone())
++            .collect();
++        if codes.is_empty() {
++            return;
++        }
++        let Some(table) = self.order(c, schema) else {
++            return;
++        };
++        let order: HashMap<String, Vec<String>> = codes
++            .into_iter()
++            .filter_map(|code| table.get(&code).map(|v| (code, v.clone())))
++            .collect();
++        let settled: Vec<Key> = self
++            .pending
++            .iter()
++            .filter(|((s, code), p)| {
++                s == schema
++                    && order
++                        .get(code)
++                        .is_none_or(|cur| arrange(cur, &p.wanted) == *cur)
++            })
++            .map(|(k, _)| k.clone())
++            .collect();
++        let rules: Vec<(Key, Vec<String>)> = settled
++            .into_iter()
++            .filter_map(|k| self.pending.remove(&k).map(|p| (k, p.wanted)))
++            .collect();
++        clear_rules(c, &rules);
++    }
++
++    /// 未保存调序的清单文本。
 +    fn listing(&mut self, c: &Coordinator) -> String {
-+        let mut out = String::from("\u{feff}类型\t编码\t表格现在的顺序\t写回后的顺序\r\n");
++        let mut out = String::from("\u{feff}类型\t编码\t表格现在的顺序\t保存后的顺序\r\n");
 +        let entries: Vec<(Key, Pending)> = self
 +            .pending
 +            .iter()
@@ -1293,9 +1332,6 @@ index 0000000..cb29add
 +                self.effective(&key, &sheet).join(" ")
 +            ));
 +        }
-+        for ((_, code), word) in &self.deletes {
-+            out.push_str(&format!("删除\t{code}\t{word}\t\r\n"));
-+        }
 +        out
 +    }
 +
@@ -1304,12 +1340,7 @@ index 0000000..cb29add
 +        let active = c
 +            .engine_mgr
 +            .data_schema_id(&c.engine_mgr.active_schema_id());
-+        let other = self
-+            .pending
-+            .keys()
-+            .map(|(s, _)| s.clone())
-+            .chain(self.deletes.iter().map(|((s, _), _)| s.clone()))
-+            .next();
++        let other = self.pending.keys().map(|(s, _)| s.clone()).next();
 +        let sheet = self
 +            .main_sheet(c, &active)
 +            .or_else(|| self.main_sheet(c, &other?))?;
@@ -1327,7 +1358,7 @@ index 0000000..cb29add
 +
 +    fn export(&mut self, c: &Coordinator) {
 +        if self.waiting() == 0 {
-+            c.toast_sheet_word("没有要写回的调整", ToastKind::Info);
++            c.toast_sheet_word("没有未保存的调序", ToastKind::Info);
 +            return;
 +        }
 +        let Some(file) = self.write_listing(c, PENDING_LIST) else {
@@ -1337,7 +1368,7 @@ index 0000000..cb29add
 +        if cfg!(windows) && !cfg!(test) {
 +            let _ = std::process::Command::new("notepad.exe").arg(&file).spawn();
 +        }
-+        c.toast_sheet_word("清单已导出到码表旁的「调序备份」", ToastKind::Success);
++        c.toast_sheet_word("清单在码表旁的「调序备份」", ToastKind::Success);
 +    }
 +
 +    /// 丢掉某些方案暂存的顺序调整，连同它们的调序记录、锁定与计数。返回丢掉的处数。
@@ -1357,11 +1388,11 @@ index 0000000..cb29add
 +        keys.len()
 +    }
 +
-+    /// 菜单「放弃未写回的调整」。丢之前先留一份清单。
++    /// 菜单「放弃未保存的调序」。丢之前先留一份清单。已删除的词不受影响。
 +    fn discard(&mut self, c: &Coordinator) {
 +        let n = self.waiting();
 +        if n == 0 {
-+            c.toast_sheet_word("没有未写回的调整", ToastKind::Info);
++            c.toast_sheet_word("没有未保存的调序", ToastKind::Info);
 +            return;
 +        }
 +        let name = format!(
@@ -1370,11 +1401,10 @@ index 0000000..cb29add
 +        );
 +        self.write_listing(c, &name);
 +        self.drop_pending(c, |_| true);
-+        clear_hidden_all(c, &std::mem::take(&mut self.deletes));
 +        self.requested = false;
-+        self.busy = false;
++        self.busy = !self.deletes.is_empty();
 +        self.save();
-+        c.toast_sheet_word(&format!("已放弃 {n} 处未写回的调整"), ToastKind::Success);
++        c.toast_sheet_word(&format!("已放弃 {n} 个编码的调序"), ToastKind::Success);
 +    }
 +
 +    fn undo_delete(&mut self, c: &Coordinator) {
@@ -1468,7 +1498,7 @@ index 0000000..cb29add
 +        });
 +        match result {
 +            Ok(o) => {
-+                // 开启后攒着还没写回的顺序调整一并撤掉（先留一份清单）。
++                // 开启后攒着还没保存的调序一并撤掉（先留一份清单）。
 +                if self.pending.keys().any(|k| k.0 == schema) {
 +                    let name = format!(
 +                        "{DISCARDED_PREFIX}{}.txt",
@@ -1500,7 +1530,7 @@ index 0000000..cb29add
 +                }
 +                c.toast_sheet_word(
 +                    &format!(
-+                        "已恢复开启前顺序（表格 {} 个编码，撤掉未写回 {dropped} 处）",
++                        "已恢复开启前顺序（表格 {} 个编码，放弃未保存 {dropped} 个）",
 +                        o.changed.len()
 +                    ),
 +                    ToastKind::Success,
@@ -1903,10 +1933,10 @@ index 0000000..cb29add
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..a31fd88
+index 0000000..a17fd24
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,570 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -2167,14 +2197,11 @@ index 0000000..a31fd88
 +            w.handle(&c, used("aaaa", "七天"));
 +        }
 +        assert_eq!(type_code(&c, "aaaa")[..3], ["七天", "戈壁", "工具"]);
-+        // 删除只隐藏；撤销还没写回的删除即可复原。
-+        w.handle(&c, delete("bbbb", "了解"));
-+        assert_eq!(w.waiting(), 2);
-+        w.handle(&c, Msg::Undo);
-+        assert_eq!(w.waiting(), 1);
-+        w.handle(&c, delete("bbbb", "子女"));
-+        w.handle(&c, delete("bbbb", "也是"));
-+        assert_eq!(std::fs::read(&xlsx).unwrap(), original, "表格一个字节没动");
++        assert_eq!(
++            std::fs::read(&xlsx).unwrap(),
++            original,
++            "只调序时表格一个字节没动"
++        );
 +
 +        w.handle(&c, Msg::Export);
 +        let list = std::fs::read_to_string(table.join(BACKUP_DIR).join(PENDING_LIST)).unwrap();
@@ -2182,22 +2209,35 @@ index 0000000..a31fd88
 +            list.contains("自动\taaaa\t工具 七天 戈壁\t七天 戈壁 工具"),
 +            "{list}"
 +        );
-+        assert!(list.contains("删除\tbbbb\t子女"), "{list}");
 +
-+        // 放弃：回到表格顺序，隐藏与固定记录都清掉。
++        // 删除立即写表格，不带走攒着的调序，也不计入未保存个数。
++        w.handle(&c, delete("bbbb", "了解"));
++        let order = load_order(&xlsx).unwrap();
++        assert_eq!(order["bbbb"], ["子女", "也是"]);
++        assert_eq!(order["aaaa"], ["工具", "七天", "戈壁"]);
++        assert_eq!(w.waiting(), 1);
++
++        // 放弃：调序回到表格顺序；删掉的词不回来。
 +        w.handle(&c, Msg::Discard);
 +        assert_eq!(w.waiting(), 0);
 +        assert_eq!(pins("aaaa"), 0);
++        assert!(c.engine_mgr.reload_sheet_schema(&id));
++        w.handle(&c, Msg::Reloaded);
 +        assert_eq!(type_code(&c, "aaaa")[..3], ["工具", "七天", "戈壁"]);
-+        assert_eq!(type_code(&c, "bbbb")[..3], ["子女", "了解", "也是"]);
-+        assert_eq!(std::fs::read(&xlsx).unwrap(), original);
++        assert_eq!(type_code(&c, "bbbb"), ["子女", "也是"]);
++        w.handle(&c, Msg::Undo);
++        assert_eq!(load_order(&xlsx).unwrap()["bbbb"], ["子女", "了解", "也是"]);
++        assert!(c.engine_mgr.reload_sheet_schema(&id));
++        w.handle(&c, Msg::Reloaded);
 +
-+        // 再攒一批，一次写回。
++        // 再攒一批调序，删两个词（立即写），然后一次保存。
 +        for _ in 0..3 {
 +            w.handle(&c, used("aaaa", "戈壁"));
 +        }
 +        w.handle(&c, delete("bbbb", "子女"));
 +        w.handle(&c, delete("bbbb", "也是"));
++        assert_eq!(load_order(&xlsx).unwrap()["bbbb"], ["了解"]);
++        assert_eq!(load_order(&xlsx).unwrap()["aaaa"], ["工具", "七天", "戈壁"]);
 +        w.handle(&c, Msg::WriteBack);
 +        assert_eq!(w.waiting(), 0);
 +        assert!(!w.requested);
@@ -2218,7 +2258,7 @@ index 0000000..a31fd88
 +            w.handle(&c, used("aaaa", "七天"));
 +        }
 +        assert_eq!(type_code(&c, "aaaa"), ["七天", "戈壁"]);
-+        // 写回之后仍能逐个撤销删除。
++        // 删除可逐个撤销。
 +        w.handle(&c, Msg::Undo);
 +        w.handle(&c, Msg::Undo);
 +        assert_eq!(load_order(&xlsx).unwrap()["bbbb"], ["子女", "了解", "也是"]);
@@ -2419,10 +2459,12 @@ index 0000000..a31fd88
 +            }
 +        );
 +        w.handle(&c, msg);
-+        assert_eq!(load_order(&xlsx).unwrap()["aaaa"], ["七", "工", "戈"]);
-+        assert_eq!(type_code(&c, "aaaa"), ["工", "戈"], "当场隐藏");
-+        w.handle(&c, Msg::WriteBack);
-+        assert_eq!(load_order(&xlsx).unwrap()["aaaa"], ["工", "戈"]);
++        assert_eq!(
++            load_order(&xlsx).unwrap()["aaaa"],
++            ["工", "戈"],
++            "删除立即写表格"
++        );
++        assert_eq!(type_code(&c, "aaaa"), ["工", "戈"]);
 +        assert!(c.engine_mgr.reload_sheet_schema(&id));
 +        w.handle(&c, Msg::Reloaded);
 +        let rules = c
@@ -4076,7 +4118,7 @@ index bc2ee96..319c310 100644
      }
  
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..4b46729 100644
+index 4687140..ad45eb8 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
 @@ -252,6 +252,29 @@ impl Coordinator {
@@ -4173,14 +4215,14 @@ index 4687140..4b46729 100644
 +                    .waiting
 +                    .load(std::sync::atomic::Ordering::Relaxed);
 +                M::leaf(
-+                    format!("写回 Excel（{n} 处）"),
++                    format!("保存调序到码表（{n} 个）"),
 +                    cmd(MenuCmd::WriteSheetOrder),
 +                    n > 0,
 +                    false,
 +                )
 +            },
 +            M::leaf(
-+                "导出待写回清单",
++                "查看未保存的调序",
 +                cmd(MenuCmd::ExportSheetPending),
 +                self.sheet_order
 +                    .waiting
@@ -4189,7 +4231,7 @@ index 4687140..4b46729 100644
 +                false,
 +            ),
 +            M::leaf(
-+                "放弃未写回的调整",
++                "放弃未保存的调序",
 +                cmd(MenuCmd::DiscardSheetPending),
 +                self.sheet_order
 +                    .waiting
@@ -8502,7 +8544,7 @@ index b43bad3..ae546ad 100644
  pub use toolbar::*;
 +pub use word_freq::*;
 diff --git a/wind_input/crates/wind-ui-types/src/menu.rs b/wind_input/crates/wind-ui-types/src/menu.rs
-index 520b42c..8161a90 100644
+index 520b42c..1c366cf 100644
 --- a/wind_input/crates/wind-ui-types/src/menu.rs
 +++ b/wind_input/crates/wind-ui-types/src/menu.rs
 @@ -109,6 +109,32 @@ pub enum MenuCmd {
@@ -8529,11 +8571,11 @@ index 520b42c..8161a90 100644
 +    RestoreSheetOrder,
 +    /// 撤销上次从码表删除的词（自改版）。
 +    UndoSheetDelete,
-+    /// 把暂存的调整写进码表（自改版）。
++    /// 保存调序到码表（自改版）。
 +    WriteSheetOrder,
-+    /// 导出待写回清单（自改版）。
++    /// 查看未保存的调序（自改版）。
 +    ExportSheetPending,
-+    /// 放弃未写回的调整（自改版）。
++    /// 放弃未保存的调序（自改版）。
 +    DiscardSheetPending,
      /// 打开用户数据目录（配置/词库等用户数据所在目录）
      OpenConfigDir,
