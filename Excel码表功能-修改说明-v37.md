@@ -29,7 +29,7 @@
   `message_handler.rs` 英文分支的两个出字出口经 `chinese_after_punct` 走 `handle_switch_mode_cased`，并在回包上带「已切到中文」。事件驱动，无定时器。
 - 已知限制：开启后这几个键在英文模式下由输入法出字（不再原样透传给程序），个别终端/老程序里表现可能不同；打网址、小数、代码里的 `.` 也会切回，所以默认关。
 
-**验证**：新增 3 个切换测试 + 临时调序端到端里加计数用例；`CI=1 cargo test -p wind-coordinator` 全过（单元测试 1587 项），`wind-config` / `wind-punct` / `wind-ui-types` / `wind-ui` / `wind-dict` 全过；两个补丁在干净 v0.136.0 上能套用。菜单显示、各程序里打标点后的实际切换需实机确认。
+**验证**：新增 3 个切换测试 + 临时调序端到端里加计数用例；`CI=1 cargo test -p wind-coordinator` 全过（单元测试 1587 项），`wind-config` / `wind-punct` / `wind-ui-types` / `wind-ui` / `wind-dict` 全过；两个补丁在干净 v0.136.0 上能套用。云端构建 49439755932 成功（含 Windows 测试与编译）。菜单显示、各程序里打标点后的实际切换需实机确认。
 
 **部署**：只换 `wind_input.exe`（`wind_tsf.dll` 与 v36 相同）。
 
