@@ -1,8 +1,22 @@
 diff --git a/data/config.toml b/data/config.toml
-index 76a9da2..0a4cfc9 100644
+index 76a9da2..a4b31df 100644
 --- a/data/config.toml
 +++ b/data/config.toml
-@@ -1170,6 +1170,21 @@ toggle_t2s = "none"
+@@ -606,6 +606,13 @@ password_force_english = true
+ # 更推荐只对出问题的软件开启：compat.toml 的 ignore_host_ime_switch，写了就以它为准。
+ ignore_host_ime_switch = false
+ 
++# 英文模式（Shift 切到英文）下打完一个标点后自动切回中文，标点照常输出（自改版）。
++[input.auto_chinese_after_punct]
++# 默认关。注意：开启后打网址、小数、代码里的 . 也会切回中文（小键盘的 . 不触发）。
++enabled = false
++# 触发字符。! @ # 等 Shift+数字键的符号收不到，写了无效。
++chars = ".,?:;"
++
+ # 检索范围放宽（filter_mode = "smart" 时的增强，见 docs/design/smart-filter-scope-relax.md）。
+ # 智能档会滤掉同码位已有常用字的生僻字，由用户主动触发放宽：翻页到底后再按向后翻页键，
+ # 把被滤掉的字追加到列表末尾，本次组合结束后自动恢复。
+@@ -1170,6 +1177,23 @@ toggle_t2s = "none"
  activate_ime = "ctrl+shift+["
  # 截屏的快捷键。
  take_screenshot = "ctrl+shift+f11"
@@ -17,6 +31,8 @@ index 76a9da2..0a4cfc9 100644
 +sheet_auto_sort = false
 +# 临时调序（自改版）：本时段同一个词用满下面设定的次数就临时提前（常用单字、一简二简首选不动），不写码表、不留记录。与上一项只能开一个。
 +sheet_temp_sort = false
++# 临时调序期间的打字同时累计永久调序次数（只累计、不调序；切到永久调序后才起作用）。
++sheet_temp_count = false
 +# 临时调序停打多少分钟后清零（下次打字时生效，重启也清零）；0 = 当天，第二天清零。
 +sheet_temp_minutes = 30
 +# 临时调序：同一编码下同一个词用满几次就提前；1 = 选一次就提前（默认），可在「码表工具」面板里改（1/2/3/5）。
@@ -24,7 +40,7 @@ index 76a9da2..0a4cfc9 100644
  # 软键盘面板的开关键，清空表示不绑（面板仍可从工具栏与主菜单打开）。
  # 默认绑定写在这里而不是 key_actions：key_actions 逐键深合并，本文件里的条目用户在设置页
  # 删掉后每次加载都会被合并回来；本字段是普通标量，清空即禁用。
-@@ -1752,6 +1767,9 @@ track_english = true
+@@ -1752,6 +1776,9 @@ track_english = true
  # 打字速度的修正系数，只作用于速度展示，不影响任何字数统计。
  # 打错后退格重打会让字符计两遍而耗时只算一遍，速度恒偏高，所以默认取小于 1 做折价；填 1 或更大会让显示值偏离真实手速。
  speed_factor = 0.85
@@ -113,7 +129,7 @@ index 607cee1..80a9a13 100644
  
  [[package]]
 diff --git a/wind_input/crates/wind-config/src/config.rs b/wind_input/crates/wind-config/src/config.rs
-index eb04c50..b3c1834 100644
+index eb04c50..4d1f01f 100644
 --- a/wind_input/crates/wind-config/src/config.rs
 +++ b/wind_input/crates/wind-config/src/config.rs
 @@ -1497,6 +1497,9 @@ impl BoundAction {
@@ -126,7 +142,56 @@ index eb04c50..b3c1834 100644
      ];
  
      /// 该动作是否只能绑无字符键（修饰键）。
-@@ -4980,6 +4983,28 @@ pub struct KeysConfig {
+@@ -3599,6 +3602,9 @@ impl Default for CaretPlacementConfig {
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct InputConfig {
++    /// 英文模式下打完标点自动切回中文（自改版）。
++    #[serde(default)]
++    pub auto_chinese_after_punct: AutoChineseAfterPunctConfig,
+     /// 模糊音（`[input.fuzzy]`）：全拼、双拼与混输里的拼音共用。
+     #[serde(default)]
+     pub fuzzy: PinyinFuzzy,
+@@ -3810,6 +3816,7 @@ impl Default for InputConfig {
+     fn default() -> Self {
+         Self {
+             fuzzy: PinyinFuzzy::default(),
++            auto_chinese_after_punct: AutoChineseAfterPunctConfig::default(),
+             caret_scoped_candidates: false,
+             filter_mode: "smart".to_string(),
+             rare_phrase: default_rare_phrase(),
+@@ -3853,6 +3860,30 @@ impl Default for InputConfig {
+     }
+ }
+ 
++/// 英文模式下打完标点自动切回中文（[input.auto_chinese_after_punct]，自改版）。
++#[derive(Debug, Clone, Serialize, Deserialize)]
++pub struct AutoChineseAfterPunctConfig {
++    /// 开关，默认关。
++    #[serde(default)]
++    pub enabled: bool,
++    /// 触发字符。只认不带数字键的标点（`!` `@` 等 Shift+数字的符号收不到，写了无效）。
++    #[serde(default = "default_auto_chinese_punct_chars")]
++    pub chars: String,
++}
++
++fn default_auto_chinese_punct_chars() -> String {
++    ".,?:;".to_string()
++}
++
++impl Default for AutoChineseAfterPunctConfig {
++    fn default() -> Self {
++        Self {
++            enabled: false,
++            chars: default_auto_chinese_punct_chars(),
++        }
++    }
++}
++
+ /// 标点配置（[input.punct]）：随中英、智能标点、自定义映射。
+ /// `custom_mappings`: key=源字符（引号用 `"1`/`"2`/`'1`/`'2` 区分左右），
+ /// value=`[中文半角, 英文全角, 中文全角, 英文半角]`（空串/缺列=回退默认转换）。
+@@ -4980,6 +5011,31 @@ pub struct KeysConfig {
      pub quick_input_select: String,
      #[serde(default = "default_take_screenshot")]
      pub take_screenshot: String,
@@ -146,6 +211,9 @@ index eb04c50..b3c1834 100644
 +    /// 临时调序（自改版）：本时段常用词临时提前，不写记录。与上一项互斥。
 +    #[serde(default)]
 +    pub sheet_temp_sort: bool,
++    /// 临时调序期间的上屏是否同时累计永久调序次数（只累计、不调序，自改版）。默认关。
++    #[serde(default)]
++    pub sheet_temp_count: bool,
 +    /// 临时调序停打多少分钟后清零；0 = 当天（第二天清零）。
 +    #[serde(default = "default_sheet_temp_minutes")]
 +    pub sheet_temp_minutes: u32,
@@ -155,7 +223,7 @@ index eb04c50..b3c1834 100644
      /// 软键盘面板开关热键。
      ///
      /// 默认绑定住在本字段而不是 [`Self::key_actions`]：那张表四层深合并表达不了删除，写在 L2 的
-@@ -5099,6 +5124,29 @@ fn default_toggle_t2s() -> String {
+@@ -5099,6 +5155,29 @@ fn default_toggle_t2s() -> String {
  fn default_take_screenshot() -> String {
      "ctrl+shift+f11".to_string()
  }
@@ -185,7 +253,7 @@ index eb04c50..b3c1834 100644
  fn default_softkeyboard() -> String {
      "ctrl+shift+k".to_string()
  }
-@@ -5277,6 +5325,13 @@ impl Default for KeysConfig {
+@@ -5277,6 +5356,14 @@ impl Default for KeysConfig {
              delete_candidate: default_delete_candidate(),
              quick_input_select: default_quick_input_select(),
              take_screenshot: default_take_screenshot(),
@@ -194,12 +262,13 @@ index eb04c50..b3c1834 100644
 +            sheet_tool_path: String::new(),
 +            sheet_auto_sort: false,
 +            sheet_temp_sort: false,
++            sheet_temp_count: false,
 +            sheet_temp_minutes: default_sheet_temp_minutes(),
 +            sheet_temp_hits: default_sheet_temp_hits(),
              softkeyboard: default_softkeyboard(),
              global_hotkeys: Vec::new(),
              legacy_schema_hotkeys: HashMap::new(),
-@@ -6773,6 +6828,10 @@ pub struct StatsConfig {
+@@ -6773,6 +6860,10 @@ pub struct StatsConfig {
      /// 填 ≥ 1 只会让显示值偏离真实手速。暂不进设置页。
      #[serde(default = "default_speed_factor")]
      pub speed_factor: f32,
@@ -210,7 +279,7 @@ index eb04c50..b3c1834 100644
  }
  
  fn default_speed_factor() -> f32 {
-@@ -6785,6 +6844,7 @@ impl Default for StatsConfig {
+@@ -6785,6 +6876,7 @@ impl Default for StatsConfig {
              enabled: true,
              track_english: true,
              speed_factor: default_speed_factor(),
@@ -231,10 +300,19 @@ index 4eb3653..de272bf 100644
          ("toggle_punct", true),
          ("toggle_s2t", true),
 diff --git a/wind_input/crates/wind-config/src/config_schema.rs b/wind_input/crates/wind-config/src/config_schema.rs
-index 9371aea..cd63858 100644
+index 9371aea..b5477ec 100644
 --- a/wind_input/crates/wind-config/src/config_schema.rs
 +++ b/wind_input/crates/wind-config/src/config_schema.rs
-@@ -599,6 +599,13 @@ static REGISTRY: &[ConfigField] = &[
+@@ -442,6 +442,8 @@ static REGISTRY: &[ConfigField] = &[
+     f("input.punct.custom_mappings", Map(&[])),
+     f("input.spacing.cjk_latin", Bool),
+     f("input.spacing.cjk_digit", Bool),
++    f("input.auto_chinese_after_punct.enabled", Bool),
++    f("input.auto_chinese_after_punct.chars", Str),
+     f("input.symbol.smart_mode", Bool),
+     f("input.symbol.smart_timeout_ms", Int),
+     f("input.symbol.smart_chars", Str),
+@@ -599,6 +601,14 @@ static REGISTRY: &[ConfigField] = &[
      f("keys.delete_candidate", Str),
      f("keys.quick_input_select", Str),
      f("keys.take_screenshot", Str),
@@ -243,12 +321,13 @@ index 9371aea..cd63858 100644
 +    f("keys.sheet_tool_path", Str),
 +    f("keys.sheet_auto_sort", Bool),
 +    f("keys.sheet_temp_sort", Bool),
++    f("keys.sheet_temp_count", Bool),
 +    f("keys.sheet_temp_minutes", Int),
 +    f("keys.sheet_temp_hits", Int),
      f("keys.softkeyboard", Str),
      f("keys.global_hotkeys", StrList),
      // `keys.schema_hotkeys` 已废弃、不登记：改写进 key_actions（`switch_schema:<id>`），无兼容
-@@ -771,6 +778,7 @@ static REGISTRY: &[ConfigField] = &[
+@@ -771,6 +781,7 @@ static REGISTRY: &[ConfigField] = &[
      f("stats.enabled", Bool),
      f("stats.track_english", Bool),
      f("stats.speed_factor", Float),
@@ -394,6 +473,18 @@ index 4831f78..df5fef1 100644
          if state.grid_tab != GridTab::All && !state.grid_full.is_empty() {
              &state.grid_full
          } else {
+diff --git a/wind_input/crates/wind-coordinator/src/config_bundle.rs b/wind_input/crates/wind-coordinator/src/config_bundle.rs
+index c09ea27..efe655e 100644
+--- a/wind_input/crates/wind-coordinator/src/config_bundle.rs
++++ b/wind_input/crates/wind-coordinator/src/config_bundle.rs
+@@ -383,6 +383,7 @@ impl ConfigBundle {
+             wind_punct::custom_english_punct_chars(&config.input.punct)
+                 .into_iter()
+                 .chain(wind_punct::english_smart_source_chars(&config.input))
++                .chain(wind_punct::auto_chinese_source_chars(&config.input))
+                 .chain(schema_keys.punct_en_chars.iter().copied())
+                 .collect();
+         // 预编译须在 `normalize()` 之后：存量迁移会往 `key_actions` 折算。
 diff --git a/wind_input/crates/wind-coordinator/src/construct.rs b/wind_input/crates/wind-coordinator/src/construct.rs
 index b93d3fe..e457495 100644
 --- a/wind_input/crates/wind-coordinator/src/construct.rs
@@ -411,10 +502,18 @@ index b93d3fe..e457495 100644
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
-index 42a03d6..3e0dd38 100644
+index 42a03d6..8f97607 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
-@@ -22,9 +22,13 @@ pub(crate) mod fullscreen_watch;
+@@ -16,15 +16,21 @@ use crate::pipeline::{ModeKind, Rewind};
+ // 子模块（src/coordinator/ 目录）重度访问本模块私有项；归属判据即「是否需要碰私有态」，
+ // 不需要的放平级模块。
+ mod app_schema;
++#[cfg(test)]
++mod auto_chinese_tests;
+ mod ctrl_space;
+ mod first_show;
+ pub(crate) mod fullscreen_watch;
  mod langbar_icon;
  mod message_handler;
  mod push_config;
@@ -428,7 +527,7 @@ index 42a03d6..3e0dd38 100644
  pub(crate) use window_ctx::{FocusWindow, ModeScope, entry_window_key, focus_crossed};
  // 单测不碰真实用户目录（`build_status` 每次都会走到它）。
  #[cfg(all(target_os = "linux", ext_presenter, not(test)))]
-@@ -1789,6 +1793,14 @@ pub struct Coordinator {
+@@ -1789,6 +1795,14 @@ pub struct Coordinator {
      pub(crate) candidate_font_sent: Mutex<String>,
      /// 输入统计采集器（内存聚合 + 后台 flush，与 store 共享 Arc）；None=无持久化/headless。
      pub(crate) stat_collector: Option<StatCollector>,
@@ -443,7 +542,7 @@ index 42a03d6..3e0dd38 100644
      /// 本次按键是否已被具体上屏路径记录统计（AtomicBool，避免与 state 锁冲突致死锁）。
      pub(crate) stat_recorded: std::sync::atomic::AtomicBool,
      /// 本次按键命中了会话态动词 `commit_code`，出口处要把它当成一次回车重新分派。
-@@ -2267,6 +2279,9 @@ impl Coordinator {
+@@ -2267,6 +2281,9 @@ impl Coordinator {
          if let Some(sc) = self.stat_collector.as_ref() {
              sc.flush();
          }
@@ -453,7 +552,7 @@ index 42a03d6..3e0dd38 100644
          if let Some(s) = self.store.as_ref()
              && let Err(e) = s.flush_user_data()
          {
-@@ -2612,6 +2627,12 @@ impl Coordinator {
+@@ -2612,6 +2629,12 @@ impl Coordinator {
          let stat_collector = store
              .clone()
              .map(|s| StatCollector::new(s, config.stats.speed_factor));
@@ -466,7 +565,7 @@ index 42a03d6..3e0dd38 100644
          // 启动初始状态：remember_last_state=true 时从 state.toml 恢复上次三态，否则用配置默认。
          let d = &config.input.default;
          let (init_chinese, init_full, init_punct) = if d.remember_last_state {
-@@ -2896,6 +2917,11 @@ impl Coordinator {
+@@ -2896,6 +2919,11 @@ impl Coordinator {
              candidate_layout_sent: Mutex::new(candidate_orientation_init),
              candidate_font_sent: Mutex::new(String::new()),
              stat_collector,
@@ -478,7 +577,7 @@ index 42a03d6..3e0dd38 100644
              stat_recorded: std::sync::atomic::AtomicBool::new(false),
              commit_code_pending: std::sync::atomic::AtomicBool::new(false),
              commit_code_forced: std::sync::atomic::AtomicBool::new(false),
-@@ -6524,6 +6550,7 @@ impl Coordinator {
+@@ -6524,6 +6552,7 @@ impl Coordinator {
              // 见 `main_freq_code`。
              let freq_code = self.main_freq_code(&state.input_buffer, &cand);
              self.record_selection_cand(&freq_code, &cand);
@@ -486,7 +585,7 @@ index 42a03d6..3e0dd38 100644
              out.push_str(&self.cand_convert_text(state, &cand));
          }
          state.input_buffer.clear();
-@@ -7066,19 +7093,28 @@ impl Coordinator {
+@@ -7066,19 +7095,28 @@ impl Coordinator {
      /// ① 用户 `ui.candidate.index_labels` 显式设了该槽位 → 用之；
      /// ② 否则当前主题 `views.index.labels` 有非空槽位 → 用之；
      /// ③ 否则回退默认 (i+1)，第 10 个写 `0`，与选它的物理键对应。
@@ -517,7 +616,7 @@ index 42a03d6..3e0dd38 100644
      }
  
      /// 展开态带序号的格子（平铺下标区间 `(起点, 个数)`）：从高亮行行首起，按
-@@ -7241,6 +7277,8 @@ impl Coordinator {
+@@ -7241,6 +7279,8 @@ impl Coordinator {
          // 展开态带序号的格子（平铺下标区间）：从高亮行行首起，按 `grid_index_fill` 往下顺延，
          // 与数字键的选择范围 `select_range` 同源。
          let grid_index = self.grid_index_of(state, grid_range);
@@ -526,7 +625,7 @@ index 42a03d6..3e0dd38 100644
          // 候选序号标签：数字透镜录表达式时选词改用字母标签 a/b/c（实例关了字母选词除外），其余正常
          // 序号。自由输入（Free 透镜）下没有键能按序号选，仍照常显示序号：外观一致，且快捷输入历史置
          // 首、候选一多时序号是辨认「第几条」的唯一参照。选词靠空格、方向键与
-@@ -7369,12 +7407,12 @@ impl Coordinator {
+@@ -7369,12 +7409,12 @@ impl Coordinator {
                          // 带序号的格子从高亮行行首起顺延编号；其余格子的序号渲染端画成透明，
                          // 这里照列号给一个，只为占住同样的宽度。
                          if (from..from + count).contains(&i) {
@@ -542,7 +641,7 @@ index 42a03d6..3e0dd38 100644
                      },
                      tooltip,
                      comment,
-@@ -7621,6 +7659,7 @@ impl Coordinator {
+@@ -7621,6 +7661,7 @@ impl Coordinator {
                  doc_fingerprint,
              } => self.show_tooltip_menu(x, y, candidate, hit, doc_fingerprint),
              UiEvent::RequestInputDiagMenu { x, y } => self.show_input_diag_menu(x, y),
@@ -550,7 +649,7 @@ index 42a03d6..3e0dd38 100644
              UiEvent::SystemThemeChanged => self.on_system_theme_changed(),
              UiEvent::CandidateFlipped(v) => self
                  .candidate_flipped
-@@ -8706,6 +8745,11 @@ impl Coordinator {
+@@ -8706,6 +8747,11 @@ impl Coordinator {
                  self.trigger_screenshot();
                  true
              }
@@ -562,7 +661,7 @@ index 42a03d6..3e0dd38 100644
              // macOS 桌面专属：Windows 上该动作由 ctfmon 原生处理，本进程收不到、也不该处理；
              // headless（无 desktop-ui）落 `_` 臂 debug 忽略。
              #[cfg(all(feature = "desktop-ui", target_os = "macos"))]
-@@ -8765,6 +8809,17 @@ impl Coordinator {
+@@ -8765,6 +8811,17 @@ impl Coordinator {
                  action: name.clone(),
              });
          }
@@ -580,7 +679,7 @@ index 42a03d6..3e0dd38 100644
          // macOS：activate_ime 也走本进程的 Carbon 全局热键。它不读 keys.global_hotkeys（那个列表是
          // 「哪些动作要额外提升为全局」），其语义本来只有全局一种；Windows 上由 ctfmon 从注册表接管，
          // macOS 无对应机制，故配了就注册，与 sync_direct_switch_hotkey 的 Windows 分支一致。
-@@ -9688,6 +9743,8 @@ impl Coordinator {
+@@ -9688,6 +9745,8 @@ impl Coordinator {
          {
              log.push((source, text.to_string()));
          }
@@ -589,7 +688,7 @@ index 42a03d6..3e0dd38 100644
          let collector = match self.stat_collector.as_ref() {
              Some(c) => c,
              None => return,
-@@ -10618,6 +10675,33 @@ mod exit_flush_tests {
+@@ -10618,6 +10677,33 @@ mod exit_flush_tests {
  #[path = "coordinator_syllable_separator_app_tests.rs"]
  mod syllable_separator_app_tests;
  
@@ -623,10 +722,122 @@ index 42a03d6..3e0dd38 100644
  /// [`Coordinator::resolve_index_label`] 的裁决本体（主题槽位由调用方给）：设置端预览按
  /// 被预览主题的槽位取，与实时候选窗同一条规则。
  pub(crate) fn pick_index_label(
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/auto_chinese_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/auto_chinese_tests.rs
+new file mode 100644
+index 0000000..fd40c1d
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/auto_chinese_tests.rs
+@@ -0,0 +1,88 @@
++//! 自改版：英文模式下打完标点切回中文。
++
++use crate::Coordinator;
++use wind_bridge::handler::MessageHandler;
++use wind_bridge::handler::{KeyAction, KeyEventData};
++use wind_config::Config;
++use wind_ipc::protocol::{EVENT_KEY_DOWN, MOD_SHIFT};
++use wind_keys::keymap;
++
++fn key(key_code: u32, modifiers: u32) -> KeyEventData {
++    KeyEventData {
++        key_code,
++        scan_code: 0,
++        modifiers,
++        event_type: EVENT_KEY_DOWN,
++        toggles: 0,
++        event_seq: 0,
++        prev_char: 0,
++        seq_char: 0,
++    }
++}
++
++fn english(enabled: bool, full_width: bool) -> std::sync::Arc<Coordinator> {
++    let mut cfg = Config::default();
++    cfg.input.auto_chinese_after_punct.enabled = enabled;
++    let c = Coordinator::new_headless(cfg, None);
++    {
++        let mut st = c.state.lock().unwrap();
++        st.chinese_mode = false;
++        st.full_width = full_width;
++    }
++    c
++}
++
++/// 按下后：(上屏文本与是否带「切到中文」, 现在是否中文)。
++fn press(c: &Coordinator, vk: u32, mods: u32) -> (Option<(String, bool)>, bool) {
++    let out = match c.handle_key_event(&key(vk, mods)) {
++        KeyAction::InsertText {
++            text,
++            mode_changed,
++            chinese_mode,
++            ..
++        } => {
++            assert_eq!(mode_changed, chinese_mode);
++            Some((text, mode_changed))
++        }
++        _ => None,
++    };
++    (out, c.is_chinese_mode())
++}
++
++#[test]
++fn trigger_punct_is_typed_then_chinese_returns() {
++    for (vk, mods, text) in [
++        (keymap::VK_PERIOD, 0, "."),
++        (keymap::VK_COMMA, 0, ","),
++        (keymap::VK_SLASH, MOD_SHIFT, "?"),
++        (keymap::VK_SEMICOLON, MOD_SHIFT, ":"),
++        (keymap::VK_SEMICOLON, 0, ";"),
++    ] {
++        let c = english(true, false);
++        assert_eq!(press(&c, vk, mods), (Some((text.to_string(), true)), true));
++    }
++}
++
++#[test]
++fn switch_off_or_other_keys_stay_english() {
++    let c = english(false, false);
++    assert_eq!(press(&c, keymap::VK_PERIOD, 0), (None, false));
++    let c = english(true, false);
++    // 不在触发字符里的标点、Shift+1 的感叹号、字母、数字都照旧透传。
++    assert_eq!(press(&c, keymap::VK_MINUS, 0), (None, false));
++    assert_eq!(press(&c, keymap::VK_0 + 1, MOD_SHIFT), (None, false));
++    assert_eq!(press(&c, keymap::VK_A, 0), (None, false));
++    assert_eq!(press(&c, keymap::VK_0 + 1, 0), (None, false));
++}
++
++#[test]
++fn full_width_english_also_switches_but_numpad_dot_does_not() {
++    let c = english(true, true);
++    // 小键盘小数点：出字但不切。
++    let (out, chinese) = press(&c, 0x6E, 0);
++    assert!(out.is_some_and(|(_, changed)| !changed));
++    assert!(!chinese);
++    let (out, chinese) = press(&c, keymap::VK_PERIOD, 0);
++    assert!(out.is_some_and(|(_, changed)| changed));
++    assert!(chinese);
++}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs b/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs
-index d5a0ff3..6dc8735 100644
+index d5a0ff3..805862e 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs
+@@ -1410,7 +1410,7 @@ impl MessageHandler for Coordinator {
+                 && data.modifiers & MOD_SHORTCUT == 0
+                 && let Some(act) = self.handle_english_full_width(&mut state, data)
+             {
+-                return act;
++                return self.chinese_after_punct(state, data, act);
+             }
+             // 半角英文 + 该标点键配了「英半」列：DLL 已按 core 推送的字符集合吃下此键
+             // （`english_custom_punct` 分支），此处必须出字，否则同样「吃了再吐」丢键。
+@@ -1418,7 +1418,7 @@ impl MessageHandler for Coordinator {
+             if data.modifiers & MOD_SHORTCUT == 0
+                 && let Some(act) = self.handle_english_custom_punct(&mut state, data)
+             {
+-                return act;
++                return self.chinese_after_punct(state, data, act);
+             }
+             // 半角英文：透传，宿主自然出字（保留 WM_KEYDOWN 原生语义）。
+             return KeyAction::PassThrough;
 @@ -2331,6 +2331,7 @@ impl MessageHandler for Coordinator {
                                  // 通配组码记全码。见 `main_freq_code`。
                                  let freq_code = self.main_freq_code(&state.input_buffer, &cand);
@@ -645,10 +856,10 @@ index d5a0ff3..6dc8735 100644
                              &cand.text,
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
 new file mode 100644
-index 0000000..3f6be8c
+index 0000000..b59348b
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
-@@ -0,0 +1,1313 @@
+@@ -0,0 +1,1331 @@
 +//! 调序写回 Excel 码表 + 词频自动调序（自改版）。
 +//!
 +//! 按键线程只做一件事：把「刚调过 / 刚上屏了哪个词」发给后台线程（一次通道发送）。
@@ -720,6 +931,12 @@ index 0000000..3f6be8c
 +    Reset { schema: String, code: String },
 +    /// 上屏了一个词（只在自动调序开启时发）。
 +    Used {
++        schema: String,
++        code: String,
++        word: String,
++    },
++    /// 临时调序期间上屏了一个词：只累计永久次数，不调序（勾选项开启时发）。
++    Count {
 +        schema: String,
 +        code: String,
 +        word: String,
@@ -990,7 +1207,8 @@ index 0000000..3f6be8c
 +                self.dirty = true;
 +                self.save();
 +            }
-+            Msg::Used { schema, code, word } => self.used(c, schema, code, word),
++            Msg::Used { schema, code, word } => self.used(c, schema, code, word, true),
++            Msg::Count { schema, code, word } => self.used(c, schema, code, word, false),
 +            Msg::WriteBack => self.write_back(c),
 +            Msg::Export => self.export(c),
 +            Msg::Discard => self.discard(c),
@@ -1058,7 +1276,8 @@ index 0000000..3f6be8c
 +            .collect()
 +    }
 +
-+    fn used(&mut self, c: &Coordinator, schema: String, code: String, word: String) {
++    /// `adjust = false` 只记次数（临时调序期间）。
++    fn used(&mut self, c: &Coordinator, schema: String, code: String, word: String, adjust: bool) {
 +        let key = (schema, code);
 +        let Some(current) = self.order(c, &key.0).and_then(|m| m.get(&key.1)).cloned() else {
 +            return;
@@ -1072,6 +1291,9 @@ index 0000000..3f6be8c
 +            .or_insert(0);
 +        *n = n.saturating_add(1);
 +        self.dirty = true;
++        if !adjust {
++            return;
++        }
 +        // 手动调过（锁定，或留着不是自动调序写的记录）的编码不自动动。
 +        let ours = self.pending.get(&key).is_some_and(|p| p.moved.is_empty())
 +            || self.awaiting.iter().any(|(k, _)| k == &key);
@@ -1930,6 +2152,13 @@ index 0000000..3f6be8c
 +        };
 +        let code = code.to_ascii_lowercase();
 +        if !permanent {
++            if self.rt().config.keys.sheet_temp_count {
++                self.sheet_order_send(Msg::Count {
++                    schema: schema.clone(),
++                    code: code.clone(),
++                    word: word.to_string(),
++                });
++            }
 +            self.sheet_temp_note(schema, code, word);
 +            return;
 +        }
@@ -1964,10 +2193,10 @@ index 0000000..3f6be8c
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..6f4a240
+index 0000000..60c63d0
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,713 @@
+@@ -0,0 +1,743 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -2437,6 +2666,36 @@ index 0000000..6f4a240
 +        assert_eq!(type_code(&c, "aaaa"), ["戈壁", "工具", "七天"]);
 +        assert_eq!(std::fs::read(&xlsx).unwrap(), original);
 +
++        // 勾了「累计永久次数」：另发一条只记数的消息。
++        while rx.try_recv().is_ok() {}
++        c.refresh_config_in_memory(|c| c.keys.sheet_temp_count = true);
++        type_code(&c, "aaaa");
++        press(&c, u32::from(b'1'));
++        let count = || Msg::Count {
++            schema: id.clone(),
++            code: "aaaa".into(),
++            word: "戈壁".into(),
++        };
++        assert_eq!(rx.try_recv().expect("应通知后台记数"), count());
++        let mut w = Worker::default();
++        for _ in 0..10 {
++            w.handle(&c, count());
++        }
++        assert!(w.pending.is_empty(), "只累计，不调序");
++        // 切到永久调序后，下次用到该词时按累计次数调。
++        w.handle(
++            &c,
++            Msg::Used {
++                schema: id.clone(),
++                code: "aaaa".into(),
++                word: "戈壁".into(),
++            },
++        );
++        assert_eq!(
++            w.pending[&(id.clone(), "aaaa".to_string())].wanted[0],
++            "戈壁"
++        );
++
 +        let _ = std::fs::remove_dir_all(&root);
 +        if let Some(cache) = Config::cache_dir() {
 +            let _ = std::fs::remove_dir_all(cache.join(&id));
@@ -2683,10 +2942,10 @@ index 0000000..6f4a240
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
 new file mode 100644
-index 0000000..b7f07a3
+index 0000000..f51fdc6
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,323 @@
 +//! 临时调序（自改版）：只在内存里记本时段的使用，出候选时叠加。
 +//!
 +//! - 同一编码下同一个词用满设定次数（`keys.sheet_temp_hits`，默认 1）就提到前面，最近用的在最前。
@@ -2966,6 +3225,30 @@ index 0000000..b7f07a3
 +            warn!("sheet-order: 保存临时调序次数失败: {e}");
 +        }
 +        self.refresh_config_in_memory(|c| c.keys.sheet_temp_hits = hits);
++    }
++
++    /// 菜单「临时调序时累计永久次数」。
++    pub(crate) fn toggle_sheet_temp_count(&self) {
++        let on = !self.rt().config.keys.sheet_temp_count;
++        if let Err(e) =
++            Config::set_user_value(&["keys", "sheet_temp_count"], toml::Value::Boolean(on))
++        {
++            warn!("sheet-order: 保存累计开关失败: {e}");
++        }
++        self.refresh_config_in_memory(|c| c.keys.sheet_temp_count = on);
++    }
++
++    /// 菜单「英文标点后切回中文」。吃键集随开关变，要重推给 DLL。
++    pub(crate) fn toggle_auto_chinese_after_punct(&self) {
++        let on = !self.rt().config.input.auto_chinese_after_punct.enabled;
++        if let Err(e) = Config::set_user_value(
++            &["input", "auto_chinese_after_punct", "enabled"],
++            toml::Value::Boolean(on),
++        ) {
++            warn!("英文标点后切回中文: 保存开关失败: {e}");
++        }
++        self.refresh_config_in_memory(|c| c.input.auto_chinese_after_punct.enabled = on);
++        self.push_custom_en_punct_config(0);
 +    }
 +
 +    /// 菜单「临时调序清零时间」。
@@ -4762,10 +5045,10 @@ index bc2ee96..9f1a5ad 100644
      }
  
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..543196a 100644
+index 4687140..6f28a68 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-@@ -165,6 +165,129 @@ impl Drop for ProbeGate {
+@@ -165,6 +165,149 @@ impl Drop for ProbeGate {
  }
  
  impl Coordinator {
@@ -4794,6 +5077,13 @@ index 4687140..543196a 100644
 +                bound && keys.add_sheet_word_enabled,
 +            )
 +        };
++        let (temp_count, auto_chinese) = {
++            let rt = self.rt();
++            (
++                rt.config.keys.sheet_temp_count,
++                rt.config.input.auto_chinese_after_punct.enabled,
++            )
++        };
 +        let hit_items = (0u8..)
 +            .zip(HITS_OPTIONS)
 +            .map(|(i, n)| {
@@ -4808,6 +5098,12 @@ index 4687140..543196a 100644
 +        vec![
 +            M::label("调序"),
 +            M::submenu("临时调序次数", hit_items),
++            M::leaf(
++                "临时调序时累计永久次数",
++                cmd(MenuCmd::ToggleSheetTempCount),
++                true,
++                temp_count,
++            ),
 +            M::leaf(
 +                "查看未保存的调序",
 +                cmd(MenuCmd::ExportSheetPending),
@@ -4839,6 +5135,13 @@ index 4687140..543196a 100644
 +                hotkey_bound,
 +                hotkey_on,
 +            ),
++            M::leaf(
++                "英文标点后切回中文",
++                cmd(MenuCmd::ToggleAutoChineseAfterPunct),
++                true,
++                auto_chinese,
++            ),
++            M::leaf("词频排行", cmd(MenuCmd::OpenWordFreq), true, false),
 +        ]
 +    }
 +
@@ -4895,7 +5198,7 @@ index 4687140..543196a 100644
      /// 候选窗空白处被双击（`UiEvent::CandidateDoubleClick`）：开关打开时截候选窗到剪贴板。
      ///
      /// 与右键菜单「截图到剪贴板」走同一条 UI 命令，Toast 与失败文案也就同一套。
-@@ -252,6 +375,38 @@ impl Coordinator {
+@@ -252,6 +395,40 @@ impl Coordinator {
              }
              MenuCmd::RestartService => self.restart_service(),
              MenuCmd::SyncNow => self.sync_now(),
@@ -4916,6 +5219,8 @@ index 4687140..543196a 100644
 +            MenuCmd::SheetTempEnd => self.end_sheet_temp(),
 +            MenuCmd::SheetTempReset(i) => self.set_sheet_temp_reset(i),
 +            MenuCmd::SheetTempHits(i) => self.set_sheet_temp_hits_index(i),
++            MenuCmd::ToggleSheetTempCount => self.toggle_sheet_temp_count(),
++            MenuCmd::ToggleAutoChineseAfterPunct => self.toggle_auto_chinese_after_punct(),
 +            MenuCmd::UndoSheetDelete => {
 +                self.sheet_order_send(crate::coordinator::sheet_order::Msg::Undo)
 +            }
@@ -4934,7 +5239,7 @@ index 4687140..543196a 100644
              MenuCmd::OpenSettings => self.open_settings(None),
              MenuCmd::OpenDictionary => self.open_dictionary(),
              MenuCmd::OpenAbout => self.open_settings(Some("about")),
-@@ -1955,7 +2110,18 @@ impl Coordinator {
+@@ -1955,7 +2132,18 @@ impl Coordinator {
                  self.soft_keyboard_menu_item(),
              ]);
          }
@@ -4954,7 +5259,7 @@ index 4687140..543196a 100644
          // 立即同步单独一组，放在重载配置 / 重启服务之上
          if self.sync_enabled() {
              items.push(M::leaf(
-@@ -1973,6 +2139,23 @@ impl Coordinator {
+@@ -1973,6 +2161,22 @@ impl Coordinator {
              M::submenu("应用独立配置", per_app_children),
              M::submenu("高级", advanced_children),
              M::separator(),
@@ -4974,11 +5279,10 @@ index 4687140..543196a 100644
 +            },
 +            M::leaf("撤销上次删除", cmd(MenuCmd::UndoSheetDelete), true, false),
 +            M::submenu("码表工具", self.build_sheet_tools_menu()),
-+            M::leaf("词频排行", cmd(MenuCmd::OpenWordFreq), true, false),
              M::leaf("词库管理...", cmd(MenuCmd::OpenDictionary), true, false),
              M::leaf("设置...", cmd(MenuCmd::OpenSettings), true, false),
              M::separator(),
-@@ -2312,6 +2495,8 @@ impl Coordinator {
+@@ -2312,6 +2516,8 @@ impl Coordinator {
              Some(t) => self.delete_blocks_word(&sc.schema, t),
              None => wind_store::shadow::is_blockable_word(cand.freq_text()),
          });
@@ -4987,7 +5291,7 @@ index 4687140..543196a 100644
          drop(state);
  
          let op = |o: CandidateOp| MenuKind::Op(o);
-@@ -2394,13 +2579,25 @@ impl Coordinator {
+@@ -2394,13 +2600,25 @@ impl Coordinator {
                  None => (candidate_delete_menu(&cand, blocks_word).0, false),
              };
              let has_rule = has_rule && !emoji;
@@ -5014,6 +5318,44 @@ index 4687140..543196a 100644
                      false,
                  ),
                  M::leaf(
+diff --git a/wind_input/crates/wind-coordinator/src/handle_punct.rs b/wind_input/crates/wind-coordinator/src/handle_punct.rs
+index 85bd148..b774b24 100644
+--- a/wind_input/crates/wind-coordinator/src/handle_punct.rs
++++ b/wind_input/crates/wind-coordinator/src/handle_punct.rs
+@@ -749,6 +749,33 @@ impl Coordinator {
+         Some(Self::commit_action(piece, false))
+     }
+ 
++    /// 自改版：英文模式下打完触发标点后切回中文。`act` 是这个标点本身的出字结果，照常发给
++    /// 宿主，只在上面带上「已切到中文」。走与 Shift 切换同一个入口，状态栏、提示一并更新。
++    pub(crate) fn chinese_after_punct(
++        &self,
++        state: std::sync::MutexGuard<'_, State>,
++        data: &KeyEventData,
++        mut act: KeyAction,
++    ) -> KeyAction {
++        let triggered = punct_char(data.key_code, data.modifiers & MOD_SHIFT != 0)
++            .is_some_and(|ch| wind_punct::auto_chinese_after(&self.rt().config.input, ch));
++        if !triggered {
++            return act;
++        }
++        drop(state);
++        self.handle_switch_mode_cased(Some(true), false);
++        if let KeyAction::InsertText {
++            mode_changed,
++            chinese_mode,
++            ..
++        } = &mut act
++        {
++            *mode_changed = true;
++            *chinese_mode = true;
++        }
++        act
++    }
++
+     /// 英文模式按键的统计归类：镜像 C++ `_RecordEnglishKeyTrace` 的分桶（Shift+数字算标点、
+     /// 小键盘数字算数字…），保证全角/半角两条路径统计口径一致。
+     fn record_english_key_stat(&self, key_code: u32, shift: bool) {
 diff --git a/wind_input/crates/wind-coordinator/src/lib.rs b/wind_input/crates/wind-coordinator/src/lib.rs
 index 2aeb60a..c89194d 100644
 --- a/wind_input/crates/wind-coordinator/src/lib.rs
@@ -8770,6 +9112,35 @@ index 0000000..bf8bf36
 +    assert!(m.reload_sheet_schema(&id));
 +    assert_eq!(texts(&m, "aaaa"), ["弋"]);
 +}
+diff --git a/wind_input/crates/wind-punct/src/lib.rs b/wind_input/crates/wind-punct/src/lib.rs
+index d48f150..11515bf 100644
+--- a/wind_input/crates/wind-punct/src/lib.rs
++++ b/wind_input/crates/wind-punct/src/lib.rs
+@@ -227,6 +227,24 @@ pub fn participates(cfg: &InputConfig, cn: &str) -> bool {
+     !cn.is_empty() && cfg.symbol.smart_chars.contains(cn)
+ }
+ 
++/// 「打完标点切回中文」能收到的键面字符：OEM 标点键上的那些。Shift+数字的符号 DLL 在英文
++/// 半角下不转发，故不算（自改版）。
++const AUTO_CHINESE_KEYS: &str = ",<.>;:/?`~[{\\|]}'\"-_=+";
++
++/// 打完 `ch` 是否要切回中文（开关关着恒为否）。
++pub fn auto_chinese_after(cfg: &InputConfig, ch: char) -> bool {
++    let c = &cfg.auto_chinese_after_punct;
++    c.enabled && AUTO_CHINESE_KEYS.contains(ch) && c.chars.contains(ch)
++}
++
++/// 英文半角下需要 DLL 吃下转发的「切回中文」触发字符；开关关着为空。
++pub fn auto_chinese_source_chars(cfg: &InputConfig) -> Vec<char> {
++    AUTO_CHINESE_KEYS
++        .chars()
++        .filter(|&ch| auto_chinese_after(cfg, ch))
++        .collect()
++}
++
+ /// 英文智能符号：源字符 `ch`（键本身的 ASCII 标点）是否在 `symbol.english_chars` 里。
+ ///
+ /// 与中文侧 [`participates`] 按产物判定刻意不同：推给 DLL 的吃键集必须是源字符（见
 diff --git a/wind_input/crates/wind-store/AGENTS.md b/wind_input/crates/wind-store/AGENTS.md
 index f3b3eb5..b4b340a 100644
 --- a/wind_input/crates/wind-store/AGENTS.md
@@ -9296,10 +9667,10 @@ index b43bad3..ae546ad 100644
  pub use toolbar::*;
 +pub use word_freq::*;
 diff --git a/wind_input/crates/wind-ui-types/src/menu.rs b/wind_input/crates/wind-ui-types/src/menu.rs
-index 520b42c..fd9f3d1 100644
+index 520b42c..0da5878 100644
 --- a/wind_input/crates/wind-ui-types/src/menu.rs
 +++ b/wind_input/crates/wind-ui-types/src/menu.rs
-@@ -109,6 +109,42 @@ pub enum MenuCmd {
+@@ -109,6 +109,46 @@ pub enum MenuCmd {
      RestartService,
      /// 立即同步数据（仅数据同步启用时出现在菜单里）
      SyncNow,
@@ -9329,6 +9700,10 @@ index 520b42c..fd9f3d1 100644
 +    SheetTempReset(u8),
 +    /// 临时调序次数（自改版，「码表工具」子菜单），值为选项序号（1/2/3/5）。
 +    SheetTempHits(u8),
++    /// 临时调序时累计永久次数（自改版）。
++    ToggleSheetTempCount,
++    /// 英文标点后切回中文（自改版）。
++    ToggleAutoChineseAfterPunct,
 +    /// 恢复开启自动调序前的顺序（自改版）。
 +    RestoreSheetOrder,
 +    /// 撤销上次从码表删除的词（自改版）。
@@ -9342,7 +9717,7 @@ index 520b42c..fd9f3d1 100644
      /// 打开用户数据目录（配置/词库等用户数据所在目录）
      OpenConfigDir,
      /// 打开应用程序目录（exe 所在目录，高级菜单）
-@@ -307,6 +343,24 @@ impl MenuKind {
+@@ -307,6 +347,26 @@ impl MenuKind {
                  MenuCmd::TooltipCopyLine => 135,
                  MenuCmd::TooltipCommitLine => 136,
                  MenuCmd::SyncNow => 137,
@@ -9359,6 +9734,8 @@ index 520b42c..fd9f3d1 100644
 +                MenuCmd::SheetTempEnd => 153,
 +                MenuCmd::SheetTempReset(i) => 154 + i as i32,
 +                MenuCmd::SheetTempHits(i) => 160 + i as i32,
++                MenuCmd::ToggleSheetTempCount => 164,
++                MenuCmd::ToggleAutoChineseAfterPunct => 165,
 +                MenuCmd::RestoreSheetOrder => 146,
 +                MenuCmd::UndoSheetDelete => 147,
 +                MenuCmd::WriteSheetOrder => 148,
@@ -9367,7 +9744,7 @@ index 520b42c..fd9f3d1 100644
                  MenuCmd::IconBadgeStyle(i) => 10000 + i as i32,
                  MenuCmd::SoftKeyboardPage(i) => 11000 + i as i32,
                  MenuCmd::InputDiagToggleSection(i) => 8000 + i as i32,
-@@ -383,6 +437,24 @@ impl MenuKind {
+@@ -383,6 +443,26 @@ impl MenuKind {
              135 => MenuCmd::TooltipCopyLine,
              136 => MenuCmd::TooltipCommitLine,
              137 => MenuCmd::SyncNow,
@@ -9384,6 +9761,8 @@ index 520b42c..fd9f3d1 100644
 +            153 => MenuCmd::SheetTempEnd,
 +            154..=158 => MenuCmd::SheetTempReset((id - 154) as u8),
 +            160..=163 => MenuCmd::SheetTempHits((id - 160) as u8),
++            164 => MenuCmd::ToggleSheetTempCount,
++            165 => MenuCmd::ToggleAutoChineseAfterPunct,
 +            146 => MenuCmd::RestoreSheetOrder,
 +            147 => MenuCmd::UndoSheetDelete,
 +            148 => MenuCmd::WriteSheetOrder,
@@ -9541,10 +9920,10 @@ index c397d5c..054e119 100644
                          if let Some(h) = input_diag_hud.as_ref() {
                              h.copy_text();
 diff --git a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-index a9fd82b..5f5e586 100644
+index a9fd82b..cb3c3b4 100644
 --- a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
 +++ b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-@@ -16,6 +16,26 @@ fn menu_cmd_id_roundtrip() {
+@@ -16,6 +16,28 @@ fn menu_cmd_id_roundtrip() {
          MenuCmd::ReloadConfig,
          MenuCmd::RestartService,
          MenuCmd::SyncNow,
@@ -9563,6 +9942,8 @@ index a9fd82b..5f5e586 100644
 +        MenuCmd::SheetTempReset(4),
 +        MenuCmd::SheetTempHits(0),
 +        MenuCmd::SheetTempHits(3),
++        MenuCmd::ToggleSheetTempCount,
++        MenuCmd::ToggleAutoChineseAfterPunct,
 +        MenuCmd::RestoreSheetOrder,
 +        MenuCmd::UndoSheetDelete,
 +        MenuCmd::WriteSheetOrder,

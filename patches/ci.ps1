@@ -40,6 +40,9 @@ if ($Step -eq 'test') {
     Run 'cargo test -p wind-coordinator --lib sheet_order'
     # 临时调序
     Run 'cargo test -p wind-coordinator --lib sheet_temp'
+    # 英文标点后切回中文
+    Run 'cargo test -p wind-punct'
+    Run 'cargo test -p wind-coordinator --lib auto_chinese'
     exit 0
 }
 
