@@ -1,8 +1,8 @@
 diff --git a/data/config.toml b/data/config.toml
-index 76a9da2..20afd3f 100644
+index 76a9da2..0a4cfc9 100644
 --- a/data/config.toml
 +++ b/data/config.toml
-@@ -1170,6 +1170,19 @@ toggle_t2s = "none"
+@@ -1170,6 +1170,21 @@ toggle_t2s = "none"
  activate_ime = "ctrl+shift+["
  # 截屏的快捷键。
  take_screenshot = "ctrl+shift+f11"
@@ -15,14 +15,16 @@ index 76a9da2..20afd3f 100644
 +sheet_tool_path = ""
 +# 词频自动调序（自改版）：某词比它前面的词多用 3 次就超过它（常用单字位置不让给词组）；先暂存，右键菜单「保存调序到码表」时才写进码表。右键菜单可开关。
 +sheet_auto_sort = false
-+# 临时调序（自改版）：本时段同一个词用 2 次就临时提前（常用单字、一简二简首选不动），不写码表、不留记录。与上一项只能开一个。
++# 临时调序（自改版）：本时段同一个词用满下面设定的次数就临时提前（常用单字、一简二简首选不动），不写码表、不留记录。与上一项只能开一个。
 +sheet_temp_sort = false
 +# 临时调序停打多少分钟后清零（下次打字时生效，重启也清零）；0 = 当天，第二天清零。
 +sheet_temp_minutes = 30
++# 临时调序：同一编码下同一个词用满几次就提前；1 = 选一次就提前（默认），可在「码表工具」面板里改（1/2/3/5）。
++sheet_temp_hits = 1
  # 软键盘面板的开关键，清空表示不绑（面板仍可从工具栏与主菜单打开）。
  # 默认绑定写在这里而不是 key_actions：key_actions 逐键深合并，本文件里的条目用户在设置页
  # 删掉后每次加载都会被合并回来；本字段是普通标量，清空即禁用。
-@@ -1752,6 +1765,9 @@ track_english = true
+@@ -1752,6 +1767,9 @@ track_english = true
  # 打字速度的修正系数，只作用于速度展示，不影响任何字数统计。
  # 打错后退格重打会让字符计两遍而耗时只算一遍，速度恒偏高，所以默认取小于 1 做折价；填 1 或更大会让显示值偏离真实手速。
  speed_factor = 0.85
@@ -111,7 +113,7 @@ index 607cee1..80a9a13 100644
  
  [[package]]
 diff --git a/wind_input/crates/wind-config/src/config.rs b/wind_input/crates/wind-config/src/config.rs
-index eb04c50..a78a68f 100644
+index eb04c50..b3c1834 100644
 --- a/wind_input/crates/wind-config/src/config.rs
 +++ b/wind_input/crates/wind-config/src/config.rs
 @@ -1497,6 +1497,9 @@ impl BoundAction {
@@ -124,7 +126,7 @@ index eb04c50..a78a68f 100644
      ];
  
      /// 该动作是否只能绑无字符键（修饰键）。
-@@ -4980,6 +4983,25 @@ pub struct KeysConfig {
+@@ -4980,6 +4983,28 @@ pub struct KeysConfig {
      pub quick_input_select: String,
      #[serde(default = "default_take_screenshot")]
      pub take_screenshot: String,
@@ -147,10 +149,13 @@ index eb04c50..a78a68f 100644
 +    /// 临时调序停打多少分钟后清零；0 = 当天（第二天清零）。
 +    #[serde(default = "default_sheet_temp_minutes")]
 +    pub sheet_temp_minutes: u32,
++    /// 临时调序：同一编码下同一个词用满几次就提到前面（默认 1 = 选一次就提前）。
++    #[serde(default = "default_sheet_temp_hits")]
++    pub sheet_temp_hits: u32,
      /// 软键盘面板开关热键。
      ///
      /// 默认绑定住在本字段而不是 [`Self::key_actions`]：那张表四层深合并表达不了删除，写在 L2 的
-@@ -5099,6 +5121,26 @@ fn default_toggle_t2s() -> String {
+@@ -5099,6 +5124,29 @@ fn default_toggle_t2s() -> String {
  fn default_take_screenshot() -> String {
      "ctrl+shift+f11".to_string()
  }
@@ -159,6 +164,9 @@ index eb04c50..a78a68f 100644
 +}
 +fn default_sheet_temp_minutes() -> u32 {
 +    30
++}
++fn default_sheet_temp_hits() -> u32 {
++    1
 +}
 +
 +fn default_true_add_sheet_word() -> bool {
@@ -177,7 +185,7 @@ index eb04c50..a78a68f 100644
  fn default_softkeyboard() -> String {
      "ctrl+shift+k".to_string()
  }
-@@ -5277,6 +5319,12 @@ impl Default for KeysConfig {
+@@ -5277,6 +5325,13 @@ impl Default for KeysConfig {
              delete_candidate: default_delete_candidate(),
              quick_input_select: default_quick_input_select(),
              take_screenshot: default_take_screenshot(),
@@ -187,10 +195,11 @@ index eb04c50..a78a68f 100644
 +            sheet_auto_sort: false,
 +            sheet_temp_sort: false,
 +            sheet_temp_minutes: default_sheet_temp_minutes(),
++            sheet_temp_hits: default_sheet_temp_hits(),
              softkeyboard: default_softkeyboard(),
              global_hotkeys: Vec::new(),
              legacy_schema_hotkeys: HashMap::new(),
-@@ -6773,6 +6821,10 @@ pub struct StatsConfig {
+@@ -6773,6 +6828,10 @@ pub struct StatsConfig {
      /// 填 ≥ 1 只会让显示值偏离真实手速。暂不进设置页。
      #[serde(default = "default_speed_factor")]
      pub speed_factor: f32,
@@ -201,7 +210,7 @@ index eb04c50..a78a68f 100644
  }
  
  fn default_speed_factor() -> f32 {
-@@ -6785,6 +6837,7 @@ impl Default for StatsConfig {
+@@ -6785,6 +6844,7 @@ impl Default for StatsConfig {
              enabled: true,
              track_english: true,
              speed_factor: default_speed_factor(),
@@ -222,10 +231,10 @@ index 4eb3653..de272bf 100644
          ("toggle_punct", true),
          ("toggle_s2t", true),
 diff --git a/wind_input/crates/wind-config/src/config_schema.rs b/wind_input/crates/wind-config/src/config_schema.rs
-index 9371aea..f2aea9d 100644
+index 9371aea..cd63858 100644
 --- a/wind_input/crates/wind-config/src/config_schema.rs
 +++ b/wind_input/crates/wind-config/src/config_schema.rs
-@@ -599,6 +599,12 @@ static REGISTRY: &[ConfigField] = &[
+@@ -599,6 +599,13 @@ static REGISTRY: &[ConfigField] = &[
      f("keys.delete_candidate", Str),
      f("keys.quick_input_select", Str),
      f("keys.take_screenshot", Str),
@@ -235,10 +244,11 @@ index 9371aea..f2aea9d 100644
 +    f("keys.sheet_auto_sort", Bool),
 +    f("keys.sheet_temp_sort", Bool),
 +    f("keys.sheet_temp_minutes", Int),
++    f("keys.sheet_temp_hits", Int),
      f("keys.softkeyboard", Str),
      f("keys.global_hotkeys", StrList),
      // `keys.schema_hotkeys` 已废弃、不登记：改写进 key_actions（`switch_schema:<id>`），无兼容
-@@ -771,6 +777,7 @@ static REGISTRY: &[ConfigField] = &[
+@@ -771,6 +778,7 @@ static REGISTRY: &[ConfigField] = &[
      f("stats.enabled", Bool),
      f("stats.track_english", Bool),
      f("stats.speed_factor", Float),
@@ -1954,10 +1964,10 @@ index 0000000..3f6be8c
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..e95724a
+index 0000000..6f4a240
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,653 @@
+@@ -0,0 +1,713 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -2321,6 +2331,7 @@ index 0000000..e95724a
 +        cfg.schema.available = vec![id.clone()];
 +        cfg.schema.active = id.clone();
 +        cfg.keys.sheet_temp_sort = true;
++        cfg.keys.sheet_temp_hits = 2;
 +        let store = Arc::new(Store::open(root.join("user.redb")).unwrap());
 +        let c = Coordinator::new_headless_with_store(cfg, Some(data.as_path()), store);
 +        assert!(c.engine_mgr.prewarm_schema(&id));
@@ -2365,6 +2376,65 @@ index 0000000..e95724a
 +        c.end_sheet_temp();
 +        assert_eq!(type_code(&c, "aaaa"), ["工具", "七天", "戈壁"]);
 +        assert_eq!(pinned()[0], "工具");
++        assert_eq!(std::fs::read(&xlsx).unwrap(), original);
++
++        let _ = std::fs::remove_dir_all(&root);
++        if let Some(cache) = Config::cache_dir() {
++            let _ = std::fs::remove_dir_all(cache.join(&id));
++        }
++    }
++
++    #[test]
++    fn temp_one_hit_by_default_and_changing_it_applies_at_once() {
++        let id = format!("zz_sheet_hits_{}", std::process::id());
++        let root = std::env::temp_dir().join(&id);
++        let data = root.join("data");
++        let table = root.join(&id);
++        std::fs::create_dir_all(data.join("schemas")).unwrap();
++        std::fs::create_dir_all(&table).unwrap();
++        let xlsx = table.join("码表.xlsx");
++        write_xlsx(
++            &xlsx,
++            &[
++                &["编码", "候选1", "候选2", "候选3"],
++                &["aaaa", "工具", "七天", "戈壁"],
++            ],
++        );
++        std::fs::write(
++            data.join(format!("schemas/{id}.schema.toml")),
++            format!(
++                "[schema]\nid = \"{id}\"\nname = \"测\"\n[engine]\ntype = \"codetable\"\n\
++                 [engine.codetable]\nmax_code_length = 4\nbase_sort = \"weight\"\n\
++                 [[dictionaries]]\nid = \"{id}_m\"\npath = '{}'\n\
++                 type = \"rime_codetable\"\ndefault = true\n",
++                xlsx.display()
++            ),
++        )
++        .unwrap();
++        let mut cfg = Config::default();
++        cfg.schema.available = vec![id.clone()];
++        cfg.schema.active = id.clone();
++        cfg.keys.sheet_temp_sort = true;
++        assert_eq!(cfg.keys.sheet_temp_hits, 1, "默认选一次就提前");
++        let store = Arc::new(Store::open(root.join("user.redb")).unwrap());
++        let c = Coordinator::new_headless_with_store(cfg, Some(data.as_path()), store);
++        assert!(c.engine_mgr.prewarm_schema(&id));
++        let (tx, rx) = std::sync::mpsc::channel();
++        c.sheet_order.tx.set(tx).unwrap();
++        let original = std::fs::read(&xlsx).unwrap();
++
++        // 输入 X，候选「甲乙丙」，选「丙」一次，再输入 X 就是「丙甲乙」。
++        assert_eq!(type_code(&c, "aaaa")[2], "戈壁");
++        press(&c, u32::from(b'3'));
++        assert_eq!(type_code(&c, "aaaa"), ["戈壁", "工具", "七天"]);
++        assert!(rx.try_recv().is_err(), "不发给永久调序");
++
++        // 改成 3 次：已记的 1 次不够，立即退回原次序（记录还在）。
++        c.refresh_config_in_memory(|c| c.keys.sheet_temp_hits = 3);
++        assert_eq!(type_code(&c, "aaaa"), ["工具", "七天", "戈壁"]);
++        // 再改回 1：立即又提前。
++        c.refresh_config_in_memory(|c| c.keys.sheet_temp_hits = 1);
++        assert_eq!(type_code(&c, "aaaa"), ["戈壁", "工具", "七天"]);
 +        assert_eq!(std::fs::read(&xlsx).unwrap(), original);
 +
 +        let _ = std::fs::remove_dir_all(&root);
@@ -2613,13 +2683,14 @@ index 0000000..e95724a
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
 new file mode 100644
-index 0000000..26b3c43
+index 0000000..b7f07a3
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,299 @@
 +//! 临时调序（自改版）：只在内存里记本时段的使用，出候选时叠加。
 +//!
-+//! - 同一编码下同一个词用 [`HITS`] 次就提到前面，最近用的在最前。
++//! - 同一编码下同一个词用满设定次数（`keys.sheet_temp_hits`，默认 1）就提到前面，最近用的在最前。
++//! - 次数随时可改，下次出候选时按新次数重算（已记的次数不丢）。
 +//! - 常用单字（开头连续的单字）和一简、二简首选不动。
 +//! - 停打超过设定时间（或跨天）、重启、手动结束后清零，回到原次序。
 +//! - 不写调序记录、不写表格、不计入永久调序的次数。
@@ -2631,8 +2702,16 @@ index 0000000..26b3c43
 +use std::collections::HashMap;
 +use wind_ui_types::CandidateOp;
 +
-+/// 本时段内用几次就提到前面。
-+pub(crate) const HITS: u32 = 2;
++/// 设置里可选的「用几次就提到前面」。
++pub(crate) const HITS_OPTIONS: [u32; 4] = [1, 2, 3, 5];
++
++/// 默认次数：选一次就提到前面。
++pub(crate) const DEFAULT_HITS: u32 = 1;
++
++/// 配置值规整成可用次数（0 或配错当 1，最多 99）。
++pub(crate) fn clamp_hits(n: u32) -> u32 {
++    n.clamp(1, 99)
++}
 +
 +/// 菜单里可选的清零间隔（分钟）；0 = 当天（第二天第一次打字时清零）。
 +pub(crate) const RESET_MINUTES: [u32; 5] = [15, 30, 60, 120, 0];
@@ -2683,14 +2762,14 @@ index 0000000..26b3c43
 +        *e = (e.0.saturating_add(1), seq);
 +    }
 +
-+    /// 把本时段常用的词提到开头常用单字之后。
-+    fn promote(&self, key: &Key, list: &mut Vec<Candidate>) {
++    /// 把本时段用满 `hits` 次的词提到开头常用单字之后。
++    fn promote(&self, key: &Key, list: &mut Vec<Candidate>, hits: u32) {
 +        let Some(words) = self.used.get(key) else {
 +            return;
 +        };
 +        let mut hot: Vec<(u64, &str)> = words
 +            .iter()
-+            .filter(|(_, (n, _))| *n >= HITS)
++            .filter(|(_, (n, _))| *n >= hits)
 +            .map(|(w, (_, seq))| (*seq, w.as_str()))
 +            .collect();
 +        if hot.is_empty() {
@@ -2717,18 +2796,18 @@ index 0000000..26b3c43
 +        list.splice(floor..floor, taken);
 +    }
 +
-+    fn is_hot(&self, key: &Key, word: &str) -> bool {
++    fn is_hot(&self, key: &Key, word: &str, hits: u32) -> bool {
 +        self.used
 +            .get(key)
 +            .and_then(|m| m.get(word))
-+            .is_some_and(|(n, _)| *n >= HITS)
++            .is_some_and(|(n, _)| *n >= hits)
 +    }
 +
 +    /// 丢掉一个编码的记录。返回它是否影响过次序。
-+    fn forget(&mut self, key: &Key) -> bool {
++    fn forget(&mut self, key: &Key, hits: u32) -> bool {
 +        self.used
 +            .remove(key)
-+            .is_some_and(|m| m.values().any(|(n, _)| *n >= HITS))
++            .is_some_and(|m| m.values().any(|(n, _)| *n >= hits))
 +    }
 +
 +    pub(crate) fn clear(&mut self) {
@@ -2746,6 +2825,11 @@ index 0000000..26b3c43
 +    pub(crate) fn sheet_temp_on(&self) -> bool {
 +        let rt = self.rt();
 +        rt.config.keys.sheet_temp_sort && !rt.config.keys.sheet_auto_sort
++    }
++
++    /// 当前设定的次数。
++    fn temp_hits(&self) -> u32 {
++        clamp_hits(self.rt().config.keys.sheet_temp_hits)
 +    }
 +
 +    fn temp_order(&self) -> std::sync::MutexGuard<'_, TempOrder> {
@@ -2774,10 +2858,10 @@ index 0000000..26b3c43
 +        let Some(schema) = self.sheet_order_schema() else {
 +            return;
 +        };
-+        let minutes = self.rt().config.keys.sheet_temp_minutes;
++        let (minutes, hits) = (self.rt().config.keys.sheet_temp_minutes, self.temp_hits());
 +        let mut temp = self.temp_order();
 +        temp.expire(Local::now(), minutes);
-+        temp.promote(&(schema, code.to_ascii_lowercase()), list);
++        temp.promote(&(schema, code.to_ascii_lowercase()), list, hits);
 +    }
 +
 +    /// 这个词在当前编码下是否被临时提前过（右键菜单据此保留「置顶」可点）。
@@ -2789,7 +2873,8 @@ index 0000000..26b3c43
 +            return false;
 +        };
 +        let key = (schema, state.input_buffer.to_ascii_lowercase());
-+        self.temp_order().is_hot(&key, cand.freq_text())
++        let hits = self.temp_hits();
++        self.temp_order().is_hot(&key, cand.freq_text(), hits)
 +    }
 +
 +    /// 右键调序之前：撤掉本编码的临时次序，让这次调整按原次序计算，不把临时次序带进永久记录。
@@ -2810,7 +2895,8 @@ index 0000000..26b3c43
 +            return idx;
 +        };
 +        let key = (schema, state.input_buffer.to_ascii_lowercase());
-+        let changed = self.temp_order().forget(&key);
++        let hits = self.temp_hits();
++        let changed = self.temp_order().forget(&key, hits);
 +        if !changed {
 +            return idx;
 +        }
@@ -2860,6 +2946,28 @@ index 0000000..26b3c43
 +        }
 +    }
 +
++    /// 菜单「码表工具 → 临时调序次数」：`index` 是 [`HITS_OPTIONS`] 的下标。
++    pub(crate) fn set_sheet_temp_hits_index(&self, index: u8) {
++        if let Some(&hits) = HITS_OPTIONS.get(usize::from(index)) {
++            self.set_sheet_temp_hits(hits);
++        }
++    }
++
++    /// 设置「临时调序次数」。只接受 [`HITS_OPTIONS`] 里的值；
++    /// 已记的次数不动，下次出候选时按新次数重算，所以立即生效。
++    pub(crate) fn set_sheet_temp_hits(&self, hits: u32) {
++        if !HITS_OPTIONS.contains(&hits) {
++            return;
++        }
++        if let Err(e) = Config::set_user_value(
++            &["keys", "sheet_temp_hits"],
++            toml::Value::Integer(i64::from(hits)),
++        ) {
++            warn!("sheet-order: 保存临时调序次数失败: {e}");
++        }
++        self.refresh_config_in_memory(|c| c.keys.sheet_temp_hits = hits);
++    }
++
 +    /// 菜单「临时调序清零时间」。
 +    pub(crate) fn set_sheet_temp_reset(&self, index: u8) {
 +        let Some(&minutes) = RESET_MINUTES.get(usize::from(index)) else {
@@ -2880,10 +2988,10 @@ index 0000000..26b3c43
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp_tests.rs
 new file mode 100644
-index 0000000..85cb54d
+index 0000000..5aecb60
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp_tests.rs
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,141 @@
 +use super::*;
 +use chrono::TimeZone;
 +
@@ -2909,8 +3017,12 @@ index 0000000..85cb54d
 +    ("s".into(), code.into())
 +}
 +
-+/// 每个词用 `n` 次后，看这串候选变成什么样。
++/// 每个词用 `n` 次后，按「用满 2 次就提前」看这串候选变成什么样。
 +fn promoted(code: &str, words: &[&str], uses: &[(&str, u32)]) -> Vec<String> {
++    promoted_at(code, words, uses, 2)
++}
++
++fn promoted_at(code: &str, words: &[&str], uses: &[(&str, u32)], hits: u32) -> Vec<String> {
 +    let mut t = TempOrder::default();
 +    for (w, n) in uses {
 +        for _ in 0..*n {
@@ -2918,7 +3030,7 @@ index 0000000..85cb54d
 +        }
 +    }
 +    let mut c = list(words);
-+    t.promote(&key(code), &mut c);
++    t.promote(&key(code), &mut c, hits);
 +    c.into_iter().map(|c| c.text).collect()
 +}
 +
@@ -2960,7 +3072,7 @@ index 0000000..85cb54d
 +    }
 +    let mut c = list(&["甲词", "补全"]);
 +    c[1].is_prefix = true;
-+    t.promote(&key("abcd"), &mut c);
++    t.promote(&key("abcd"), &mut c, 2);
 +    assert_eq!(texts(&c), ["甲词", "补全"]);
 +}
 +
@@ -2976,10 +3088,50 @@ index 0000000..85cb54d
 +    t.note(key("abcd"), "乙词", at(1, 9, 0), 30);
 +    t.note(key("abcd"), "乙词", at(1, 9, 20), 30);
 +    t.expire(at(1, 9, 49), 30);
-+    assert!(t.is_hot(&key("abcd"), "乙词"));
++    assert!(t.is_hot(&key("abcd"), "乙词", 2));
 +    t.note(key("abcd"), "乙词", at(1, 9, 50), 30);
-+    assert!(!t.is_hot(&key("abcd"), "乙词"));
++    assert!(!t.is_hot(&key("abcd"), "乙词", 2));
 +    assert!(!t.is_empty());
++}
++
++#[test]
++fn one_hit_moves_the_chosen_word_to_the_front_at_once() {
++    // 输入 X，候选「甲乙丙」，选「丙」一次，再输入 X 就是「丙甲乙」。
++    let w = ["甲词", "乙词", "丙词"];
++    assert_eq!(
++        promoted_at("abcd", &w, &[("丙词", 1)], 1),
++        ["丙词", "甲词", "乙词"]
++    );
++    // 之后再选「乙」：最近用的在最前。
++    assert_eq!(
++        promoted_at("abcd", &w, &[("丙词", 1), ("乙词", 1)], 1),
++        ["乙词", "丙词", "甲词"]
++    );
++    // 常用单字与一二简首选照样不动。
++    assert_eq!(
++        promoted_at("abcd", &["云", "去", "词甲", "僻"], &[("僻", 1)], 1),
++        ["云", "去", "僻", "词甲"]
++    );
++    assert_eq!(
++        promoted_at("ab", &["甲词", "乙词", "丙词"], &[("丙词", 1)], 1),
++        ["甲词", "丙词", "乙词"]
++    );
++}
++
++#[test]
++fn changing_the_count_applies_to_what_is_already_recorded() {
++    let w = ["甲词", "乙词", "丙词"];
++    let uses = [("丙词", 2)];
++    // 记了 2 次：次数设 3 还没提前，设 2 或 1 就提前。
++    assert_eq!(promoted_at("abcd", &w, &uses, 3), w);
++    assert_eq!(promoted_at("abcd", &w, &uses, 2), ["丙词", "甲词", "乙词"]);
++    assert_eq!(promoted_at("abcd", &w, &uses, 1), ["丙词", "甲词", "乙词"]);
++    // 记了 1 次：设 1 就提前，改回 2 又退回去（记录还在）。
++    let once = [("丙词", 1)];
++    assert_eq!(promoted_at("abcd", &w, &once, 1), ["丙词", "甲词", "乙词"]);
++    assert_eq!(promoted_at("abcd", &w, &once, 2), w);
++    assert_eq!(clamp_hits(0), 1);
++    assert_eq!(clamp_hits(5), 5);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
@@ -4610,13 +4762,86 @@ index bc2ee96..9f1a5ad 100644
      }
  
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..ded3590 100644
+index 4687140..543196a 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-@@ -165,6 +165,56 @@ impl Drop for ProbeGate {
+@@ -165,6 +165,129 @@ impl Drop for ProbeGate {
  }
  
  impl Coordinator {
++    /// 自改版：「码表工具」子菜单（不常用的码表相关项都收在这里）。
++    fn build_sheet_tools_menu(&self) -> Vec<wind_ui_types::MenuItemSpec> {
++        use crate::coordinator::sheet_temp::{HITS_OPTIONS, clamp_hits};
++        use wind_ui_types::MenuItemSpec as M;
++        let cmd = MenuKind::Command;
++        let waiting = self
++            .sheet_order
++            .waiting
++            .load(std::sync::atomic::Ordering::Relaxed);
++        let (hits, hotkey_label, hotkey_bound, hotkey_on) = {
++            let keys = &self.rt().config.keys;
++            let combo = keys.add_sheet_word.trim();
++            let bound = wind_config::hotkey::parse_hotkey(combo).is_some();
++            let label = if bound {
++                format!("快捷加词热键 ({})", combo.to_ascii_uppercase())
++            } else {
++                "快捷加词热键 (未设置)".to_string()
++            };
++            (
++                clamp_hits(keys.sheet_temp_hits),
++                label,
++                bound,
++                bound && keys.add_sheet_word_enabled,
++            )
++        };
++        let hit_items = (0u8..)
++            .zip(HITS_OPTIONS)
++            .map(|(i, n)| {
++                let label = if n == 1 {
++                    "1 次（选一次就提前）".to_string()
++                } else {
++                    format!("{n} 次")
++                };
++                M::leaf(label, cmd(MenuCmd::SheetTempHits(i)), true, n == hits)
++            })
++            .collect();
++        vec![
++            M::label("调序"),
++            M::submenu("临时调序次数", hit_items),
++            M::leaf(
++                "查看未保存的调序",
++                cmd(MenuCmd::ExportSheetPending),
++                waiting > 0,
++                false,
++            ),
++            M::leaf(
++                "放弃未保存的调序",
++                cmd(MenuCmd::DiscardSheetPending),
++                waiting > 0,
++                false,
++            ),
++            M::leaf(
++                "恢复开启前顺序",
++                cmd(MenuCmd::RestoreSheetOrder),
++                true,
++                false,
++            ),
++            M::separator(),
++            M::label("码表"),
++            M::leaf("打开主码表", cmd(MenuCmd::OpenMainSheet), true, false),
++            M::leaf("打开待加词", cmd(MenuCmd::OpenPendingWords), true, false),
++            M::leaf("黄行调序工具", cmd(MenuCmd::OpenSheetSortTool), true, false),
++            M::separator(),
++            M::label("其他"),
++            M::leaf(
++                hotkey_label,
++                cmd(MenuCmd::ToggleSheetWordHotkey),
++                hotkey_bound,
++                hotkey_on,
++            ),
++        ]
++    }
++
 +    /// 自改版：「自动调序」子菜单。
 +    fn build_sheet_sort_menu(&self) -> Vec<wind_ui_types::MenuItemSpec> {
 +        use crate::coordinator::sheet_temp::RESET_MINUTES;
@@ -4670,7 +4895,7 @@ index 4687140..ded3590 100644
      /// 候选窗空白处被双击（`UiEvent::CandidateDoubleClick`）：开关打开时截候选窗到剪贴板。
      ///
      /// 与右键菜单「截图到剪贴板」走同一条 UI 命令，Toast 与失败文案也就同一套。
-@@ -252,6 +302,37 @@ impl Coordinator {
+@@ -252,6 +375,38 @@ impl Coordinator {
              }
              MenuCmd::RestartService => self.restart_service(),
              MenuCmd::SyncNow => self.sync_now(),
@@ -4690,6 +4915,7 @@ index 4687140..ded3590 100644
 +            }
 +            MenuCmd::SheetTempEnd => self.end_sheet_temp(),
 +            MenuCmd::SheetTempReset(i) => self.set_sheet_temp_reset(i),
++            MenuCmd::SheetTempHits(i) => self.set_sheet_temp_hits_index(i),
 +            MenuCmd::UndoSheetDelete => {
 +                self.sheet_order_send(crate::coordinator::sheet_order::Msg::Undo)
 +            }
@@ -4708,7 +4934,7 @@ index 4687140..ded3590 100644
              MenuCmd::OpenSettings => self.open_settings(None),
              MenuCmd::OpenDictionary => self.open_dictionary(),
              MenuCmd::OpenAbout => self.open_settings(Some("about")),
-@@ -1955,7 +2036,18 @@ impl Coordinator {
+@@ -1955,7 +2110,18 @@ impl Coordinator {
                  self.soft_keyboard_menu_item(),
              ]);
          }
@@ -4728,39 +4954,12 @@ index 4687140..ded3590 100644
          // 立即同步单独一组，放在重载配置 / 重启服务之上
          if self.sync_enabled() {
              items.push(M::leaf(
-@@ -1973,6 +2065,66 @@ impl Coordinator {
+@@ -1973,6 +2139,23 @@ impl Coordinator {
              M::submenu("应用独立配置", per_app_children),
              M::submenu("高级", advanced_children),
              M::separator(),
-+            {
-+                // 自改版：快捷加词热键开关；组合键清空时置灰（开关无从生效）。
-+                let keys = &self.rt().config.keys;
-+                let combo = keys.add_sheet_word.trim();
-+                let bound = wind_config::hotkey::parse_hotkey(combo).is_some();
-+                let label = if bound {
-+                    format!("快捷加词热键 ({})", combo.to_ascii_uppercase())
-+                } else {
-+                    "快捷加词热键 (未设置)".to_string()
-+                };
-+                M::leaf(
-+                    label,
-+                    cmd(MenuCmd::ToggleSheetWordHotkey),
-+                    bound,
-+                    bound && keys.add_sheet_word_enabled,
-+                )
-+            },
 +            M::leaf("快捷加词...", cmd(MenuCmd::QuickAddWord), true, false),
-+            M::leaf("打开待加词", cmd(MenuCmd::OpenPendingWords), true, false),
-+            M::leaf("打开主码表", cmd(MenuCmd::OpenMainSheet), true, false),
-+            M::leaf("黄行调序工具", cmd(MenuCmd::OpenSheetSortTool), true, false),
 +            M::submenu("自动调序", self.build_sheet_sort_menu()),
-+            M::leaf(
-+                "恢复开启前顺序",
-+                cmd(MenuCmd::RestoreSheetOrder),
-+                true,
-+                false,
-+            ),
-+            M::leaf("撤销上次删除", cmd(MenuCmd::UndoSheetDelete), true, false),
 +            {
 +                let n = self
 +                    .sheet_order
@@ -4773,29 +4972,13 @@ index 4687140..ded3590 100644
 +                    false,
 +                )
 +            },
-+            M::leaf(
-+                "查看未保存的调序",
-+                cmd(MenuCmd::ExportSheetPending),
-+                self.sheet_order
-+                    .waiting
-+                    .load(std::sync::atomic::Ordering::Relaxed)
-+                    > 0,
-+                false,
-+            ),
-+            M::leaf(
-+                "放弃未保存的调序",
-+                cmd(MenuCmd::DiscardSheetPending),
-+                self.sheet_order
-+                    .waiting
-+                    .load(std::sync::atomic::Ordering::Relaxed)
-+                    > 0,
-+                false,
-+            ),
++            M::leaf("撤销上次删除", cmd(MenuCmd::UndoSheetDelete), true, false),
++            M::submenu("码表工具", self.build_sheet_tools_menu()),
 +            M::leaf("词频排行", cmd(MenuCmd::OpenWordFreq), true, false),
              M::leaf("词库管理...", cmd(MenuCmd::OpenDictionary), true, false),
              M::leaf("设置...", cmd(MenuCmd::OpenSettings), true, false),
              M::separator(),
-@@ -2312,6 +2464,8 @@ impl Coordinator {
+@@ -2312,6 +2495,8 @@ impl Coordinator {
              Some(t) => self.delete_blocks_word(&sc.schema, t),
              None => wind_store::shadow::is_blockable_word(cand.freq_text()),
          });
@@ -4804,7 +4987,7 @@ index 4687140..ded3590 100644
          drop(state);
  
          let op = |o: CandidateOp| MenuKind::Op(o);
-@@ -2394,13 +2548,25 @@ impl Coordinator {
+@@ -2394,13 +2579,25 @@ impl Coordinator {
                  None => (candidate_delete_menu(&cand, blocks_word).0, false),
              };
              let has_rule = has_rule && !emoji;
@@ -9113,10 +9296,10 @@ index b43bad3..ae546ad 100644
  pub use toolbar::*;
 +pub use word_freq::*;
 diff --git a/wind_input/crates/wind-ui-types/src/menu.rs b/wind_input/crates/wind-ui-types/src/menu.rs
-index 520b42c..80c8c54 100644
+index 520b42c..fd9f3d1 100644
 --- a/wind_input/crates/wind-ui-types/src/menu.rs
 +++ b/wind_input/crates/wind-ui-types/src/menu.rs
-@@ -109,6 +109,40 @@ pub enum MenuCmd {
+@@ -109,6 +109,42 @@ pub enum MenuCmd {
      RestartService,
      /// 立即同步数据（仅数据同步启用时出现在菜单里）
      SyncNow,
@@ -9144,6 +9327,8 @@ index 520b42c..80c8c54 100644
 +    SheetTempEnd,
 +    /// 临时调序清零时间（自改版），值为选项序号。
 +    SheetTempReset(u8),
++    /// 临时调序次数（自改版，「码表工具」子菜单），值为选项序号（1/2/3/5）。
++    SheetTempHits(u8),
 +    /// 恢复开启自动调序前的顺序（自改版）。
 +    RestoreSheetOrder,
 +    /// 撤销上次从码表删除的词（自改版）。
@@ -9157,7 +9342,7 @@ index 520b42c..80c8c54 100644
      /// 打开用户数据目录（配置/词库等用户数据所在目录）
      OpenConfigDir,
      /// 打开应用程序目录（exe 所在目录，高级菜单）
-@@ -307,6 +341,23 @@ impl MenuKind {
+@@ -307,6 +343,24 @@ impl MenuKind {
                  MenuCmd::TooltipCopyLine => 135,
                  MenuCmd::TooltipCommitLine => 136,
                  MenuCmd::SyncNow => 137,
@@ -9173,6 +9358,7 @@ index 520b42c..80c8c54 100644
 +                MenuCmd::SheetSortTemp => 152,
 +                MenuCmd::SheetTempEnd => 153,
 +                MenuCmd::SheetTempReset(i) => 154 + i as i32,
++                MenuCmd::SheetTempHits(i) => 160 + i as i32,
 +                MenuCmd::RestoreSheetOrder => 146,
 +                MenuCmd::UndoSheetDelete => 147,
 +                MenuCmd::WriteSheetOrder => 148,
@@ -9181,7 +9367,7 @@ index 520b42c..80c8c54 100644
                  MenuCmd::IconBadgeStyle(i) => 10000 + i as i32,
                  MenuCmd::SoftKeyboardPage(i) => 11000 + i as i32,
                  MenuCmd::InputDiagToggleSection(i) => 8000 + i as i32,
-@@ -383,6 +434,23 @@ impl MenuKind {
+@@ -383,6 +437,24 @@ impl MenuKind {
              135 => MenuCmd::TooltipCopyLine,
              136 => MenuCmd::TooltipCommitLine,
              137 => MenuCmd::SyncNow,
@@ -9197,6 +9383,7 @@ index 520b42c..80c8c54 100644
 +            152 => MenuCmd::SheetSortTemp,
 +            153 => MenuCmd::SheetTempEnd,
 +            154..=158 => MenuCmd::SheetTempReset((id - 154) as u8),
++            160..=163 => MenuCmd::SheetTempHits((id - 160) as u8),
 +            146 => MenuCmd::RestoreSheetOrder,
 +            147 => MenuCmd::UndoSheetDelete,
 +            148 => MenuCmd::WriteSheetOrder,
@@ -9354,10 +9541,10 @@ index c397d5c..054e119 100644
                          if let Some(h) = input_diag_hud.as_ref() {
                              h.copy_text();
 diff --git a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-index a9fd82b..bffccce 100644
+index a9fd82b..5f5e586 100644
 --- a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
 +++ b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-@@ -16,6 +16,24 @@ fn menu_cmd_id_roundtrip() {
+@@ -16,6 +16,26 @@ fn menu_cmd_id_roundtrip() {
          MenuCmd::ReloadConfig,
          MenuCmd::RestartService,
          MenuCmd::SyncNow,
@@ -9374,6 +9561,8 @@ index a9fd82b..bffccce 100644
 +        MenuCmd::SheetTempEnd,
 +        MenuCmd::SheetTempReset(0),
 +        MenuCmd::SheetTempReset(4),
++        MenuCmd::SheetTempHits(0),
++        MenuCmd::SheetTempHits(3),
 +        MenuCmd::RestoreSheetOrder,
 +        MenuCmd::UndoSheetDelete,
 +        MenuCmd::WriteSheetOrder,
