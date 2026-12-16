@@ -11,7 +11,7 @@
 
 - 需求：面板置顶，点「打开主码表」「打开待加词」「黄行调序工具」后会挡住刚打开的窗口。
 - 做法：`coordinator/sheet_panel.rs` 在这三个动作执行后关闭面板（打开失败时同样关闭，失败提示照常弹出）。其他动作不变。只换 `wind_input.exe`。
-- 验证：`sheet_panel_tests.rs` 增加 1 项；本机测试通过（`mode_comment_e2e_tests` 偶发失败 1 项，单独重跑通过），补丁在干净 v0.136.0 上能套用。Windows 上需实机确认。
+- 验证：`sheet_panel_tests.rs` 增加 1 项；本机测试通过（`mode_comment_e2e_tests` 偶发失败 1 项，单独重跑通过），补丁在干净 v0.136.0 上能套用。云端构建 49763318289 成功（含 Windows 测试与编译）。Windows 上需实机确认。
 
 ---
 
