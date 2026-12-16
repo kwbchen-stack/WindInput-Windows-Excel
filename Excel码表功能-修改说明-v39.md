@@ -1,9 +1,32 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v38
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v39
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（v26 起另有 `patches/tsf-keyup-mirror.patch`，两个都要套）（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v39 变更（2026-12-15：Shift 上屏编码后保持中文）
+
+### 需求
+- 中文状态下输入「what」后想要英文：按 Shift 会把编码上屏，但输入法同时切成英文，接着打汉字还得再按一次 Shift。希望**有编码时单按 Shift 只上屏、不切英文**。
+
+### 做法（菜单「码表工具 → 其他 → Shift 上屏编码后保持中文」，`keys.shift_keep_chinese`，默认关，菜单 id 167）
+- 只改 `wind_input.exe`，**不动 DLL**，不用换 `wind_tsf.dll`。
+- 判断放在中英切换内核 `handle_switch_mode_cased`（`message_handler.rs`），在 `cancel_caps_on_switch` 之后、`terminate_auto_phrase` 之前：开关开着、是**翻转式**切换（`target == None`，Shift 等切换键）、没有取消 CapsLock、当前是中文、普通组合（`state.active` 为空）里有编码或已转换前缀 → 走新函数 `commit_code_keep_chinese`：`terminate_auto_phrase` → `take_input_commit_keep_chinese`（上屏编码、清组合）→ `record_last_state` / `push_state_update` / `notify_ui_hide`，**不翻转 `chinese_mode`、不显示中/英提示、不刷新状态条**。其余情况原样走官方切换。
+- `coordinator.rs`：`take_input_on_mode_switch_raw` 的本体拆成 `take_input_on_mode_switch_inner(.., force_commit)`，`force_commit` 让普通组合在「切英文」口径下**无条件上屏**（所以即使 `keys.commit_on_switch` 关着，开了本开关也照样上屏编码）；新增 `take_input_commit_keep_chinese`（`force_commit = true`，并做换行改写）。`upper`（CapsLock 作切换键且开了大写上屏）照旧生效。
+- 不受影响：没有编码时 Shift 照常切中英（所以「真想切英文打一大段」要在没编码时按 Shift）；直接指定中/英的入口（`ime.set("cn-en", …)`、托盘/状态条点击指定）；独占模式（临时拼音、临时英文、网址等）；CapsLock 开着时的切换。
+- 取舍：开了以后，「先打了编码、再按 Shift 切到英文」这个用法没有了；其他翻转式切换键（如 Ctrl+空格走的 `toggle_mode`）有编码时也同样只上屏、不切英文。
+- 配置：`wind-config` 的 `KeysConfig.shift_keep_chinese`（`#[serde(default)]`，默认 false）、`config_schema.rs` 登记 `keys.shift_keep_chinese`、`data/config.toml` 加说明；菜单 `MenuCmd::ToggleShiftKeepChinese`（`menu.rs` 两处 id 映射 + `manager_menu_id_tests.rs`）、`handle_menu.rs`（菜单项与分发）、`sheet_temp.rs::toggle_shift_keep_chinese`（写用户配置 + `refresh_config_in_memory`，不涉及 DLL，无需推送）。
+
+### 验证
+- 新增 `coordinator/shift_keep_tests.rs` 6 项：默认关、开着时有编码只上屏并留在中文、`commit_on_switch` 关着也上屏、大写标志生效、无编码时正常切换且再按回中文、指定目标的切换不受影响。
+- 本机（Linux）`cargo test -p wind-coordinator --lib` 1607 项全过，`wind-ui-types` / `wind-config` / `wind-ui` 菜单相关测试全过；`rustfmt --edition 2024` 已处理。补丁在干净 v0.136.0 上 `git apply --check` 通过，且与 v38 补丁相比只多出本次改动（新增 1 个测试文件，旧补丁只有 1 行被替换）。
+- 云端构建：**待推送后运行**（本版尚未推送）。
+
+### 部署
+- 只替换 `wind_input.exe`，重启输入法；菜单「码表工具 → 其他」里勾选后立即生效，不用重启。
 
 ---
 
