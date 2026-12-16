@@ -591,10 +591,10 @@ index b93d3fe..e457495 100644
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
-index 42a03d6..e82ef5d 100644
+index 42a03d6..300abe3 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
-@@ -16,15 +16,25 @@ use crate::pipeline::{ModeKind, Rewind};
+@@ -16,15 +16,26 @@ use crate::pipeline::{ModeKind, Rewind};
  // 子模块（src/coordinator/ 目录）重度访问本模块私有项；归属判据即「是否需要碰私有态」，
  // 不需要的放平级模块。
  mod app_schema;
@@ -609,6 +609,7 @@ index 42a03d6..e82ef5d 100644
 +#[cfg(test)]
 +mod quote_context_tests;
 +pub(crate) mod sheet_order;
++mod sheet_panel;
 +pub(crate) mod sheet_temp;
 +mod sheet_word;
 +#[cfg(test)]
@@ -620,7 +621,7 @@ index 42a03d6..e82ef5d 100644
  pub(crate) use window_ctx::{FocusWindow, ModeScope, entry_window_key, focus_crossed};
  // 单测不碰真实用户目录（`build_status` 每次都会走到它）。
  #[cfg(all(target_os = "linux", ext_presenter, not(test)))]
-@@ -1258,6 +1268,9 @@ pub struct Coordinator {
+@@ -1258,6 +1269,9 @@ pub struct Coordinator {
      pub(crate) storage_readonly: Option<String>,
      /// 标点转换器（引号左右状态）
      pub(crate) punct: Mutex<PunctuationConverter>,
@@ -630,7 +631,7 @@ index 42a03d6..e82ef5d 100644
      /// 智能符号模式待命态（同键连按删中文标点改英文）
      pub(crate) smart_symbol: Mutex<SmartSymbolArm>,
      /// 滑窗草稿的落屏文本流缓冲。独立于 `State` 的理由同 `auto_phrase`。
-@@ -1789,6 +1802,14 @@ pub struct Coordinator {
+@@ -1789,6 +1803,16 @@ pub struct Coordinator {
      pub(crate) candidate_font_sent: Mutex<String>,
      /// 输入统计采集器（内存聚合 + 后台 flush，与 store 共享 Arc）；None=无持久化/headless。
      pub(crate) stat_collector: Option<StatCollector>,
@@ -640,12 +641,14 @@ index 42a03d6..e82ef5d 100644
 +    pub(crate) word_freq_visible: std::sync::atomic::AtomicBool,
 +    pub(crate) word_freq_confirm: std::sync::atomic::AtomicBool,
 +    pub(crate) word_freq_offset: std::sync::atomic::AtomicUsize,
++    /// 自改版：「码表工具」面板状态。
++    sheet_panel: sheet_panel::SheetPanel,
 +    /// 调序写回 Excel 与词频自动调序的后台线程（自改版）。
 +    pub(crate) sheet_order: sheet_order::SheetOrder,
      /// 本次按键是否已被具体上屏路径记录统计（AtomicBool，避免与 state 锁冲突致死锁）。
      pub(crate) stat_recorded: std::sync::atomic::AtomicBool,
      /// 本次按键命中了会话态动词 `commit_code`，出口处要把它当成一次回车重新分派。
-@@ -2267,6 +2288,9 @@ impl Coordinator {
+@@ -2267,6 +2291,9 @@ impl Coordinator {
          if let Some(sc) = self.stat_collector.as_ref() {
              sc.flush();
          }
@@ -655,7 +658,7 @@ index 42a03d6..e82ef5d 100644
          if let Some(s) = self.store.as_ref()
              && let Err(e) = s.flush_user_data()
          {
-@@ -2612,6 +2636,12 @@ impl Coordinator {
+@@ -2612,6 +2639,12 @@ impl Coordinator {
          let stat_collector = store
              .clone()
              .map(|s| StatCollector::new(s, config.stats.speed_factor));
@@ -668,7 +671,7 @@ index 42a03d6..e82ef5d 100644
          // 启动初始状态：remember_last_state=true 时从 state.toml 恢复上次三态，否则用配置默认。
          let d = &config.input.default;
          let (init_chinese, init_full, init_punct) = if d.remember_last_state {
-@@ -2743,6 +2773,7 @@ impl Coordinator {
+@@ -2743,6 +2776,7 @@ impl Coordinator {
              store,
              storage_readonly,
              punct: Mutex::new(punct_conv),
@@ -676,7 +679,7 @@ index 42a03d6..e82ef5d 100644
              capslock_hook: Mutex::new(None),
              capslock_press_tx,
              hook_caps: std::sync::atomic::AtomicBool::new(false),
-@@ -2896,6 +2927,11 @@ impl Coordinator {
+@@ -2896,6 +2930,12 @@ impl Coordinator {
              candidate_layout_sent: Mutex::new(candidate_orientation_init),
              candidate_font_sent: Mutex::new(String::new()),
              stat_collector,
@@ -684,11 +687,28 @@ index 42a03d6..e82ef5d 100644
 +            word_freq_visible: std::sync::atomic::AtomicBool::new(false),
 +            word_freq_confirm: std::sync::atomic::AtomicBool::new(false),
 +            word_freq_offset: std::sync::atomic::AtomicUsize::new(0),
++            sheet_panel: Default::default(),
 +            sheet_order: Default::default(),
              stat_recorded: std::sync::atomic::AtomicBool::new(false),
              commit_code_pending: std::sync::atomic::AtomicBool::new(false),
              commit_code_forced: std::sync::atomic::AtomicBool::new(false),
-@@ -6524,6 +6560,7 @@ impl Coordinator {
+@@ -4747,6 +4787,7 @@ impl Coordinator {
+             .lock()
+             .unwrap_or_else(|e| e.into_inner())
+             .clear();
++        self.push_sheet_panel();
+     }
+ 
+     /// 热重载用户配置：从磁盘重读 Config 并原子替换 bundle，方案相关项变了才重建引擎
+@@ -4796,6 +4837,7 @@ impl Coordinator {
+                 // 注释词库跟随全局配置、不在 schema_dirty 分支内：`[[ui.comment_dicts]]` 的改动不会
+                 // 把 schema 标脏。自身做变更检测，未变即空操作。
+                 self.sync_comment_dicts();
++                self.push_sheet_panel();
+                 // emoji 扩展表同理（按候选文本查表，本就不是方案属性）。自带变更检测。
+                 self.sync_emoji_dict();
+                 // 扩展段跟随全局配置；订阅方自己做变更检测。
+@@ -6524,6 +6566,7 @@ impl Coordinator {
              // 见 `main_freq_code`。
              let freq_code = self.main_freq_code(&state.input_buffer, &cand);
              self.record_selection_cand(&freq_code, &cand);
@@ -696,7 +716,7 @@ index 42a03d6..e82ef5d 100644
              out.push_str(&self.cand_convert_text(state, &cand));
          }
          state.input_buffer.clear();
-@@ -7066,19 +7103,28 @@ impl Coordinator {
+@@ -7066,19 +7109,28 @@ impl Coordinator {
      /// ① 用户 `ui.candidate.index_labels` 显式设了该槽位 → 用之；
      /// ② 否则当前主题 `views.index.labels` 有非空槽位 → 用之；
      /// ③ 否则回退默认 (i+1)，第 10 个写 `0`，与选它的物理键对应。
@@ -727,7 +747,7 @@ index 42a03d6..e82ef5d 100644
      }
  
      /// 展开态带序号的格子（平铺下标区间 `(起点, 个数)`）：从高亮行行首起，按
-@@ -7241,6 +7287,8 @@ impl Coordinator {
+@@ -7241,6 +7293,8 @@ impl Coordinator {
          // 展开态带序号的格子（平铺下标区间）：从高亮行行首起，按 `grid_index_fill` 往下顺延，
          // 与数字键的选择范围 `select_range` 同源。
          let grid_index = self.grid_index_of(state, grid_range);
@@ -736,7 +756,7 @@ index 42a03d6..e82ef5d 100644
          // 候选序号标签：数字透镜录表达式时选词改用字母标签 a/b/c（实例关了字母选词除外），其余正常
          // 序号。自由输入（Free 透镜）下没有键能按序号选，仍照常显示序号：外观一致，且快捷输入历史置
          // 首、候选一多时序号是辨认「第几条」的唯一参照。选词靠空格、方向键与
-@@ -7369,12 +7417,12 @@ impl Coordinator {
+@@ -7369,12 +7423,12 @@ impl Coordinator {
                          // 带序号的格子从高亮行行首起顺延编号；其余格子的序号渲染端画成透明，
                          // 这里照列号给一个，只为占住同样的宽度。
                          if (from..from + count).contains(&i) {
@@ -752,15 +772,16 @@ index 42a03d6..e82ef5d 100644
                      },
                      tooltip,
                      comment,
-@@ -7621,6 +7669,7 @@ impl Coordinator {
+@@ -7621,6 +7675,8 @@ impl Coordinator {
                  doc_fingerprint,
              } => self.show_tooltip_menu(x, y, candidate, hit, doc_fingerprint),
              UiEvent::RequestInputDiagMenu { x, y } => self.show_input_diag_menu(x, y),
 +            UiEvent::WordFreqAction(a) => self.on_word_freq_action(a),
++            UiEvent::SheetPanelAction(a) => self.on_sheet_panel_action(a),
              UiEvent::SystemThemeChanged => self.on_system_theme_changed(),
              UiEvent::CandidateFlipped(v) => self
                  .candidate_flipped
-@@ -8706,6 +8755,11 @@ impl Coordinator {
+@@ -8706,6 +8762,11 @@ impl Coordinator {
                  self.trigger_screenshot();
                  true
              }
@@ -772,7 +793,7 @@ index 42a03d6..e82ef5d 100644
              // macOS 桌面专属：Windows 上该动作由 ctfmon 原生处理，本进程收不到、也不该处理；
              // headless（无 desktop-ui）落 `_` 臂 debug 忽略。
              #[cfg(all(feature = "desktop-ui", target_os = "macos"))]
-@@ -8765,6 +8819,17 @@ impl Coordinator {
+@@ -8765,6 +8826,17 @@ impl Coordinator {
                  action: name.clone(),
              });
          }
@@ -790,7 +811,7 @@ index 42a03d6..e82ef5d 100644
          // macOS：activate_ime 也走本进程的 Carbon 全局热键。它不读 keys.global_hotkeys（那个列表是
          // 「哪些动作要额外提升为全局」），其语义本来只有全局一种；Windows 上由 ctfmon 从注册表接管，
          // macOS 无对应机制，故配了就注册，与 sync_direct_switch_hotkey 的 Windows 分支一致。
-@@ -9483,12 +9548,30 @@ impl Coordinator {
+@@ -9483,12 +9555,30 @@ impl Coordinator {
          self.convert_commit_newline(text)
      }
  
@@ -821,7 +842,7 @@ index 42a03d6..e82ef5d 100644
      ) -> String {
          let cased = |code: String| if upper { code.to_uppercase() } else { code };
          // 快捷加词预览还开着：切中英等于放弃它。不退的话 `hotkey_session` 恒为真，DLL 会把 Ctrl 组合键
-@@ -9616,7 +9699,8 @@ impl Coordinator {
+@@ -9616,7 +9706,8 @@ impl Coordinator {
              return text;
          }
          let has_pending = !state.input_buffer.is_empty() || !state.committed_text.is_empty();
@@ -831,7 +852,7 @@ index 42a03d6..e82ef5d 100644
          let text = if commit {
              // 切到英文且配置上屏：把「已转换前缀 + 剩余原码」一并上屏。
              let prefix = self.take_committed(state);
-@@ -9688,6 +9772,8 @@ impl Coordinator {
+@@ -9688,6 +9779,8 @@ impl Coordinator {
          {
              log.push((source, text.to_string()));
          }
@@ -840,7 +861,7 @@ index 42a03d6..e82ef5d 100644
          let collector = match self.stat_collector.as_ref() {
              Some(c) => c,
              None => return,
-@@ -10618,6 +10704,33 @@ mod exit_flush_tests {
+@@ -10618,6 +10711,33 @@ mod exit_flush_tests {
  #[path = "coordinator_syllable_separator_app_tests.rs"]
  mod syllable_separator_app_tests;
  
@@ -1213,10 +1234,10 @@ index 0000000..777100a
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
 new file mode 100644
-index 0000000..9dde6c9
+index 0000000..0f0105e
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
-@@ -0,0 +1,1758 @@
+@@ -0,0 +1,1760 @@
 +//! 调序写回 Excel 码表 + 词频自动调序（自改版）。
 +//!
 +//! 按键线程只做一件事：把「刚调过 / 刚上屏了哪个词」发给后台线程（一次通道发送）。
@@ -2605,6 +2626,8 @@ index 0000000..9dde6c9
 +                Some(m) => self.handle(&c, m),
 +                None => self.save(),
 +            }
++            // 自改版：面板开着时刷新「未保存个数」等。
++            c.push_sheet_panel();
 +        }
 +    }
 +}
@@ -4023,12 +4046,255 @@ index 0000000..8dc04ad
 +        }
 +    }
 +}
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
+new file mode 100644
+index 0000000..8a87784
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
+@@ -0,0 +1,162 @@
++//! 自改版：「码表工具」面板的数据与动作。窗口在 `wind_ui::sheet_panel_window`。
++//!
++//! 只做界面：开关和动作全部调用原菜单用的函数。面板开着时，配置、未保存个数、
++//! 临时记录一有变化就推一帧（事件驱动，内容没变不推）。
++
++use super::*;
++use std::sync::atomic::Ordering::Relaxed;
++use wind_ui_types::{
++    SheetPanelAction as A, SheetPanelConfirm, SheetPanelTab, SheetPanelView, SheetSortMode,
++};
++
++/// 面板状态。
++#[derive(Default)]
++pub(crate) struct SheetPanel {
++    /// `Some` = 面板开着。
++    open: std::sync::Mutex<Option<Open>>,
++}
++
++#[derive(Default)]
++struct Open {
++    tab: SheetPanelTab,
++    confirm: Option<SheetPanelConfirm>,
++    last: Option<SheetPanelView>,
++}
++
++impl Coordinator {
++    fn sheet_panel_open(&self) -> std::sync::MutexGuard<'_, Option<Open>> {
++        self.sheet_panel
++            .open
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// 菜单「码表工具...」。每次打开都回到第一页。
++    pub(crate) fn open_sheet_panel(&self) {
++        *self.sheet_panel_open() = Some(Open::default());
++        // 启动调序后台线程，让「未保存个数」读到实际值。
++        self.sheet_order_send(sheet_order::Msg::Retry);
++        self.push_sheet_panel();
++    }
++
++    fn build_sheet_panel_view(&self, tab: SheetPanelTab) -> SheetPanelView {
++        use sheet_temp::{HITS_OPTIONS, RESET_MINUTES, clamp_hits};
++        let waiting = self.sheet_order.waiting.load(Relaxed);
++        let has_temp = self.sheet_temp_has_records();
++        let rt = self.rt();
++        let cfg = &rt.config;
++        let keys = &cfg.keys;
++        let mode = if keys.sheet_auto_sort {
++            SheetSortMode::Permanent
++        } else if keys.sheet_temp_sort {
++            SheetSortMode::Temp
++        } else {
++            SheetSortMode::Off
++        };
++        let combo = keys.add_sheet_word.trim();
++        let hotkey = if wind_config::hotkey::parse_hotkey(combo).is_some() {
++            combo.to_ascii_uppercase()
++        } else {
++            String::new()
++        };
++        SheetPanelView {
++            tab,
++            confirm: None,
++            mode,
++            hits_options: HITS_OPTIONS.to_vec(),
++            hits: HITS_OPTIONS
++                .iter()
++                .position(|&n| n == clamp_hits(keys.sheet_temp_hits))
++                .unwrap_or(0),
++            reset_options: RESET_MINUTES.to_vec(),
++            reset: RESET_MINUTES
++                .iter()
++                .position(|&m| m == keys.sheet_temp_minutes)
++                .unwrap_or(usize::MAX),
++            can_end_temp: mode == SheetSortMode::Temp && has_temp,
++            temp_count: keys.sheet_temp_count,
++            waiting,
++            hotkey_on: !hotkey.is_empty() && keys.add_sheet_word_enabled,
++            hotkey,
++            auto_chinese: cfg.input.auto_chinese_after_punct.enabled,
++            quote_by_context: cfg.input.punct.quote_by_context,
++            shift_keep_chinese: keys.shift_keep_chinese,
++        }
++    }
++
++    /// 面板开着且内容有变化就推一帧。
++    pub(crate) fn push_sheet_panel(&self) {
++        let Some(tab) = self.sheet_panel_open().as_ref().map(|o| o.tab) else {
++            return;
++        };
++        let mut view = self.build_sheet_panel_view(tab);
++        let mut guard = self.sheet_panel_open();
++        let Some(open) = guard.as_mut() else {
++            return;
++        };
++        view.confirm = open.confirm;
++        if open.last.as_ref() == Some(&view) {
++            return;
++        }
++        open.last = Some(view.clone());
++        let _ = self.ui_tx.send(UiCommand::ShowSheetPanel(view));
++    }
++
++    /// 面板上的点击 / Esc。
++    pub(crate) fn on_sheet_panel_action(&self, a: A) {
++        {
++            let mut guard = self.sheet_panel_open();
++            let Some(open) = guard.as_mut() else {
++                return;
++            };
++            // 二次确认只认紧接着的那一下。
++            let armed = open.confirm.take();
++            match a {
++                A::Tab(tab) => open.tab = tab,
++                A::Ask(c) => open.confirm = Some(c),
++                A::Confirm(c) if armed != Some(c) => return,
++                _ => {}
++            }
++        }
++        match a {
++            A::Tab(_) | A::Ask(_) | A::CancelConfirm => {}
++            A::Mode(SheetSortMode::Off) => self.set_sheet_sort_off(),
++            A::Mode(SheetSortMode::Permanent) => self.set_sheet_sort_permanent(),
++            A::Mode(SheetSortMode::Temp) => {
++                if !self.sheet_temp_on() {
++                    self.set_sheet_temp_sort(true)
++                }
++            }
++            A::Hits(i) => self.set_sheet_temp_hits_index(i),
++            A::Reset(i) => self.set_sheet_temp_reset(i),
++            A::EndTemp => self.end_sheet_temp(),
++            A::ToggleTempCount => self.toggle_sheet_temp_count(),
++            A::Save => self.sheet_order_send(sheet_order::Msg::WriteBack),
++            A::ViewPending => self.sheet_order_send(sheet_order::Msg::Export),
++            A::Confirm(SheetPanelConfirm::Discard) => {
++                self.sheet_order_send(sheet_order::Msg::Discard)
++            }
++            A::Confirm(SheetPanelConfirm::Restore) => {
++                self.sheet_order_send(sheet_order::Msg::Restore)
++            }
++            A::OpenMainSheet => self.open_main_sheet(),
++            A::OpenPendingWords => self.open_pending_words(),
++            A::OpenSortTool => self.open_sheet_sort_tool(),
++            A::ToggleHotkey => self.toggle_sheet_word_hotkey(),
++            A::ToggleAutoChinese => self.toggle_auto_chinese_after_punct(),
++            A::ToggleQuoteByContext => self.toggle_quote_by_context(),
++            A::ToggleShiftKeep => self.toggle_shift_keep_chinese(),
++            A::OpenWordFreq => self.open_word_freq(),
++            A::Close => {
++                *self.sheet_panel_open() = None;
++                let _ = self.ui_tx.send(UiCommand::HideSheetPanel);
++                return;
++            }
++        }
++        self.push_sheet_panel();
++    }
++}
++
++#[cfg(test)]
++#[path = "sheet_panel_tests.rs"]
++mod tests;
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel_tests.rs
+new file mode 100644
+index 0000000..f228ad9
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel_tests.rs
+@@ -0,0 +1,69 @@
++use super::*;
++use std::sync::mpsc::Receiver;
++
++fn coord(tag: &str) -> (std::sync::Arc<Coordinator>, Receiver<UiCommand>) {
++    let user = std::env::temp_dir().join(format!("wind_panel_{tag}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&user);
++    Coordinator::new_headless_with_ui_at(Config::default(), None, Some(&user))
++}
++
++fn last_view(rx: &Receiver<UiCommand>) -> Option<SheetPanelView> {
++    rx.try_iter()
++        .filter_map(|c| match c {
++            UiCommand::ShowSheetPanel(v) => Some(v),
++            _ => None,
++        })
++        .last()
++}
++
++#[test]
++fn closed_panel_pushes_nothing() {
++    let (c, rx) = coord("closed");
++    c.push_sheet_panel();
++    c.on_sheet_panel_action(A::Tab(SheetPanelTab::Other));
++    assert!(last_view(&rx).is_none());
++}
++
++#[test]
++fn opens_on_first_tab_and_switches() {
++    let (c, rx) = coord("opens");
++    c.open_sheet_panel();
++    assert_eq!(last_view(&rx).unwrap().tab, SheetPanelTab::Sort);
++    c.on_sheet_panel_action(A::Tab(SheetPanelTab::Other));
++    assert_eq!(last_view(&rx).unwrap().tab, SheetPanelTab::Other);
++}
++
++#[test]
++fn settings_changed_elsewhere_are_pushed_once() {
++    let (c, rx) = coord("settings");
++    c.open_sheet_panel();
++    last_view(&rx);
++    c.refresh_config_in_memory(|cfg| cfg.keys.shift_keep_chinese = true);
++    assert!(last_view(&rx).unwrap().shift_keep_chinese);
++    c.refresh_config_in_memory(|_| {});
++    assert!(last_view(&rx).is_none(), "内容没变不重推");
++}
++
++#[test]
++fn any_other_click_cancels_the_confirmation() {
++    let (c, rx) = coord("other");
++    c.open_sheet_panel();
++    c.on_sheet_panel_action(A::Ask(SheetPanelConfirm::Restore));
++    assert_eq!(
++        last_view(&rx).unwrap().confirm,
++        Some(SheetPanelConfirm::Restore)
++    );
++    c.on_sheet_panel_action(A::CancelConfirm);
++    assert_eq!(last_view(&rx).unwrap().confirm, None);
++}
++
++#[test]
++fn close_hides_the_window() {
++    let (c, rx) = coord("close");
++    c.open_sheet_panel();
++    c.on_sheet_panel_action(A::Close);
++    assert!(
++        rx.try_iter()
++            .any(|m| matches!(m, UiCommand::HideSheetPanel))
++    );
++}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
 new file mode 100644
-index 0000000..0d650a6
+index 0000000..e352b8b
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,349 @@
 +//! 临时调序（自改版）：只在内存里记本时段的使用，出候选时叠加。
 +//!
 +//! - 同一编码下同一个词用满设定次数（`keys.sheet_temp_hits`，默认 1）就提到前面，最近用的在最前。
@@ -4190,6 +4456,7 @@ index 0000000..0d650a6
 +        let minutes = self.rt().config.keys.sheet_temp_minutes;
 +        self.temp_order()
 +            .note((schema, code), word, Local::now(), minutes);
++        self.push_sheet_panel();
 +    }
 +
 +    /// 出候选时叠加本时段的次序。先判断是否该清零。
@@ -4251,6 +4518,7 @@ index 0000000..0d650a6
 +    /// 菜单「结束本次临时调序」。
 +    pub(crate) fn end_sheet_temp(&self) {
 +        self.temp_order().clear();
++        self.push_sheet_panel();
 +        self.toast_sheet_word("已结束本次临时调序", ToastKind::Success);
 +    }
 +
@@ -6240,120 +6508,13 @@ index bc2ee96..9f1a5ad 100644
      }
  
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..e4fb684 100644
+index 4687140..b6e2d45 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-@@ -165,6 +165,163 @@ impl Drop for ProbeGate {
+@@ -165,6 +165,56 @@ impl Drop for ProbeGate {
  }
  
  impl Coordinator {
-+    /// 自改版：「码表工具」子菜单（不常用的码表相关项都收在这里）。
-+    fn build_sheet_tools_menu(&self) -> Vec<wind_ui_types::MenuItemSpec> {
-+        use crate::coordinator::sheet_temp::{HITS_OPTIONS, clamp_hits};
-+        use wind_ui_types::MenuItemSpec as M;
-+        let cmd = MenuKind::Command;
-+        let waiting = self
-+            .sheet_order
-+            .waiting
-+            .load(std::sync::atomic::Ordering::Relaxed);
-+        let (hits, hotkey_label, hotkey_bound, hotkey_on) = {
-+            let keys = &self.rt().config.keys;
-+            let combo = keys.add_sheet_word.trim();
-+            let bound = wind_config::hotkey::parse_hotkey(combo).is_some();
-+            let label = if bound {
-+                format!("快捷加词热键 ({})", combo.to_ascii_uppercase())
-+            } else {
-+                "快捷加词热键 (未设置)".to_string()
-+            };
-+            (
-+                clamp_hits(keys.sheet_temp_hits),
-+                label,
-+                bound,
-+                bound && keys.add_sheet_word_enabled,
-+            )
-+        };
-+        let (temp_count, auto_chinese, quote_ctx, shift_keep) = {
-+            let rt = self.rt();
-+            (
-+                rt.config.keys.sheet_temp_count,
-+                rt.config.input.auto_chinese_after_punct.enabled,
-+                rt.config.input.punct.quote_by_context,
-+                rt.config.keys.shift_keep_chinese,
-+            )
-+        };
-+        let hit_items = (0u8..)
-+            .zip(HITS_OPTIONS)
-+            .map(|(i, n)| {
-+                let label = if n == 1 {
-+                    "1 次（选一次就提前）".to_string()
-+                } else {
-+                    format!("{n} 次")
-+                };
-+                M::leaf(label, cmd(MenuCmd::SheetTempHits(i)), true, n == hits)
-+            })
-+            .collect();
-+        vec![
-+            M::label("调序"),
-+            M::submenu("临时调序次数", hit_items),
-+            M::leaf(
-+                "临时调序时累计永久次数",
-+                cmd(MenuCmd::ToggleSheetTempCount),
-+                true,
-+                temp_count,
-+            ),
-+            M::leaf(
-+                "查看未保存的调序",
-+                cmd(MenuCmd::ExportSheetPending),
-+                waiting > 0,
-+                false,
-+            ),
-+            M::leaf(
-+                "放弃未保存的调序",
-+                cmd(MenuCmd::DiscardSheetPending),
-+                waiting > 0,
-+                false,
-+            ),
-+            M::leaf(
-+                "恢复开启前顺序",
-+                cmd(MenuCmd::RestoreSheetOrder),
-+                true,
-+                false,
-+            ),
-+            M::separator(),
-+            M::label("码表"),
-+            M::leaf("打开主码表", cmd(MenuCmd::OpenMainSheet), true, false),
-+            M::leaf("打开待加词", cmd(MenuCmd::OpenPendingWords), true, false),
-+            M::leaf("黄行调序工具", cmd(MenuCmd::OpenSheetSortTool), true, false),
-+            M::separator(),
-+            M::label("其他"),
-+            M::leaf(
-+                hotkey_label,
-+                cmd(MenuCmd::ToggleSheetWordHotkey),
-+                hotkey_bound,
-+                hotkey_on,
-+            ),
-+            M::leaf(
-+                "英文标点后切回中文",
-+                cmd(MenuCmd::ToggleAutoChineseAfterPunct),
-+                true,
-+                auto_chinese,
-+            ),
-+            M::leaf(
-+                "引号按前文判断左右",
-+                cmd(MenuCmd::ToggleQuoteByContext),
-+                true,
-+                quote_ctx,
-+            ),
-+            M::leaf(
-+                "Shift 上屏编码后保持中文",
-+                cmd(MenuCmd::ToggleShiftKeepChinese),
-+                true,
-+                shift_keep,
-+            ),
-+            M::leaf("词频排行", cmd(MenuCmd::OpenWordFreq), true, false),
-+        ]
-+    }
-+
 +    /// 自改版：「自动调序」子菜单。
 +    fn build_sheet_sort_menu(&self) -> Vec<wind_ui_types::MenuItemSpec> {
 +        use crate::coordinator::sheet_temp::RESET_MINUTES;
@@ -6407,11 +6568,12 @@ index 4687140..e4fb684 100644
      /// 候选窗空白处被双击（`UiEvent::CandidateDoubleClick`）：开关打开时截候选窗到剪贴板。
      ///
      /// 与右键菜单「截图到剪贴板」走同一条 UI 命令，Toast 与失败文案也就同一套。
-@@ -252,6 +409,42 @@ impl Coordinator {
+@@ -252,6 +302,43 @@ impl Coordinator {
              }
              MenuCmd::RestartService => self.restart_service(),
              MenuCmd::SyncNow => self.sync_now(),
 +            MenuCmd::OpenWordFreq => self.open_word_freq(),
++            MenuCmd::OpenSheetPanel => self.open_sheet_panel(),
 +            MenuCmd::QuickAddWord => self.open_sheet_word_window(),
 +            MenuCmd::OpenPendingWords => self.open_pending_words(),
 +            MenuCmd::ToggleSheetWordHotkey => self.toggle_sheet_word_hotkey(),
@@ -6450,7 +6612,7 @@ index 4687140..e4fb684 100644
              MenuCmd::OpenSettings => self.open_settings(None),
              MenuCmd::OpenDictionary => self.open_dictionary(),
              MenuCmd::OpenAbout => self.open_settings(Some("about")),
-@@ -1955,7 +2148,18 @@ impl Coordinator {
+@@ -1955,7 +2042,18 @@ impl Coordinator {
                  self.soft_keyboard_menu_item(),
              ]);
          }
@@ -6470,7 +6632,7 @@ index 4687140..e4fb684 100644
          // 立即同步单独一组，放在重载配置 / 重启服务之上
          if self.sync_enabled() {
              items.push(M::leaf(
-@@ -1973,6 +2177,22 @@ impl Coordinator {
+@@ -1973,6 +2071,22 @@ impl Coordinator {
              M::submenu("应用独立配置", per_app_children),
              M::submenu("高级", advanced_children),
              M::separator(),
@@ -6489,11 +6651,11 @@ index 4687140..e4fb684 100644
 +                )
 +            },
 +            M::leaf("撤销上次删除", cmd(MenuCmd::UndoSheetDelete), true, false),
-+            M::submenu("码表工具", self.build_sheet_tools_menu()),
++            M::leaf("码表工具...", cmd(MenuCmd::OpenSheetPanel), true, false),
              M::leaf("词库管理...", cmd(MenuCmd::OpenDictionary), true, false),
              M::leaf("设置...", cmd(MenuCmd::OpenSettings), true, false),
              M::separator(),
-@@ -2312,6 +2532,8 @@ impl Coordinator {
+@@ -2312,6 +2426,8 @@ impl Coordinator {
              Some(t) => self.delete_blocks_word(&sc.schema, t),
              None => wind_store::shadow::is_blockable_word(cand.freq_text()),
          });
@@ -6502,7 +6664,7 @@ index 4687140..e4fb684 100644
          drop(state);
  
          let op = |o: CandidateOp| MenuKind::Op(o);
-@@ -2394,13 +2616,25 @@ impl Coordinator {
+@@ -2394,13 +2510,25 @@ impl Coordinator {
                  None => (candidate_delete_menu(&cand, blocks_word).0, false),
              };
              let has_rule = has_rule && !emoji;
@@ -11204,10 +11366,10 @@ index 6ec74c1..7d065ea 100644
      fn static_chinese(c: char) -> Option<String> {
          match c {
 diff --git a/wind_input/crates/wind-ui-types/src/command.rs b/wind_input/crates/wind-ui-types/src/command.rs
-index 9b9ff82..3018e18 100644
+index 9b9ff82..0855189 100644
 --- a/wind_input/crates/wind-ui-types/src/command.rs
 +++ b/wind_input/crates/wind-ui-types/src/command.rs
-@@ -97,6 +97,10 @@ pub enum UiCommand {
+@@ -97,6 +97,13 @@ pub enum UiCommand {
      /// 走 UI 线程而非协调器直接写剪贴板：文本以实际渲染的行为准（含分区隐藏结果），
      /// 那份只有 UI 侧有。
      CopyInputDiagText,
@@ -11215,27 +11377,38 @@ index 9b9ff82..3018e18 100644
 +    ShowWordFreq(crate::word_freq::WordFreqView),
 +    /// 隐藏词频排行窗口。
 +    HideWordFreq,
++    /// 自改版：「码表工具」面板显示 / 刷新一帧。
++    ShowSheetPanel(crate::sheet_panel::SheetPanelView),
++    HideSheetPanel,
      /// 更新常驻工具栏状态（中英/方案/标点/全半角）
      UpdateToolbar(ToolbarState),
      /// 隐藏工具栏
 diff --git a/wind_input/crates/wind-ui-types/src/event.rs b/wind_input/crates/wind-ui-types/src/event.rs
-index 63edefc..c23e31a 100644
+index 63edefc..f173b09 100644
 --- a/wind_input/crates/wind-ui-types/src/event.rs
 +++ b/wind_input/crates/wind-ui-types/src/event.rs
-@@ -91,6 +91,8 @@ pub enum UiEvent {
+@@ -91,6 +91,10 @@ pub enum UiEvent {
      },
      /// 输入诊断 HUD 上右键：请求其上下文菜单（复制 / 显示分类 / 停止刷新 / 置顶）。
      RequestInputDiagMenu { x: i32, y: i32 },
 +    /// 词频排行窗口上的点击 / 滚轮（见 [`crate::WordFreqAction`]）。
 +    WordFreqAction(crate::word_freq::WordFreqAction),
++    /// 「码表工具」面板上的点击 / Esc。
++    SheetPanelAction(crate::sheet_panel::SheetPanelAction),
      /// 系统「浅色/深色模式」已切换（Win32 `WM_SETTINGCHANGE`/`ImmersiveColorSet`）。
      /// 协调器仅在 `ui.theme.style = "system"` 时据此重解析主题，其余明暗为用户显式指定。
      SystemThemeChanged,
 diff --git a/wind_input/crates/wind-ui-types/src/lib.rs b/wind_input/crates/wind-ui-types/src/lib.rs
-index b43bad3..ae546ad 100644
+index b43bad3..69ca966 100644
 --- a/wind_input/crates/wind-ui-types/src/lib.rs
 +++ b/wind_input/crates/wind-ui-types/src/lib.rs
-@@ -24,6 +24,7 @@ pub mod status_tip;
+@@ -19,11 +19,13 @@ pub mod diag;
+ pub mod event;
+ pub mod menu;
+ pub mod preview;
++pub mod sheet_panel;
+ pub mod softkeyboard;
+ pub mod status_tip;
  pub mod styled;
  pub mod toast;
  pub mod toolbar;
@@ -11243,21 +11416,29 @@ index b43bad3..ae546ad 100644
  
  pub use candidate::*;
  pub use command::*;
-@@ -36,3 +37,4 @@ pub use status_tip::*;
+@@ -31,8 +33,10 @@ pub use diag::*;
+ pub use event::*;
+ pub use menu::*;
+ pub use preview::*;
++pub use sheet_panel::*;
+ pub use softkeyboard::*;
+ pub use status_tip::*;
  pub use styled::*;
  pub use toast::*;
  pub use toolbar::*;
 +pub use word_freq::*;
 diff --git a/wind_input/crates/wind-ui-types/src/menu.rs b/wind_input/crates/wind-ui-types/src/menu.rs
-index 520b42c..9e5dfc8 100644
+index 520b42c..5b6565c 100644
 --- a/wind_input/crates/wind-ui-types/src/menu.rs
 +++ b/wind_input/crates/wind-ui-types/src/menu.rs
-@@ -109,6 +109,50 @@ pub enum MenuCmd {
+@@ -109,6 +109,52 @@ pub enum MenuCmd {
      RestartService,
      /// 立即同步数据（仅数据同步启用时出现在菜单里）
      SyncNow,
 +    /// 打开词频排行窗口（自改版，托盘 / 主菜单入口）
 +    OpenWordFreq,
++    /// 自改版：打开「码表工具」面板。
++    OpenSheetPanel,
 +    /// 快捷加词（自改版）：弹出编辑框，一次可加多个词到 Excel 码表的待加词文件。
 +    QuickAddWord,
 +    /// 打开待加词（自改版）：用记事本打开「待加词.txt」。
@@ -11303,11 +11484,12 @@ index 520b42c..9e5dfc8 100644
      /// 打开用户数据目录（配置/词库等用户数据所在目录）
      OpenConfigDir,
      /// 打开应用程序目录（exe 所在目录，高级菜单）
-@@ -307,6 +351,28 @@ impl MenuKind {
+@@ -307,6 +353,29 @@ impl MenuKind {
                  MenuCmd::TooltipCopyLine => 135,
                  MenuCmd::TooltipCommitLine => 136,
                  MenuCmd::SyncNow => 137,
 +                MenuCmd::OpenWordFreq => 138,
++                MenuCmd::OpenSheetPanel => 168,
 +                MenuCmd::QuickAddWord => 139,
 +                MenuCmd::OpenPendingWords => 140,
 +                MenuCmd::ToggleSheetWordHotkey => 141,
@@ -11332,11 +11514,12 @@ index 520b42c..9e5dfc8 100644
                  MenuCmd::IconBadgeStyle(i) => 10000 + i as i32,
                  MenuCmd::SoftKeyboardPage(i) => 11000 + i as i32,
                  MenuCmd::InputDiagToggleSection(i) => 8000 + i as i32,
-@@ -383,6 +449,28 @@ impl MenuKind {
+@@ -383,6 +452,29 @@ impl MenuKind {
              135 => MenuCmd::TooltipCopyLine,
              136 => MenuCmd::TooltipCommitLine,
              137 => MenuCmd::SyncNow,
 +            138 => MenuCmd::OpenWordFreq,
++            168 => MenuCmd::OpenSheetPanel,
 +            139 => MenuCmd::QuickAddWord,
 +            140 => MenuCmd::OpenPendingWords,
 +            141 => MenuCmd::ToggleSheetWordHotkey,
@@ -11361,6 +11544,93 @@ index 520b42c..9e5dfc8 100644
              10000..=10099 => MenuCmd::IconBadgeStyle((id - 10000) as u8),
              11000..=11999 => MenuCmd::SoftKeyboardPage((id - 11000) as usize),
              8000..=8999 => MenuCmd::InputDiagToggleSection((id - 8000) as u8),
+diff --git a/wind_input/crates/wind-ui-types/src/sheet_panel.rs b/wind_input/crates/wind-ui-types/src/sheet_panel.rs
+new file mode 100644
+index 0000000..346fd6e
+--- /dev/null
++++ b/wind_input/crates/wind-ui-types/src/sheet_panel.rs
+@@ -0,0 +1,81 @@
++//! 自改版：「码表工具」面板的视图数据与动作（窗口在 wind-ui 的 `sheet_panel_window`）。
++//!
++//! 同词频排行窗：窗口不存状态，协调器每次整份推 [`SheetPanelView`]，点击只回报动作。
++
++/// 左侧分类。
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum SheetPanelTab {
++    #[default]
++    Sort,
++    Table,
++    Other,
++}
++
++/// 自动调序模式。
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum SheetSortMode {
++    #[default]
++    Off,
++    Permanent,
++    Temp,
++}
++
++/// 需要点两次才执行的动作。
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SheetPanelConfirm {
++    Discard,
++    Restore,
++}
++
++/// 一帧面板内容。
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct SheetPanelView {
++    pub tab: SheetPanelTab,
++    pub confirm: Option<SheetPanelConfirm>,
++    pub mode: SheetSortMode,
++    /// 临时调序次数的可选值与当前下标。
++    pub hits_options: Vec<u32>,
++    pub hits: usize,
++    /// 清零时间的可选值（分钟，0 = 当天）与当前下标。
++    pub reset_options: Vec<u32>,
++    pub reset: usize,
++    /// 「结束本次临时调序」是否可点。
++    pub can_end_temp: bool,
++    pub temp_count: bool,
++    /// 未保存的调序个数。
++    pub waiting: usize,
++    /// 快捷加词热键（大写显示）；空 = 未设置。
++    pub hotkey: String,
++    pub hotkey_on: bool,
++    pub auto_chinese: bool,
++    pub quote_by_context: bool,
++    pub shift_keep_chinese: bool,
++}
++
++/// 面板上的用户动作（UI → 协调器）。下标对应视图里的可选值。
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SheetPanelAction {
++    Tab(SheetPanelTab),
++    Mode(SheetSortMode),
++    Hits(u8),
++    Reset(u8),
++    EndTemp,
++    ToggleTempCount,
++    Save,
++    ViewPending,
++    /// 第一次点：进入确认态。
++    Ask(SheetPanelConfirm),
++    /// 第二次点：执行。
++    Confirm(SheetPanelConfirm),
++    /// 点了别处 / 面板失去焦点。
++    CancelConfirm,
++    OpenMainSheet,
++    OpenPendingWords,
++    OpenSortTool,
++    ToggleHotkey,
++    ToggleAutoChinese,
++    ToggleQuoteByContext,
++    ToggleShiftKeep,
++    OpenWordFreq,
++    Close,
++}
 diff --git a/wind_input/crates/wind-ui-types/src/word_freq.rs b/wind_input/crates/wind-ui-types/src/word_freq.rs
 new file mode 100644
 index 0000000..c631a94
@@ -11462,10 +11732,15 @@ index 15290c9..c106900 100644
      {
          use windows::Win32::UI::WindowsAndMessaging::{
 diff --git a/wind_input/crates/wind-ui/src/lib.rs b/wind_input/crates/wind-ui/src/lib.rs
-index b523ce0..3d76a64 100644
+index b523ce0..71de74b 100644
 --- a/wind_input/crates/wind-ui/src/lib.rs
 +++ b/wind_input/crates/wind-ui/src/lib.rs
-@@ -60,6 +60,7 @@ pub mod soft_keyboard;
+@@ -56,10 +56,12 @@ mod menu_host;
+ mod overlay_host;
+ pub mod popup_menu;
+ pub mod screenshot;
++pub mod sheet_panel_window;
+ pub mod soft_keyboard;
  /// macOS 软键盘面板的主线程宿主（AppKit 只能在主线程碰，forwarder 是工作线程）。
  #[cfg(target_os = "macos")]
  pub mod softkeyboard_host_macos;
@@ -11474,19 +11749,20 @@ index b523ce0..3d76a64 100644
  // 渲染的平台无关部分已迁入 wind-scene，原路径再导出（`view` 另有本 crate 的 mpsc 辅助，见该模块）。
  pub use wind_scene::{image_cache, skin, skin_anim, theme_assets};
 diff --git a/wind_input/crates/wind-ui/src/manager.rs b/wind_input/crates/wind-ui/src/manager.rs
-index c397d5c..054e119 100644
+index c397d5c..e6fe519 100644
 --- a/wind_input/crates/wind-ui/src/manager.rs
 +++ b/wind_input/crates/wind-ui/src/manager.rs
-@@ -131,6 +131,8 @@ impl UiManager {
+@@ -131,6 +131,9 @@ impl UiManager {
  
          // 输入诊断 HUD（惰性创建：首次 ShowInputDiag 时构造，best-effort）
          let mut input_diag_hud: Option<crate::input_diag_hud::InputDiagHud> = None;
 +        // 词频排行窗口（惰性创建：首次 ShowWordFreq 时构造，best-effort）。
 +        let mut word_freq_window: Option<crate::word_freq_window::WordFreqWindow> = None;
++        let mut sheet_panel_window: Option<crate::sheet_panel_window::SheetPanelWindow> = None;
          // 定位调试浮窗（惰性创建，同上）。仅 Windows：组合矩形出自 TSF。
          #[cfg(windows)]
          let mut caret_overlay: Option<crate::caret_overlay::CaretOverlay> = None;
-@@ -830,6 +832,22 @@ impl UiManager {
+@@ -830,6 +833,39 @@ impl UiManager {
                              h.hide();
                          }
                      }
@@ -11506,14 +11782,31 @@ index c397d5c..054e119 100644
 +                            w.hide();
 +                        }
 +                    }
++                    UiCommand::ShowSheetPanel(v) => {
++                        if sheet_panel_window.is_none() {
++                            match crate::sheet_panel_window::SheetPanelWindow::new(event_tx.clone())
++                            {
++                                Ok(w) => sheet_panel_window = Some(w),
++                                Err(e) => error!("Failed to create sheet panel window: {}", e),
++                            }
++                        }
++                        if let Some(w) = sheet_panel_window.as_mut() {
++                            w.show_or_update(&v);
++                        }
++                    }
++                    UiCommand::HideSheetPanel => {
++                        if let Some(w) = sheet_panel_window.as_mut() {
++                            w.hide();
++                        }
++                    }
                      UiCommand::CopyInputDiagText => {
                          if let Some(h) = input_diag_hud.as_ref() {
                              h.copy_text();
 diff --git a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-index a9fd82b..6cdfcad 100644
+index a9fd82b..29f109f 100644
 --- a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
 +++ b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-@@ -16,6 +16,30 @@ fn menu_cmd_id_roundtrip() {
+@@ -16,6 +16,31 @@ fn menu_cmd_id_roundtrip() {
          MenuCmd::ReloadConfig,
          MenuCmd::RestartService,
          MenuCmd::SyncNow,
@@ -11536,6 +11829,7 @@ index a9fd82b..6cdfcad 100644
 +        MenuCmd::ToggleAutoChineseAfterPunct,
 +        MenuCmd::ToggleQuoteByContext,
 +        MenuCmd::ToggleShiftKeepChinese,
++        MenuCmd::OpenSheetPanel,
 +        MenuCmd::RestoreSheetOrder,
 +        MenuCmd::UndoSheetDelete,
 +        MenuCmd::WriteSheetOrder,
@@ -11544,6 +11838,693 @@ index a9fd82b..6cdfcad 100644
          MenuCmd::OpenConfigDir,
          MenuCmd::OpenAppDir,
          MenuCmd::OpenLogDir,
+diff --git a/wind_input/crates/wind-ui/src/sheet_panel_window.rs b/wind_input/crates/wind-ui/src/sheet_panel_window.rs
+new file mode 100644
+index 0000000..c7a3f03
+--- /dev/null
++++ b/wind_input/crates/wind-ui/src/sheet_panel_window.rs
+@@ -0,0 +1,603 @@
++//! 自改版：「码表工具」面板（左侧分类、右侧内容），框架同 [`crate::word_freq_window`]。
++//!
++//! 版面由纯函数 [`layout`] 生成一份控件清单，画图和点击命中都用它，可单测。
++//! 与词频窗不同：本窗口打开时拿焦点（为了 Esc 关闭）。
++
++use crate::text::dwrite::{TextRenderer, TextStyle};
++use crate::window::LayeredWindow;
++use wind_ui_types::{
++    SheetPanelAction as A, SheetPanelConfirm as C, SheetPanelTab as T, SheetPanelView,
++    SheetSortMode as M,
++};
++
++/// 窗口尺寸与分区（逻辑像素）。
++pub const WIN_W: f32 = 560.0;
++pub const WIN_H: f32 = 420.0;
++pub const TITLE_H: f32 = 36.0;
++const SIDE_W: f32 = 120.0;
++const LEFT: f32 = SIDE_W + 20.0;
++const RIGHT: f32 = WIN_W - 20.0;
++const BTN_H: f32 = 28.0;
++
++const BG: [u8; 4] = [255, 255, 255, 255];
++const BORDER: [u8; 4] = [210, 214, 220, 255];
++const SIDE_BG: [u8; 4] = [244, 245, 247, 255];
++const SEL_BG: [u8; 4] = [226, 235, 253, 255];
++const FG: [u8; 4] = [34, 34, 34, 255];
++const MUTED: [u8; 4] = [136, 143, 152, 255];
++const DISABLED: [u8; 4] = [180, 185, 192, 255];
++const BLUE: [u8; 4] = [47, 111, 237, 255];
++const OFF: [u8; 4] = [190, 194, 200, 255];
++const RED: [u8; 4] = [217, 80, 90, 255];
++const BTN_BG: [u8; 4] = [238, 240, 243, 255];
++const WHITE: [u8; 4] = [255, 255, 255, 255];
++
++/// 控件种类。
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Kind {
++    /// 纯文字（`on` = 灰色说明）。
++    Label,
++    Tab,
++    Radio,
++    Switch,
++    /// 按钮（`on` = 红色确认态）。
++    Button,
++    Close,
++}
++
++/// 一个控件。`action` 为 `None` = 不可点（说明文字或灰掉的按钮）。
++#[derive(Debug, Clone, PartialEq)]
++pub struct Item {
++    pub kind: Kind,
++    pub x: f32,
++    pub y: f32,
++    pub w: f32,
++    pub h: f32,
++    pub text: String,
++    pub on: bool,
++    pub action: Option<A>,
++}
++
++#[allow(clippy::too_many_arguments)]
++fn item(
++    kind: Kind,
++    x: f32,
++    y: f32,
++    w: f32,
++    h: f32,
++    text: impl Into<String>,
++    on: bool,
++    action: Option<A>,
++) -> Item {
++    Item {
++        kind,
++        x,
++        y,
++        w,
++        h,
++        text: text.into(),
++        on,
++        action,
++    }
++}
++
++/// 一行：左侧标题。
++fn label(out: &mut Vec<Item>, y: f32, text: impl Into<String>, muted: bool) {
++    out.push(item(Kind::Label, LEFT, y, 130.0, BTN_H, text, muted, None));
++}
++
++/// 一行开关：左文字、右拨动开关，整行可点。
++fn switch(out: &mut Vec<Item>, y: f32, text: impl Into<String>, on: bool, action: Option<A>) {
++    out.push(item(
++        Kind::Switch,
++        LEFT,
++        y,
++        RIGHT - LEFT,
++        BTN_H,
++        text,
++        on,
++        action,
++    ));
++}
++
++/// 生成当前这一帧的控件清单。
++pub fn layout(v: &SheetPanelView) -> Vec<Item> {
++    let mut out = vec![item(
++        Kind::Close,
++        WIN_W - 36.0,
++        4.0,
++        28.0,
++        28.0,
++        "×",
++        false,
++        Some(A::Close),
++    )];
++    for (i, (tab, name)) in [(T::Sort, "调序"), (T::Table, "码表"), (T::Other, "其他")]
++        .into_iter()
++        .enumerate()
++    {
++        let y = TITLE_H + 10.0 + i as f32 * 38.0;
++        out.push(item(
++            Kind::Tab,
++            8.0,
++            y,
++            SIDE_W - 16.0,
++            32.0,
++            name,
++            v.tab == tab,
++            Some(A::Tab(tab)),
++        ));
++    }
++    let y0 = TITLE_H + 14.0;
++    match v.tab {
++        T::Sort => sort_page(v, y0, &mut out),
++        T::Table => {
++            let buttons = [
++                ("打开主码表", A::OpenMainSheet),
++                ("打开待加词", A::OpenPendingWords),
++                ("黄行调序工具", A::OpenSortTool),
++            ];
++            for (i, (name, a)) in buttons.into_iter().enumerate() {
++                let y = y0 + i as f32 * 42.0;
++                out.push(item(
++                    Kind::Button,
++                    LEFT,
++                    y,
++                    180.0,
++                    BTN_H,
++                    name,
++                    false,
++                    Some(a),
++                ));
++            }
++        }
++        T::Other => {
++            let bound = !v.hotkey.is_empty();
++            let hotkey = if bound {
++                format!("快捷加词热键（{}）", v.hotkey)
++            } else {
++                "快捷加词热键（未设置）".to_string()
++            };
++            switch(
++                &mut out,
++                y0,
++                hotkey,
++                v.hotkey_on,
++                bound.then_some(A::ToggleHotkey),
++            );
++            let switches = [
++                ("英文标点后切回中文", v.auto_chinese, A::ToggleAutoChinese),
++                (
++                    "引号按前文判断左右",
++                    v.quote_by_context,
++                    A::ToggleQuoteByContext,
++                ),
++                (
++                    "Shift 上屏编码后保持中文",
++                    v.shift_keep_chinese,
++                    A::ToggleShiftKeep,
++                ),
++            ];
++            for (i, (name, on, a)) in switches.into_iter().enumerate() {
++                switch(&mut out, y0 + (i + 1) as f32 * 40.0, name, on, Some(a));
++            }
++            label(&mut out, y0 + 170.0, "词频排行", false);
++            out.push(item(
++                Kind::Button,
++                RIGHT - 80.0,
++                y0 + 170.0,
++                80.0,
++                BTN_H,
++                "打开",
++                false,
++                Some(A::OpenWordFreq),
++            ));
++        }
++    }
++    out
++}
++
++fn sort_page(v: &SheetPanelView, y0: f32, out: &mut Vec<Item>) {
++    const X: f32 = LEFT + 130.0;
++    // 自动调序
++    label(out, y0, "自动调序", false);
++    let modes = [(M::Off, "关闭"), (M::Permanent, "永久"), (M::Temp, "临时")];
++    for (i, (m, name)) in modes.into_iter().enumerate() {
++        let x = X + i as f32 * 80.0;
++        out.push(item(
++            Kind::Radio,
++            x,
++            y0,
++            76.0,
++            BTN_H,
++            name,
++            v.mode == m,
++            Some(A::Mode(m)),
++        ));
++    }
++    // 临时调序次数
++    label(out, y0 + 36.0, "临时调序次数", false);
++    for (i, n) in v.hits_options.iter().enumerate() {
++        out.push(item(
++            Kind::Radio,
++            X + i as f32 * 62.0,
++            y0 + 36.0,
++            58.0,
++            BTN_H,
++            format!("{n} 次"),
++            v.hits == i,
++            Some(A::Hits(i as u8)),
++        ));
++    }
++    // 清零时间：一行三个
++    label(out, y0 + 72.0, "清零时间", false);
++    for (i, m) in v.reset_options.iter().enumerate() {
++        let name = if *m == 0 {
++            "当天".to_string()
++        } else {
++            format!("停打{m}分钟")
++        };
++        out.push(item(
++            Kind::Radio,
++            X + (i % 3) as f32 * 92.0,
++            y0 + 72.0 + (i / 3) as f32 * 30.0,
++            90.0,
++            BTN_H,
++            name,
++            v.reset == i,
++            Some(A::Reset(i as u8)),
++        ));
++    }
++    out.push(item(
++        Kind::Button,
++        LEFT,
++        y0 + 138.0,
++        180.0,
++        BTN_H,
++        "结束本次临时调序",
++        false,
++        v.can_end_temp.then_some(A::EndTemp),
++    ));
++    switch(
++        out,
++        y0 + 176.0,
++        "临时调序时累计永久次数",
++        v.temp_count,
++        Some(A::ToggleTempCount),
++    );
++    // 未保存的调序
++    label(
++        out,
++        y0 + 220.0,
++        format!("未保存的调序：{} 个", v.waiting),
++        false,
++    );
++    let any = v.waiting > 0;
++    let two_click = |c: C, idle: &str, ask: &str| {
++        if v.confirm == Some(c) {
++            (ask.to_string(), true, A::Confirm(c))
++        } else {
++            (idle.to_string(), false, A::Ask(c))
++        }
++    };
++    let (discard, discard_red, discard_act) = two_click(C::Discard, "放弃", "确认放弃？");
++    let row = [
++        (LEFT, 96.0, "保存到码表".to_string(), false, A::Save),
++        (
++            LEFT + 104.0,
++            72.0,
++            "查看".to_string(),
++            false,
++            A::ViewPending,
++        ),
++        (LEFT + 184.0, 96.0, discard, discard_red, discard_act),
++    ];
++    for (x, w, name, red, a) in row {
++        out.push(item(
++            Kind::Button,
++            x,
++            y0 + 250.0,
++            w,
++            BTN_H,
++            name,
++            red && any,
++            any.then_some(a),
++        ));
++    }
++    let (restore, red, act) = two_click(C::Restore, "恢复开启前顺序", "确认恢复？");
++    out.push(item(
++        Kind::Button,
++        LEFT,
++        y0 + 296.0,
++        180.0,
++        BTN_H,
++        restore,
++        red,
++        Some(act),
++    ));
++}
++
++/// 点击落点。
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Hit {
++    Action(A),
++    /// 标题栏空白：拖动。
++    Drag,
++}
++
++/// 命中测试（逻辑像素）。
++pub fn hit_test(items: &[Item], x: f32, y: f32) -> Option<Hit> {
++    let found = items.iter().find(|i| {
++        i.action.is_some() && (i.x..i.x + i.w).contains(&x) && (i.y..i.y + i.h).contains(&y)
++    });
++    if let Some(a) = found.and_then(|i| i.action) {
++        return Some(Hit::Action(a));
++    }
++    ((0.0..TITLE_H).contains(&y) && (0.0..WIN_W).contains(&x)).then_some(Hit::Drag)
++}
++
++struct State {
++    hwnd: crate::sys::HWND,
++    scale: f32,
++    items: Vec<Item>,
++    confirming: bool,
++    dragging: bool,
++    grab_dx: i32,
++    grab_dy: i32,
++    events: std::sync::mpsc::Sender<crate::manager::UiEvent>,
++}
++
++impl State {
++    fn send(&self, a: A) {
++        let _ = self
++            .events
++            .send(crate::manager::UiEvent::SheetPanelAction(a));
++    }
++}
++
++impl crate::window::WindowMouse for State {
++    fn on_message(
++        &mut self,
++        _hwnd: crate::sys::HWND,
++        msg: u32,
++        wparam: crate::sys::WPARAM,
++        lparam: crate::sys::LPARAM,
++    ) -> Option<crate::sys::LRESULT> {
++        use crate::sys::{
++            HWND_TOPMOST, LRESULT, ReleaseCapture, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
++            SetCapture, SetWindowPos, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
++        };
++        match msg {
++            WM_LBUTTONDOWN => {
++                let cx = (lparam.0 & 0xFFFF) as u16 as i16 as f32 / self.scale;
++                let cy = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / self.scale;
++                let hit = hit_test(&self.items, cx, cy);
++                // 确认态下点别处：取消确认（点到别的控件时先取消，再执行它）。
++                if self.confirming && !matches!(hit, Some(Hit::Action(A::Confirm(_)))) {
++                    self.confirming = false;
++                    self.send(A::CancelConfirm);
++                }
++                match hit {
++                    Some(Hit::Action(a)) => self.send(a),
++                    Some(Hit::Drag) => {
++                        let (mx, my) = crate::input_diag_hud::cursor_screen();
++                        let (wx, wy) = crate::input_diag_hud::window_origin(self.hwnd);
++                        self.grab_dx = mx - wx;
++                        self.grab_dy = my - wy;
++                        self.dragging = true;
++                        unsafe {
++                            SetCapture(self.hwnd);
++                        }
++                    }
++                    None => {}
++                }
++                Some(LRESULT(0))
++            }
++            WM_MOUSEMOVE => {
++                if self.dragging {
++                    let (mx, my) = crate::input_diag_hud::cursor_screen();
++                    unsafe {
++                        let _ = SetWindowPos(
++                            self.hwnd,
++                            HWND_TOPMOST,
++                            mx - self.grab_dx,
++                            my - self.grab_dy,
++                            0,
++                            0,
++                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
++                        );
++                    }
++                    return Some(LRESULT(0));
++                }
++                None
++            }
++            WM_LBUTTONUP => {
++                if self.dragging {
++                    self.dragging = false;
++                    unsafe {
++                        let _ = ReleaseCapture();
++                    }
++                    return Some(LRESULT(0));
++                }
++                None
++            }
++            crate::window::WM_KEYDOWN => {
++                // 0x1B = Esc
++                if wparam.0 == 0x1B {
++                    self.send(A::Close);
++                }
++                Some(LRESULT(0))
++            }
++            crate::window::WM_KILLFOCUS => {
++                if self.confirming {
++                    self.confirming = false;
++                    self.send(A::CancelConfirm);
++                }
++                None
++            }
++            _ => None,
++        }
++    }
++}
++
++/// 「码表工具」面板窗口。
++pub struct SheetPanelWindow {
++    window: LayeredWindow,
++    renderer: TextRenderer,
++    scale: f32,
++    state: std::rc::Rc<std::cell::RefCell<State>>,
++    visible: bool,
++}
++
++impl SheetPanelWindow {
++    pub fn new(events: std::sync::mpsc::Sender<crate::manager::UiEvent>) -> Result<Self, String> {
++        let scale = crate::input_diag_hud::dpi_scale();
++        let window =
++            LayeredWindow::create(None, WIN_W as u32, WIN_H as u32, "WindInputSheetPanel")?;
++        window.set_activatable();
++        let renderer = TextRenderer::new("Microsoft YaHei UI", 13.0 * scale)?;
++        let state = std::rc::Rc::new(std::cell::RefCell::new(State {
++            hwnd: window.hwnd(),
++            scale,
++            items: Vec::new(),
++            confirming: false,
++            dragging: false,
++            grab_dx: 0,
++            grab_dy: 0,
++            events,
++        }));
++        window.register_mouse(state.clone());
++        Ok(Self {
++            window,
++            renderer,
++            scale,
++            state,
++            visible: false,
++        })
++    }
++
++    /// 渲染一帧。隐藏状态下调用 = 打开：居中显示并拿焦点。
++    pub fn show_or_update(&mut self, v: &SheetPanelView) {
++        let s = self.scale;
++        let items = layout(v);
++        let w = (WIN_W * s).round() as u32;
++        let h = (WIN_H * s).round() as u32;
++        self.window.resize(w, h);
++        let rd = &self.renderer;
++        let buf: &mut [u8] = self.window.buffer_mut();
++        buf.fill(0);
++        draw(rd, s, buf, w, h, &items);
++        {
++            let mut st = self.state.borrow_mut();
++            st.confirming = v.confirm.is_some();
++            st.items = items;
++        }
++        if let Err(e) = self.window.update() {
++            tracing::warn!("SheetPanelWindow update failed: {}", e);
++        }
++        if !self.visible {
++            let (mx, my) = crate::input_diag_hud::cursor_screen();
++            let (x, y) = match crate::sys::work_area_at(mx, my) {
++                Some((l, t, r, b)) => (l + (r - l - w as i32) / 2, t + (b - t - h as i32) / 2),
++                None => (0, 0),
++            };
++            self.window.show_z(x, y, crate::window::ShowZOrder::Topmost);
++            self.window.focus();
++            self.visible = true;
++        }
++    }
++
++    pub fn hide(&mut self) {
++        {
++            let mut st = self.state.borrow_mut();
++            st.dragging = false;
++            st.confirming = false;
++        }
++        self.visible = false;
++        self.window.hide();
++    }
++}
++
++fn draw(rd: &TextRenderer, s: f32, buf: &mut [u8], bw: u32, bh: u32, items: &[Item]) {
++    let r = |buf: &mut [u8], x: f32, y: f32, w: f32, h: f32, c: [u8; 4], rad: f32| {
++        crate::view::fill_rounded(buf, bw, bh, x * s, y * s, w * s, h * s, c, rad * s);
++    };
++    // 返回字宽（逻辑像素）；`center` = 以 x 为中点。
++    let text = |buf: &mut [u8], x: f32, y: f32, h: f32, t: &str, c: [u8; 4], center: bool| {
++        let st = TextStyle::new(13.0 * s);
++        let m = rd.measure(t, &st);
++        let left = if center { x * s - m.width * 0.5 } else { x * s };
++        let _ = rd.draw(
++            buf,
++            bw,
++            bh,
++            left,
++            (y + h * 0.5) * s - m.height * 0.5,
++            t,
++            &st,
++            c,
++        );
++    };
++    // 边框 + 底板 + 侧栏
++    r(buf, 0.0, 0.0, WIN_W, WIN_H, BORDER, 8.0);
++    r(buf, 1.0, 1.0, WIN_W - 2.0, WIN_H - 2.0, BG, 7.0);
++    r(
++        buf,
++        1.0,
++        TITLE_H,
++        SIDE_W,
++        WIN_H - TITLE_H - 8.0,
++        SIDE_BG,
++        0.0,
++    );
++    r(buf, 1.0, WIN_H - 16.0, SIDE_W, 15.0, SIDE_BG, 7.0);
++    r(buf, 1.0, TITLE_H - 1.0, WIN_W - 2.0, 1.0, BORDER, 0.0);
++    text(buf, 14.0, 0.0, TITLE_H, "码表工具", FG, false);
++
++    for i in items {
++        let enabled = i.action.is_some();
++        let fg = if enabled { FG } else { DISABLED };
++        match i.kind {
++            Kind::Label => {
++                let c = if i.on { MUTED } else { FG };
++                text(buf, i.x, i.y, i.h, &i.text, c, false);
++            }
++            Kind::Close => text(buf, i.x + i.w * 0.5, i.y, i.h, &i.text, MUTED, true),
++            Kind::Tab => {
++                if i.on {
++                    r(buf, i.x, i.y, i.w, i.h, SEL_BG, 5.0);
++                }
++                let c = if i.on { BLUE } else { FG };
++                text(buf, i.x + 16.0, i.y, i.h, &i.text, c, false);
++            }
++            Kind::Radio => {
++                let cy = i.y + i.h * 0.5;
++                let ring = if i.on { BLUE } else { OFF };
++                r(buf, i.x, cy - 7.0, 14.0, 14.0, ring, 7.0);
++                r(buf, i.x + 2.0, cy - 5.0, 10.0, 10.0, BG, 5.0);
++                if i.on {
++                    r(buf, i.x + 4.0, cy - 3.0, 6.0, 6.0, BLUE, 3.0);
++                }
++                text(buf, i.x + 18.0, i.y, i.h, &i.text, fg, false);
++            }
++            Kind::Switch => {
++                text(buf, i.x, i.y, i.h, &i.text, fg, false);
++                let (sx, sy) = (i.x + i.w - 34.0, i.y + (i.h - 18.0) * 0.5);
++                let track = if i.on && enabled { BLUE } else { OFF };
++                r(buf, sx, sy, 34.0, 18.0, track, 9.0);
++                let kx = if i.on { sx + 18.0 } else { sx + 2.0 };
++                r(buf, kx, sy + 2.0, 14.0, 14.0, WHITE, 7.0);
++            }
++            Kind::Button => {
++                let bg = if i.on { RED } else { BTN_BG };
++                r(buf, i.x, i.y, i.w, i.h, bg, 5.0);
++                let c = if i.on { WHITE } else { fg };
++                text(buf, i.x + i.w * 0.5, i.y, i.h, &i.text, c, true);
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "sheet_panel_window_tests.rs"]
++mod tests;
+diff --git a/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs b/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs
+new file mode 100644
+index 0000000..cf0017a
+--- /dev/null
++++ b/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs
+@@ -0,0 +1,72 @@
++use super::*;
++
++fn view(tab: T) -> SheetPanelView {
++    SheetPanelView {
++        tab,
++        hits_options: vec![1, 2, 3, 5],
++        reset_options: vec![15, 30, 60, 120, 0],
++        hotkey: "CTRL+ALT+I".to_string(),
++        ..SheetPanelView::default()
++    }
++}
++
++fn click(v: &SheetPanelView, text: &str) -> Option<Hit> {
++    let items = layout(v);
++    let i = items.iter().find(|i| i.text == text).expect(text);
++    hit_test(&items, i.x + i.w * 0.5, i.y + i.h * 0.5)
++}
++
++#[test]
++fn every_control_is_inside_the_window_and_none_overlap() {
++    for tab in [T::Sort, T::Table, T::Other] {
++        let items = layout(&view(tab));
++        for (n, a) in items.iter().enumerate() {
++            assert!(a.x >= 0.0 && a.x + a.w <= WIN_W, "{}", a.text);
++            assert!(a.y >= 0.0 && a.y + a.h <= WIN_H, "{}", a.text);
++            for b in &items[n + 1..] {
++                let apart =
++                    a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
++                assert!(apart, "{} / {}", a.text, b.text);
++            }
++        }
++    }
++}
++
++#[test]
++fn pending_buttons_are_disabled_when_nothing_waits() {
++    let mut v = view(T::Sort);
++    for name in ["保存到码表", "查看", "放弃"] {
++        assert_eq!(click(&v, name), None, "{name}");
++    }
++    v.waiting = 2;
++    assert_eq!(click(&v, "保存到码表"), Some(Hit::Action(A::Save)));
++    assert_eq!(click(&v, "放弃"), Some(Hit::Action(A::Ask(C::Discard))));
++}
++
++#[test]
++fn second_click_confirms() {
++    let mut v = view(T::Sort);
++    v.waiting = 1;
++    assert_eq!(
++        click(&v, "恢复开启前顺序"),
++        Some(Hit::Action(A::Ask(C::Restore)))
++    );
++    v.confirm = Some(C::Restore);
++    assert_eq!(
++        click(&v, "确认恢复？"),
++        Some(Hit::Action(A::Confirm(C::Restore)))
++    );
++    v.confirm = Some(C::Discard);
++    assert_eq!(
++        click(&v, "确认放弃？"),
++        Some(Hit::Action(A::Confirm(C::Discard)))
++    );
++}
++
++#[test]
++fn unbound_hotkey_cannot_be_toggled_and_title_drags() {
++    let mut v = view(T::Other);
++    v.hotkey.clear();
++    assert_eq!(click(&v, "快捷加词热键（未设置）"), None);
++    assert_eq!(hit_test(&layout(&v), 200.0, 10.0), Some(Hit::Drag));
++}
 diff --git a/wind_input/crates/wind-ui/src/toolbar.rs b/wind_input/crates/wind-ui/src/toolbar.rs
 index 281b9eb..9e1cc1a 100644
 --- a/wind_input/crates/wind-ui/src/toolbar.rs
@@ -12265,6 +13246,94 @@ index 67a245c..b38697b 100644
 +    d.font_size = Some(200.0);
 +    assert_eq!(d.font_px(), 48.0);
 +}
+diff --git a/wind_input/crates/wind-ui/src/window.rs b/wind_input/crates/wind-ui/src/window.rs
+index a8f6796..84ed6de 100644
+--- a/wind_input/crates/wind-ui/src/window.rs
++++ b/wind_input/crates/wind-ui/src/window.rs
+@@ -98,6 +98,10 @@ pub enum ShowZOrder {
+     Keep,
+ }
+ 
++/// 自改版：可激活窗口（「码表工具」面板）要收的两个键盘 / 焦点消息。
++pub const WM_KEYDOWN: u32 = 0x0100;
++pub const WM_KILLFOCUS: u32 = 0x0008;
++
+ /// 浮层窗口鼠标消息处理器（由具体窗口实现，如候选窗）。
+ /// 返回 `Some(lresult)` 表示已处理；`None` 交回默认处理。
+ ///
+@@ -125,6 +129,9 @@ mod platform {
+         /// hwnd → 鼠标处理器（仅 UI 线程访问，wnd_proc 与窗口同线程）
+         static MOUSE_HANDLERS: RefCell<HashMap<isize, Rc<RefCell<dyn WindowMouse>>>> =
+             RefCell::new(HashMap::new());
++        /// 允许拿焦点的窗口（默认浮层一律不抢焦点）。
++        static ACTIVATABLE: RefCell<std::collections::HashSet<isize>> =
++            RefCell::new(std::collections::HashSet::new());
+     }
+ 
+     /// `WM_SETTINGCHANGE` 的 lParam 是否为 `"ImmersiveColorSet"`（即系统明暗/强调色变更）。
+@@ -402,6 +409,22 @@ mod platform {
+             }
+         }
+ 
++        /// 让本窗口可以被激活、收键盘消息。
++        pub fn set_activatable(&self) {
++            ACTIVATABLE.with(|s| s.borrow_mut().insert(self.hwnd.0 as isize));
++            unsafe {
++                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
++                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
++            }
++        }
++
++        /// 置前并拿焦点（仅对可激活窗口有意义）。
++        pub fn focus(&self) {
++            unsafe {
++                let _ = SetForegroundWindow(self.hwnd);
++            }
++        }
++
+         pub fn show(&self, x: i32, y: i32) {
+             self.show_z(x, y, super::ShowZOrder::Topmost)
+         }
+@@ -508,7 +531,9 @@ mod platform {
+                 super::run_session_end_hook();
+             }
+             // 不抢焦点：点击浮层不激活窗口，目标应用保持前台
+-            if msg == WM_MOUSEACTIVATE {
++            if msg == WM_MOUSEACTIVATE
++                && !ACTIVATABLE.with(|s| s.borrow().contains(&(hwnd.0 as isize)))
++            {
+                 return LRESULT(MA_NOACTIVATE as isize);
+             }
+             // 命中测试：返回 HTCLIENT 才能收到鼠标消息
+@@ -529,6 +554,9 @@ mod platform {
+                     | crate::sys::WM_MOUSELEAVE
+                     | WM_MOUSEWHEEL
+                     | WM_SETCURSOR
++                    // 只有可激活窗口收得到
++                    | super::WM_KEYDOWN
++                    | super::WM_KILLFOCUS
+                     // 计时器：气泡伪离开后的复查（见 `tooltip::RECHECK_MS`）。
+                     | crate::sys::WM_TIMER
+             ) {
+@@ -550,6 +578,7 @@ mod platform {
+             MOUSE_HANDLERS.with(|m| {
+                 m.borrow_mut().remove(&key);
+             });
++            ACTIVATABLE.with(|s| s.borrow_mut().remove(&key));
+             unsafe {
+                 let _ = DestroyWindow(self.hwnd);
+             }
+@@ -645,6 +674,10 @@ mod platform {
+             Ok(())
+         }
+ 
++        pub fn set_activatable(&self) {}
++
++        pub fn focus(&self) {}
++
+         pub fn show(&self, x: i32, y: i32) {
+             self.show_z(x, y, super::ShowZOrder::Topmost)
+         }
 diff --git a/wind_input/crates/wind-ui/src/word_freq_window.rs b/wind_input/crates/wind-ui/src/word_freq_window.rs
 new file mode 100644
 index 0000000..ba42bef

@@ -48,6 +48,9 @@ if ($Step -eq 'test') {
     Run 'cargo test -p wind-bridge'
     Run 'cargo test -p wind-coordinator --lib quote_context'
     Run 'cargo test -p wind-coordinator --lib two_pcs'
+    # 「码表工具」面板：版面命中 / 协调器状态
+    Run 'cargo test -p wind-ui --lib sheet_panel'
+    Run 'cargo test -p wind-coordinator --lib sheet_panel'
     exit 0
 }
 
