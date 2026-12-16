@@ -4048,10 +4048,10 @@ index 0000000..8dc04ad
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
 new file mode 100644
-index 0000000..8a87784
+index 0000000..646edcf
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,171 @@
 +//! 自改版：「码表工具」面板的数据与动作。窗口在 `wind_ui::sheet_panel_window`。
 +//!
 +//! 只做界面：开关和动作全部调用原菜单用的函数。面板开着时，配置、未保存个数、
@@ -4202,12 +4202,21 @@ index 0000000..8a87784
 +            A::ToggleShiftKeep => self.toggle_shift_keep_chinese(),
 +            A::OpenWordFreq => self.open_word_freq(),
 +            A::Close => {
-+                *self.sheet_panel_open() = None;
-+                let _ = self.ui_tx.send(UiCommand::HideSheetPanel);
++                self.close_sheet_panel();
 +                return;
 +            }
 +        }
++        // 打开外部文件 / 工具后收起面板：面板置顶，会挡住刚打开的窗口。
++        if matches!(a, A::OpenMainSheet | A::OpenPendingWords | A::OpenSortTool) {
++            self.close_sheet_panel();
++            return;
++        }
 +        self.push_sheet_panel();
++    }
++
++    fn close_sheet_panel(&self) {
++        *self.sheet_panel_open() = None;
++        let _ = self.ui_tx.send(UiCommand::HideSheetPanel);
 +    }
 +}
 +
@@ -4216,10 +4225,10 @@ index 0000000..8a87784
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel_tests.rs
 new file mode 100644
-index 0000000..f228ad9
+index 0000000..d5a4918
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel_tests.rs
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,84 @@
 +use super::*;
 +use std::sync::mpsc::Receiver;
 +
@@ -4288,6 +4297,21 @@ index 0000000..f228ad9
 +        rx.try_iter()
 +            .any(|m| matches!(m, UiCommand::HideSheetPanel))
 +    );
++}
++
++#[test]
++fn opening_a_file_or_tool_closes_the_panel() {
++    let (c, rx) = coord("open-external");
++    for a in [A::OpenMainSheet, A::OpenPendingWords, A::OpenSortTool] {
++        c.open_sheet_panel();
++        rx.try_iter().count();
++        c.on_sheet_panel_action(a);
++        assert!(
++            rx.try_iter()
++                .any(|m| matches!(m, UiCommand::HideSheetPanel)),
++            "{a:?}"
++        );
++    }
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
 new file mode 100644
