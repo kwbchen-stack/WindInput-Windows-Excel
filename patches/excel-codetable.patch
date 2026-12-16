@@ -1,5 +1,5 @@
 diff --git a/data/config.toml b/data/config.toml
-index 76a9da2..a4b31df 100644
+index 76a9da2..3e4adf2 100644
 --- a/data/config.toml
 +++ b/data/config.toml
 @@ -606,6 +606,13 @@ password_force_english = true
@@ -16,7 +16,17 @@ index 76a9da2..a4b31df 100644
  # 检索范围放宽（filter_mode = "smart" 时的增强，见 docs/design/smart-filter-scope-relax.md）。
  # 智能档会滤掉同码位已有常用字的生僻字，由用户主动触发放宽：翻页到底后再按向后翻页键，
  # 把被滤掉的字追加到列表末尾，本次组合结束后自动恢复。
-@@ -1170,6 +1177,23 @@ toggle_t2s = "none"
+@@ -758,6 +765,9 @@ smart_list = ".,:"
+ # 英文单词后的标点直接输出英文（Node.js、a/b、snake_case）。「英文后」以输入法自己记下的上一笔为准，
+ # 自己按了空格之后不算。
+ smart_after_latin = false
++# 中文引号按光标前的文字自动判断左右：前文有没配上对的左引号就出右引号，否则出左引号。
++# 需要 wind_tsf.dll 一起更新；读不到前文的程序退回「一左一右交替」。
++quote_by_context = false
+ # 英文单词后直出英文的标点字符集，不含 ,;!?，因为中文句子里英文词后常接中文逗号。
+ latin_smart_list = "./_:@"
+ # 自定义标点映射总开关；custom_mappings 留空时全部走内置转换。
+@@ -1170,6 +1180,23 @@ toggle_t2s = "none"
  activate_ime = "ctrl+shift+["
  # 截屏的快捷键。
  take_screenshot = "ctrl+shift+f11"
@@ -40,7 +50,7 @@ index 76a9da2..a4b31df 100644
  # 软键盘面板的开关键，清空表示不绑（面板仍可从工具栏与主菜单打开）。
  # 默认绑定写在这里而不是 key_actions：key_actions 逐键深合并，本文件里的条目用户在设置页
  # 删掉后每次加载都会被合并回来；本字段是普通标量，清空即禁用。
-@@ -1752,6 +1776,9 @@ track_english = true
+@@ -1752,6 +1779,9 @@ track_english = true
  # 打字速度的修正系数，只作用于速度展示，不影响任何字数统计。
  # 打错后退格重打会让字符计两遍而耗时只算一遍，速度恒偏高，所以默认取小于 1 做折价；填 1 或更大会让显示值偏离真实手速。
  speed_factor = 0.85
@@ -128,8 +138,52 @@ index 607cee1..80a9a13 100644
  ]
  
  [[package]]
+diff --git a/wind_input/crates/wind-bridge/src/deferred.rs b/wind_input/crates/wind-bridge/src/deferred.rs
+index c96ff50..a88c151 100644
+--- a/wind_input/crates/wind-bridge/src/deferred.rs
++++ b/wind_input/crates/wind-bridge/src/deferred.rs
+@@ -260,6 +260,10 @@ impl MessageHandler for DeferredHandler {
+         self.with_handler((), |h| h.note_key_source_pid(pid))
+     }
+ 
++    fn note_preceding_text(&self, text: Option<String>, seq_char: u16) {
++        self.with_handler((), |h| h.note_preceding_text(text, seq_char))
++    }
++
+     fn uielement_page(&self) -> UiElementPage {
+         self.with_handler(UiElementPage::default(), |h| h.uielement_page())
+     }
+diff --git a/wind_input/crates/wind-bridge/src/handler.rs b/wind_input/crates/wind-bridge/src/handler.rs
+index 97f17b0..959339b 100644
+--- a/wind_input/crates/wind-bridge/src/handler.rs
++++ b/wind_input/crates/wind-bridge/src/handler.rs
+@@ -602,6 +602,11 @@ pub trait MessageHandler: Send + Sync {
+     /// 记的 pid 会停在上一个进程上。默认空实现；实现方只做一次原子写，不得在此做重活。
+     fn note_key_source_pid(&self, _pid: u32) {}
+ 
++    /// 本次按键附带的「光标前文字」（自改版，引号按前文判断左右）；没带（读不到 / 旧 DLL / 非引号键）
++    /// 为 None。**每个**按键事件都会在 `handle_key_event_policed` 之前调一次，实现方覆盖上一次的值，
++    /// 这样陈旧文字不会串到下一个键。文字是用户内容，不得进日志。默认空实现。
++    fn note_preceding_text(&self, _text: Option<String>, _seq_char: u16) {}
++
+     /// DLL 拉取候选快照（同步）。默认空快照：宿主看到「0 条候选」而不是解析失败。
+     fn uielement_page(&self) -> UiElementPage {
+         UiElementPage::default()
+diff --git a/wind_input/crates/wind-bridge/src/server.rs b/wind_input/crates/wind-bridge/src/server.rs
+index 7257444..0e68b79 100644
+--- a/wind_input/crates/wind-bridge/src/server.rs
++++ b/wind_input/crates/wind-bridge/src/server.rs
+@@ -474,6 +474,8 @@ pub(crate) fn dispatch_command(
+                 }
+             };
+             let data = KeyEventData::from(&key_payload);
++            // 光标前文字（引号按前文判断左右）：每个键都调一次，没带就是 None，覆盖上一次的值。
++            handler.note_preceding_text(decode_key_tail_text(payload), data.seq_char);
+             // policed 入口：非 app_inline 时把应用侧组合串替换为占位空格（避免与候选窗 preedit 重复）。
+             let t0 = std::time::Instant::now();
+             let action = handler.handle_key_event_policed(&data);
 diff --git a/wind_input/crates/wind-config/src/config.rs b/wind_input/crates/wind-config/src/config.rs
-index eb04c50..4d1f01f 100644
+index eb04c50..255351d 100644
 --- a/wind_input/crates/wind-config/src/config.rs
 +++ b/wind_input/crates/wind-config/src/config.rs
 @@ -1497,6 +1497,9 @@ impl BoundAction {
@@ -191,7 +245,28 @@ index eb04c50..4d1f01f 100644
  /// 标点配置（[input.punct]）：随中英、智能标点、自定义映射。
  /// `custom_mappings`: key=源字符（引号用 `"1`/`"2`/`'1`/`'2` 区分左右），
  /// value=`[中文半角, 英文全角, 中文全角, 英文半角]`（空串/缺列=回退默认转换）。
-@@ -4980,6 +5011,31 @@ pub struct KeysConfig {
+@@ -3874,6 +3905,12 @@ pub struct PunctConfig {
+     /// 不再算英文后。与数字那一对互相独立（开关与集合各一份）。
+     #[serde(default)]
+     pub smart_after_latin: bool,
++    /// 中文引号按光标前的文字自动判断左右（自改版，默认关）。
++    ///
++    /// 前文里有没配上对的左引号就出右引号，否则出左引号；双引号、单引号各算各的。
++    /// 要 TSF DLL 把光标前的文字送过来；读不到的程序退回官方的「一左一右交替」。
++    #[serde(default)]
++    pub quote_by_context: bool,
+     /// 参与「英文后智能英文标点」的标点集合（存键本身的 ASCII 标点）。
+     ///
+     /// 默认刻意不含 `,;!?`：中文句子里英文词后接中文逗号很常见（「我用 Python，它……」）。
+@@ -3895,6 +3932,7 @@ impl Default for PunctConfig {
+             smart_after_digit: true,
+             smart_list: default_smart_punct_list(),
+             smart_after_latin: false,
++            quote_by_context: false,
+             latin_smart_list: default_latin_smart_punct_list(),
+             custom_enabled: false,
+             custom_mappings: HashMap::new(),
+@@ -4980,6 +5018,31 @@ pub struct KeysConfig {
      pub quick_input_select: String,
      #[serde(default = "default_take_screenshot")]
      pub take_screenshot: String,
@@ -223,7 +298,7 @@ index eb04c50..4d1f01f 100644
      /// 软键盘面板开关热键。
      ///
      /// 默认绑定住在本字段而不是 [`Self::key_actions`]：那张表四层深合并表达不了删除，写在 L2 的
-@@ -5099,6 +5155,29 @@ fn default_toggle_t2s() -> String {
+@@ -5099,6 +5162,29 @@ fn default_toggle_t2s() -> String {
  fn default_take_screenshot() -> String {
      "ctrl+shift+f11".to_string()
  }
@@ -253,7 +328,7 @@ index eb04c50..4d1f01f 100644
  fn default_softkeyboard() -> String {
      "ctrl+shift+k".to_string()
  }
-@@ -5277,6 +5356,14 @@ impl Default for KeysConfig {
+@@ -5277,6 +5363,14 @@ impl Default for KeysConfig {
              delete_candidate: default_delete_candidate(),
              quick_input_select: default_quick_input_select(),
              take_screenshot: default_take_screenshot(),
@@ -268,7 +343,7 @@ index eb04c50..4d1f01f 100644
              softkeyboard: default_softkeyboard(),
              global_hotkeys: Vec::new(),
              legacy_schema_hotkeys: HashMap::new(),
-@@ -6773,6 +6860,10 @@ pub struct StatsConfig {
+@@ -6773,6 +6867,10 @@ pub struct StatsConfig {
      /// 填 ≥ 1 只会让显示值偏离真实手速。暂不进设置页。
      #[serde(default = "default_speed_factor")]
      pub speed_factor: f32,
@@ -279,7 +354,7 @@ index eb04c50..4d1f01f 100644
  }
  
  fn default_speed_factor() -> f32 {
-@@ -6785,6 +6876,7 @@ impl Default for StatsConfig {
+@@ -6785,6 +6883,7 @@ impl Default for StatsConfig {
              enabled: true,
              track_english: true,
              speed_factor: default_speed_factor(),
@@ -300,10 +375,16 @@ index 4eb3653..de272bf 100644
          ("toggle_punct", true),
          ("toggle_s2t", true),
 diff --git a/wind_input/crates/wind-config/src/config_schema.rs b/wind_input/crates/wind-config/src/config_schema.rs
-index 9371aea..b5477ec 100644
+index 9371aea..0ecd4e7 100644
 --- a/wind_input/crates/wind-config/src/config_schema.rs
 +++ b/wind_input/crates/wind-config/src/config_schema.rs
-@@ -442,6 +442,8 @@ static REGISTRY: &[ConfigField] = &[
+@@ -437,11 +437,14 @@ static REGISTRY: &[ConfigField] = &[
+     f("input.punct.smart_after_digit", Bool),
+     f("input.punct.smart_list", Str),
+     f("input.punct.smart_after_latin", Bool),
++    f("input.punct.quote_by_context", Bool),
+     f("input.punct.latin_smart_list", Str),
+     f("input.punct.custom_enabled", Bool),
      f("input.punct.custom_mappings", Map(&[])),
      f("input.spacing.cjk_latin", Bool),
      f("input.spacing.cjk_digit", Bool),
@@ -312,7 +393,7 @@ index 9371aea..b5477ec 100644
      f("input.symbol.smart_mode", Bool),
      f("input.symbol.smart_timeout_ms", Int),
      f("input.symbol.smart_chars", Str),
-@@ -599,6 +601,14 @@ static REGISTRY: &[ConfigField] = &[
+@@ -599,6 +602,14 @@ static REGISTRY: &[ConfigField] = &[
      f("keys.delete_candidate", Str),
      f("keys.quick_input_select", Str),
      f("keys.take_screenshot", Str),
@@ -327,7 +408,7 @@ index 9371aea..b5477ec 100644
      f("keys.softkeyboard", Str),
      f("keys.global_hotkeys", StrList),
      // `keys.schema_hotkeys` 已废弃、不登记：改写进 key_actions（`switch_schema:<id>`），无兼容
-@@ -771,6 +781,7 @@ static REGISTRY: &[ConfigField] = &[
+@@ -771,6 +782,7 @@ static REGISTRY: &[ConfigField] = &[
      f("stats.enabled", Bool),
      f("stats.track_english", Bool),
      f("stats.speed_factor", Float),
@@ -502,10 +583,10 @@ index b93d3fe..e457495 100644
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
-index 42a03d6..8f97607 100644
+index 42a03d6..69459e7 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
-@@ -16,15 +16,21 @@ use crate::pipeline::{ModeKind, Rewind};
+@@ -16,15 +16,23 @@ use crate::pipeline::{ModeKind, Rewind};
  // 子模块（src/coordinator/ 目录）重度访问本模块私有项；归属判据即「是否需要碰私有态」，
  // 不需要的放平级模块。
  mod app_schema;
@@ -517,6 +598,8 @@ index 42a03d6..8f97607 100644
  mod langbar_icon;
  mod message_handler;
  mod push_config;
++#[cfg(test)]
++mod quote_context_tests;
 +pub(crate) mod sheet_order;
 +pub(crate) mod sheet_temp;
 +mod sheet_word;
@@ -527,7 +610,17 @@ index 42a03d6..8f97607 100644
  pub(crate) use window_ctx::{FocusWindow, ModeScope, entry_window_key, focus_crossed};
  // 单测不碰真实用户目录（`build_status` 每次都会走到它）。
  #[cfg(all(target_os = "linux", ext_presenter, not(test)))]
-@@ -1789,6 +1795,14 @@ pub struct Coordinator {
+@@ -1258,6 +1266,9 @@ pub struct Coordinator {
+     pub(crate) storage_readonly: Option<String>,
+     /// 标点转换器（引号左右状态）
+     pub(crate) punct: Mutex<PunctuationConverter>,
++    /// 最近一个按键附带的光标前文字 + 当时的 `seq_char`（自改版：引号按前文判断左右）。
++    /// 每个键事件都被覆盖（没带就是 None），陈旧值不会串键。文字是用户内容，不进日志。
++    pub(crate) quote_context_text: Mutex<Option<(String, u16)>>,
+     /// 智能符号模式待命态（同键连按删中文标点改英文）
+     pub(crate) smart_symbol: Mutex<SmartSymbolArm>,
+     /// 滑窗草稿的落屏文本流缓冲。独立于 `State` 的理由同 `auto_phrase`。
+@@ -1789,6 +1800,14 @@ pub struct Coordinator {
      pub(crate) candidate_font_sent: Mutex<String>,
      /// 输入统计采集器（内存聚合 + 后台 flush，与 store 共享 Arc）；None=无持久化/headless。
      pub(crate) stat_collector: Option<StatCollector>,
@@ -542,7 +635,7 @@ index 42a03d6..8f97607 100644
      /// 本次按键是否已被具体上屏路径记录统计（AtomicBool，避免与 state 锁冲突致死锁）。
      pub(crate) stat_recorded: std::sync::atomic::AtomicBool,
      /// 本次按键命中了会话态动词 `commit_code`，出口处要把它当成一次回车重新分派。
-@@ -2267,6 +2281,9 @@ impl Coordinator {
+@@ -2267,6 +2286,9 @@ impl Coordinator {
          if let Some(sc) = self.stat_collector.as_ref() {
              sc.flush();
          }
@@ -552,7 +645,7 @@ index 42a03d6..8f97607 100644
          if let Some(s) = self.store.as_ref()
              && let Err(e) = s.flush_user_data()
          {
-@@ -2612,6 +2629,12 @@ impl Coordinator {
+@@ -2612,6 +2634,12 @@ impl Coordinator {
          let stat_collector = store
              .clone()
              .map(|s| StatCollector::new(s, config.stats.speed_factor));
@@ -565,7 +658,15 @@ index 42a03d6..8f97607 100644
          // 启动初始状态：remember_last_state=true 时从 state.toml 恢复上次三态，否则用配置默认。
          let d = &config.input.default;
          let (init_chinese, init_full, init_punct) = if d.remember_last_state {
-@@ -2896,6 +2919,11 @@ impl Coordinator {
+@@ -2743,6 +2771,7 @@ impl Coordinator {
+             store,
+             storage_readonly,
+             punct: Mutex::new(punct_conv),
++            quote_context_text: Mutex::new(None),
+             capslock_hook: Mutex::new(None),
+             capslock_press_tx,
+             hook_caps: std::sync::atomic::AtomicBool::new(false),
+@@ -2896,6 +2925,11 @@ impl Coordinator {
              candidate_layout_sent: Mutex::new(candidate_orientation_init),
              candidate_font_sent: Mutex::new(String::new()),
              stat_collector,
@@ -577,7 +678,7 @@ index 42a03d6..8f97607 100644
              stat_recorded: std::sync::atomic::AtomicBool::new(false),
              commit_code_pending: std::sync::atomic::AtomicBool::new(false),
              commit_code_forced: std::sync::atomic::AtomicBool::new(false),
-@@ -6524,6 +6552,7 @@ impl Coordinator {
+@@ -6524,6 +6558,7 @@ impl Coordinator {
              // 见 `main_freq_code`。
              let freq_code = self.main_freq_code(&state.input_buffer, &cand);
              self.record_selection_cand(&freq_code, &cand);
@@ -585,7 +686,7 @@ index 42a03d6..8f97607 100644
              out.push_str(&self.cand_convert_text(state, &cand));
          }
          state.input_buffer.clear();
-@@ -7066,19 +7095,28 @@ impl Coordinator {
+@@ -7066,19 +7101,28 @@ impl Coordinator {
      /// ① 用户 `ui.candidate.index_labels` 显式设了该槽位 → 用之；
      /// ② 否则当前主题 `views.index.labels` 有非空槽位 → 用之；
      /// ③ 否则回退默认 (i+1)，第 10 个写 `0`，与选它的物理键对应。
@@ -616,7 +717,7 @@ index 42a03d6..8f97607 100644
      }
  
      /// 展开态带序号的格子（平铺下标区间 `(起点, 个数)`）：从高亮行行首起，按
-@@ -7241,6 +7279,8 @@ impl Coordinator {
+@@ -7241,6 +7285,8 @@ impl Coordinator {
          // 展开态带序号的格子（平铺下标区间）：从高亮行行首起，按 `grid_index_fill` 往下顺延，
          // 与数字键的选择范围 `select_range` 同源。
          let grid_index = self.grid_index_of(state, grid_range);
@@ -625,7 +726,7 @@ index 42a03d6..8f97607 100644
          // 候选序号标签：数字透镜录表达式时选词改用字母标签 a/b/c（实例关了字母选词除外），其余正常
          // 序号。自由输入（Free 透镜）下没有键能按序号选，仍照常显示序号：外观一致，且快捷输入历史置
          // 首、候选一多时序号是辨认「第几条」的唯一参照。选词靠空格、方向键与
-@@ -7369,12 +7409,12 @@ impl Coordinator {
+@@ -7369,12 +7415,12 @@ impl Coordinator {
                          // 带序号的格子从高亮行行首起顺延编号；其余格子的序号渲染端画成透明，
                          // 这里照列号给一个，只为占住同样的宽度。
                          if (from..from + count).contains(&i) {
@@ -641,7 +742,7 @@ index 42a03d6..8f97607 100644
                      },
                      tooltip,
                      comment,
-@@ -7621,6 +7661,7 @@ impl Coordinator {
+@@ -7621,6 +7667,7 @@ impl Coordinator {
                  doc_fingerprint,
              } => self.show_tooltip_menu(x, y, candidate, hit, doc_fingerprint),
              UiEvent::RequestInputDiagMenu { x, y } => self.show_input_diag_menu(x, y),
@@ -649,7 +750,7 @@ index 42a03d6..8f97607 100644
              UiEvent::SystemThemeChanged => self.on_system_theme_changed(),
              UiEvent::CandidateFlipped(v) => self
                  .candidate_flipped
-@@ -8706,6 +8747,11 @@ impl Coordinator {
+@@ -8706,6 +8753,11 @@ impl Coordinator {
                  self.trigger_screenshot();
                  true
              }
@@ -661,7 +762,7 @@ index 42a03d6..8f97607 100644
              // macOS 桌面专属：Windows 上该动作由 ctfmon 原生处理，本进程收不到、也不该处理；
              // headless（无 desktop-ui）落 `_` 臂 debug 忽略。
              #[cfg(all(feature = "desktop-ui", target_os = "macos"))]
-@@ -8765,6 +8811,17 @@ impl Coordinator {
+@@ -8765,6 +8817,17 @@ impl Coordinator {
                  action: name.clone(),
              });
          }
@@ -679,7 +780,7 @@ index 42a03d6..8f97607 100644
          // macOS：activate_ime 也走本进程的 Carbon 全局热键。它不读 keys.global_hotkeys（那个列表是
          // 「哪些动作要额外提升为全局」），其语义本来只有全局一种；Windows 上由 ctfmon 从注册表接管，
          // macOS 无对应机制，故配了就注册，与 sync_direct_switch_hotkey 的 Windows 分支一致。
-@@ -9688,6 +9745,8 @@ impl Coordinator {
+@@ -9688,6 +9751,8 @@ impl Coordinator {
          {
              log.push((source, text.to_string()));
          }
@@ -688,7 +789,7 @@ index 42a03d6..8f97607 100644
          let collector = match self.stat_collector.as_ref() {
              Some(c) => c,
              None => return,
-@@ -10618,6 +10677,33 @@ mod exit_flush_tests {
+@@ -10618,6 +10683,33 @@ mod exit_flush_tests {
  #[path = "coordinator_syllable_separator_app_tests.rs"]
  mod syllable_separator_app_tests;
  
@@ -817,7 +918,7 @@ index 0000000..fd40c1d
 +    assert!(chinese);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs b/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs
-index d5a0ff3..805862e 100644
+index d5a0ff3..7a852e2 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/message_handler.rs
 @@ -1410,7 +1410,7 @@ impl MessageHandler for Coordinator {
@@ -854,12 +955,170 @@ index d5a0ff3..805862e 100644
                          // 标点上屏前先记被顶出的高亮候选（来源候选）。
                          self.record_commit(
                              &cand.text,
+@@ -4264,6 +4266,13 @@ impl MessageHandler for Coordinator {
+         self.apply_uielement_action(action, arg);
+     }
+ 
++    fn note_preceding_text(&self, text: Option<String>, seq_char: u16) {
++        *self
++            .quote_context_text
++            .lock()
++            .unwrap_or_else(|e| e.into_inner()) = text.map(|t| (t, seq_char));
++    }
++
+     fn note_key_source_pid(&self, pid: u32) {
+         if pid != 0 {
+             self.focus_pid
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/push_config.rs b/wind_input/crates/wind-coordinator/src/coordinator/push_config.rs
+index 9e090ad..e731eac 100644
+--- a/wind_input/crates/wind-coordinator/src/coordinator/push_config.rs
++++ b/wind_input/crates/wind-coordinator/src/coordinator/push_config.rs
+@@ -84,6 +84,7 @@ impl Coordinator {
+         self.push_compat_title_match_config(client_token); // 采不采窗口标题：DLL 重连从「关」起步
+         self.push_extension_key_observe_config(client_token); // 扩展旁路按键：DLL 重连从「关」起步
+         self.push_custom_en_punct_config(client_token); // 英半列自定义标点：DLL 据此吃键转发
++        self.push_quote_context_config(client_token); // 引号按前文判断左右：DLL 据此读光标前文字
+         self.push_cn_passthrough_punct_config(client_token); // 中文模式该透传的标点：DLL 据此**不**吃
+         self.push_en_passthrough_punct_config(client_token); // 同上，英文标点态那份（超集）
+         self.push_space_custom_cols_config(client_token); // 空格行自定义列：DLL 重连从 0 起步
+@@ -467,6 +468,23 @@ impl Coordinator {
+         }
+     }
+ 
++    /// 下发「引号按前文判断左右」开关给 DLL（`CONFIG_KEY_QUOTE_CONTEXT`，自改版）。
++    /// DLL 每次重连都从「关」起步，握手必推；关着时 DLL 不读光标前文字。
++    pub fn push_quote_context_config(&self, client_token: u64) {
++        let value = wind_ipc::codec::encode_quote_context_value(
++            self.rt().config.input.punct.quote_by_context,
++        );
++        let msg = wind_ipc::codec::encode_sync_config(
++            wind_ipc::protocol::CONFIG_KEY_QUOTE_CONTEXT,
++            &value,
++        );
++        if client_token != 0 {
++            self.push_server.push_to_token(client_token, &msg);
++        } else {
++            self.push_server.push_to_active(&msg);
++        }
++    }
++
+     /// 下发「中文模式下该让 DLL 透传不吃」的标点集合。与
+     /// [`Self::push_custom_en_punct_config`] 方向相反：那个是「本该透传的请多吃几个」，
+     /// 这个是「本该吃的请别吃」。
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/quote_context_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/quote_context_tests.rs
+new file mode 100644
+index 0000000..777100a
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/quote_context_tests.rs
+@@ -0,0 +1,102 @@
++//! 自改版：引号按光标前文字判断左右。
++
++use crate::Coordinator;
++use wind_bridge::handler::MessageHandler;
++use wind_bridge::handler::{KeyAction, KeyEventData};
++use wind_config::Config;
++use wind_ipc::protocol::{EVENT_KEY_DOWN, MOD_SHIFT, SEQ_CHAR_UNKNOWN};
++use wind_keys::keymap;
++
++const LD: &str = "\u{201C}";
++const RD: &str = "\u{201D}";
++const LS: &str = "\u{2018}";
++const RS: &str = "\u{2019}";
++
++fn coord(on: bool) -> std::sync::Arc<Coordinator> {
++    let mut cfg = Config::default();
++    cfg.input.punct.quote_by_context = on;
++    let c = Coordinator::new_headless(cfg, None);
++    {
++        let mut st = c.state.lock().unwrap();
++        st.chinese_mode = true;
++        st.chinese_punct = true;
++        st.full_width = false;
++    }
++    c
++}
++
++/// 按引号键（`double` = Shift+'），`before` 是 DLL 送来的光标前文字（None = 没带）。
++fn quote(c: &Coordinator, double: bool, before: Option<&str>, seq_char: u16) -> String {
++    c.note_preceding_text(before.map(str::to_string), seq_char);
++    let data = KeyEventData {
++        key_code: keymap::VK_QUOTE,
++        scan_code: 0,
++        modifiers: if double { MOD_SHIFT } else { 0 },
++        event_type: EVENT_KEY_DOWN,
++        toggles: 0,
++        event_seq: 0,
++        prev_char: 0,
++        seq_char,
++    };
++    match c.handle_key_event(&data) {
++        KeyAction::InsertText { text, .. } => text,
++        other => panic!("引号没有上屏: {other:?}"),
++    }
++}
++
++#[test]
++fn follows_text_before_caret_not_alternation() {
++    let c = coord(true);
++    assert_eq!(quote(&c, true, Some(""), 0), LD);
++    // 官方交替下一次会出右引号；前文是空的，我们仍然出左。
++    assert_eq!(quote(&c, true, Some(""), 0), LD);
++    assert_eq!(quote(&c, true, Some("他说\u{201C}你好"), 0), RD);
++    assert_eq!(quote(&c, true, Some("他说\u{201C}你好\u{201D}然后"), 0), LD);
++}
++
++#[test]
++fn single_and_double_are_counted_separately() {
++    let c = coord(true);
++    // 开着的是双引号：单引号仍然该出左。
++    assert_eq!(quote(&c, false, Some("他说\u{201C}你好"), 0), LS);
++    assert_eq!(quote(&c, false, Some("他说\u{201C}\u{2018}你好"), 0), RS);
++    assert_eq!(
++        quote(&c, true, Some("他说\u{201C}\u{2018}你好\u{2019}"), 0),
++        RD
++    );
++}
++
++#[test]
++fn unreadable_falls_back_to_alternation() {
++    let c = coord(true);
++    // 没带前文：官方交替（左、右、左）。
++    assert_eq!(quote(&c, true, None, 0), LD);
++    assert_eq!(quote(&c, true, None, 0), RD);
++    assert_eq!(quote(&c, true, None, 0), LD);
++}
++
++#[test]
++fn empty_read_after_known_typing_is_not_trusted() {
++    let c = coord(true);
++    assert_eq!(quote(&c, true, None, 0), LD);
++    // 读到空串，但输入法刚往这个程序里打过字（seq_char 有值）：当读不到，交替出右。
++    assert_eq!(quote(&c, true, Some(""), u16::from(b'x')), RD);
++    // 「在记账但不知道」（刚切焦点 / 导航键）时空串是可信的：文档开头。
++    assert_eq!(quote(&c, true, Some(""), SEQ_CHAR_UNKNOWN), LD);
++}
++
++#[test]
++fn switch_off_keeps_official_alternation_and_text_is_ignored() {
++    let c = coord(false);
++    assert_eq!(quote(&c, true, Some(""), 0), LD);
++    assert_eq!(quote(&c, true, Some(""), 0), RD);
++}
++
++#[test]
++fn stale_text_does_not_leak_to_next_key() {
++    let c = coord(true);
++    assert_eq!(quote(&c, true, Some("\u{201C}开着"), 0), RD);
++    // 下一个键没带前文：note 覆盖成 None，不能沿用上一次的「开着」（沿用会再出右）。
++    // 交替态上一次出右后翻回「左」，所以这次是左。
++    assert_eq!(quote(&c, true, None, 0), LD);
++}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
 new file mode 100644
-index 0000000..b59348b
+index 0000000..9dde6c9
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
-@@ -0,0 +1,1331 @@
+@@ -0,0 +1,1758 @@
 +//! 调序写回 Excel 码表 + 词频自动调序（自改版）。
 +//!
 +//! 按键线程只做一件事：把「刚调过 / 刚上屏了哪个词」发给后台线程（一次通道发送）。
@@ -908,6 +1167,10 @@ index 0000000..b59348b
 +/// 未保存调序的清单与放弃前的存底，都在备份文件夹里。
 +const PENDING_LIST: &str = "未保存的调序.txt";
 +const DISCARDED_PREFIX: &str = "已放弃的调序-";
++/// 多台电脑各写各的调序数据：码表旁的子文件夹，每台电脑一个 `sheet_order-<电脑名>.tsv`。
++pub(crate) const SYNC_DIR: &str = "调序数据";
++const SYNC_PREFIX: &str = "sheet_order-";
++const SYNC_SUFFIX: &str = ".tsv";
 +
 +/// 发给后台线程的事件。`schema` 是数据方案 id（与官方调序记录同一归属）。
 +#[derive(Debug, Clone, PartialEq, Eq)]
@@ -1048,6 +1311,144 @@ index 0000000..b59348b
 +    cache: HashMap<String, (PathBuf, (SystemTime, u64), HashMap<String, Vec<String>>)>,
 +    busy: bool,
 +    dirty: bool,
++    /// 每个编码最近一次改动暂存调序 / 锁定的时间（毫秒）。多台电脑合并时「最新操作为准」。
++    /// 暂存和锁定都没有了的编码也留一条（墓碑），别的电脑才知道该清掉。
++    stamps: HashMap<Key, u64>,
++    /// 方案 → 最近一次「放弃 / 恢复」的时间与是否连整个方案的计数一起清。
++    epochs: HashMap<String, (u64, bool)>,
++    /// 多台电脑共用的调序数据文件夹；`None` = 不同步（旧位置，或测试）。
++    sync_dir: Option<PathBuf>,
++    /// 生产环境：第一次处理事件时去码表旁找 / 建调序数据文件夹并换到本机的文件。
++    auto_locate: bool,
++    located: bool,
++    /// 别的电脑的文件（路径 → 上次读到的状态），与已读过的修改时间 + 大小。
++    remote: HashMap<PathBuf, Parsed>,
++    seen: HashMap<PathBuf, (SystemTime, u64)>,
++    /// 别的电脑累计的次数（与本机的相加才是总次数）。
++    remote_counts: HashMap<(String, String, String), u32>,
++}
++
++/// 一个编码在某台电脑上的暂存状态。
++#[derive(Debug, Clone, PartialEq, Eq, Default)]
++struct KeyState {
++    time: u64,
++    locked: bool,
++    pending: Option<Pending>,
++}
++
++/// 一份状态文件读出来的内容（本机的与别的电脑的同一个格式）。
++#[derive(Debug, Clone, Default)]
++struct Parsed {
++    counts: HashMap<(String, String, String), u32>,
++    requested: bool,
++    deletes: Vec<(Key, String)>,
++    keys: BTreeMap<Key, KeyState>,
++    epochs: HashMap<String, (u64, bool)>,
++}
++
++fn now_ms() -> u64 {
++    SystemTime::now()
++        .duration_since(SystemTime::UNIX_EPOCH)
++        .map_or(0, |d| d.as_millis() as u64)
++}
++
++/// 解析状态文件。旧格式的 `l` / `p` 行没有时间，用 `legacy_stamp`（旧文件的修改时间）。
++fn parse_state(text: &str, legacy_stamp: u64) -> Parsed {
++    let mut out = Parsed::default();
++    for line in text.lines() {
++        let f: Vec<&str> = line.split('\t').collect();
++        match f.as_slice() {
++            ["c", s, c, word, n] => {
++                if let Ok(n) = n.parse() {
++                    out.counts
++                        .insert((s.to_string(), c.to_string(), word.to_string()), n);
++                }
++            }
++            ["w"] => out.requested = true,
++            ["d", s, c, word] => out
++                .deletes
++                .push(((s.to_string(), c.to_string()), word.to_string())),
++            ["l", s, c] => {
++                let e = out.keys.entry((s.to_string(), c.to_string())).or_default();
++                e.locked = true;
++                e.time = legacy_stamp;
++            }
++            ["p", s, c, moved, words @ ..] => {
++                let e = out.keys.entry((s.to_string(), c.to_string())).or_default();
++                e.time = legacy_stamp;
++                e.pending = Some(Pending {
++                    wanted: words.iter().map(|x| x.to_string()).collect(),
++                    moved: moved.to_string(),
++                });
++            }
++            ["k", s, c, time, locked, moved, words @ ..] => {
++                // 没有暂存时行尾是 `\t\t`，切出来会多一个空串。
++                let words: Vec<&&str> = words.iter().filter(|w| !w.is_empty()).collect();
++                if let Ok(time) = time.parse() {
++                    out.keys.insert(
++                        (s.to_string(), c.to_string()),
++                        KeyState {
++                            time,
++                            locked: *locked == "1",
++                            pending: (!words.is_empty()).then(|| Pending {
++                                wanted: words.iter().map(|x| x.to_string()).collect(),
++                                moved: moved.to_string(),
++                            }),
++                        },
++                    );
++                }
++            }
++            ["x", s, time, all] => {
++                if let Ok(time) = time.parse() {
++                    out.epochs.insert(s.to_string(), (time, *all == "1"));
++                }
++            }
++            _ => {}
++        }
++    }
++    out
++}
++
++fn file_stamp(path: &Path) -> u64 {
++    std::fs::metadata(path)
++        .and_then(|m| m.modified())
++        .ok()
++        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
++        .map_or(0, |d| d.as_millis() as u64)
++}
++
++/// 本机在调序数据文件夹里的文件名：`sheet_order-<电脑名>.tsv`。
++fn own_file_name() -> String {
++    let raw = std::env::var("COMPUTERNAME")
++        .or_else(|_| std::env::var("HOSTNAME"))
++        .unwrap_or_default();
++    let name: String = raw
++        .trim()
++        .chars()
++        .map(|ch| {
++            if ch.is_alphanumeric() || ch == '-' || ch == '_' {
++                ch
++            } else {
++                '_'
++            }
++        })
++        .collect();
++    let name = if name.is_empty() {
++        "本机".to_string()
++    } else {
++        name
++    };
++    format!("{SYNC_PREFIX}{name}{SYNC_SUFFIX}")
++}
++
++/// 别的电脑的文件名：同步盘冲突副本（带空格、括号、「冲突」「conflict」）一律不读。
++fn is_peer_file(name: &str, own: &str) -> bool {
++    name != own
++        && name.starts_with(SYNC_PREFIX)
++        && name.ends_with(SYNC_SUFFIX)
++        && !name.contains([' ', '(', ')', '（', '）'])
++        && !name.contains("冲突")
++        && !name.to_ascii_lowercase().contains("conflict")
 +}
 +
 +impl Worker {
@@ -1057,42 +1458,282 @@ index 0000000..b59348b
 +            state_file,
 +            ..Default::default()
 +        };
-+        let text = w
-+            .state_file
-+            .as_ref()
-+            .and_then(|p| std::fs::read_to_string(p).ok())
-+            .unwrap_or_default();
-+        for line in text.lines() {
-+            let f: Vec<&str> = line.split('\t').collect();
-+            match f.as_slice() {
-+                ["c", s, c, word, n] => {
-+                    if let Ok(n) = n.parse() {
-+                        w.counts
-+                            .insert((s.to_string(), c.to_string(), word.to_string()), n);
-+                    }
-+                }
-+                ["w"] => w.requested = true,
-+                ["l", s, c] => {
-+                    w.locked.insert((s.to_string(), c.to_string()));
-+                }
-+                ["d", s, c, word] => {
-+                    w.deletes
-+                        .push(((s.to_string(), c.to_string()), word.to_string()));
-+                }
-+                ["p", s, c, moved, words @ ..] => {
-+                    w.pending.insert(
-+                        (s.to_string(), c.to_string()),
-+                        Pending {
-+                            wanted: words.iter().map(|x| x.to_string()).collect(),
-+                            moved: moved.to_string(),
-+                        },
-+                    );
-+                }
-+                _ => {}
++        let (text, stamp) = match w.state_file.as_ref() {
++            Some(p) => (
++                std::fs::read_to_string(p).unwrap_or_default(),
++                file_stamp(p),
++            ),
++            None => (String::new(), 0),
++        };
++        w.absorb(parse_state(&text, stamp));
++        w
++    }
++
++    /// 把读出来的本机状态装进来。
++    fn absorb(&mut self, p: Parsed) {
++        self.counts = p.counts;
++        self.requested = p.requested;
++        self.deletes = p.deletes;
++        self.epochs = p.epochs;
++        self.pending.clear();
++        self.locked.clear();
++        self.stamps.clear();
++        for (key, st) in p.keys {
++            self.stamps.insert(key.clone(), st.time);
++            if st.locked {
++                self.locked.insert(key.clone());
++            }
++            if let Some(pe) = st.pending {
++                self.pending.insert(key, pe);
 +            }
 +        }
-+        w.busy = w.requested || !w.deletes.is_empty();
-+        w
++        self.busy = self.requested || !self.deletes.is_empty();
++    }
++
++    /// 记下这个编码的暂存 / 锁定刚刚改过（比上一次至少晚 1 毫秒，保证严格递增）。
++    fn touch(&mut self, key: &Key) {
++        let t = now_ms().max(self.stamps.get(key).map_or(0, |o| o + 1));
++        self.stamps.insert(key.clone(), t);
++    }
++
++    /// 记下「放弃 / 恢复」：别的电脑读到后清掉同方案里更早的暂存与锁定。
++    fn mark_epoch(&mut self, schema: &str, all: bool) {
++        let t = now_ms().max(self.epochs.get(schema).map_or(0, |(o, _)| o + 1));
++        self.epochs.insert(schema.to_string(), (t, all));
++        self.dirty = true;
++    }
++
++    fn count_of(&self, key: &Key, word: &str) -> u32 {
++        let k = (key.0.clone(), key.1.clone(), word.to_string());
++        let own = self.counts.get(&k).copied().unwrap_or(0);
++        own.saturating_add(self.remote_counts.get(&k).copied().unwrap_or(0))
++    }
++
++    /// 第一次处理事件时：去码表旁找 / 建「调序数据」文件夹，换到本机的文件。
++    /// 本机的文件已有就以它为准，没有就把旧位置读到的状态写进去（旧文件原样留着）。
++    fn locate(&mut self, c: &Coordinator) {
++        let sources = c.engine_mgr.sheet_dict_sources();
++        let mut ids: Vec<&String> = sources.iter().map(|(id, _)| id).collect();
++        ids.sort();
++        let Some(sheet) = ids
++            .into_iter()
++            .find_map(|id| super::sheet_word::main_sheet_from_sources(&sources, id))
++        else {
++            return;
++        };
++        let Some(dir) = sheet.parent().map(|d| d.join(SYNC_DIR)) else {
++            return;
++        };
++        if let Err(e) = std::fs::create_dir_all(&dir) {
++            warn!("sheet-order: 建调序数据文件夹失败: {e}");
++            return;
++        }
++        let own = dir.join(own_file_name());
++        self.located = true;
++        if own.exists() {
++            let fresh = Worker::load(Some(own.clone()));
++            let Worker {
++                counts,
++                requested,
++                deletes,
++                epochs,
++                pending,
++                locked,
++                stamps,
++                ..
++            } = fresh;
++            self.counts = counts;
++            self.requested = requested;
++            self.deletes = deletes;
++            self.epochs = epochs;
++            self.pending = pending;
++            self.locked = locked;
++            self.stamps = stamps;
++            self.busy = self.requested || !self.deletes.is_empty();
++        }
++        self.state_file = Some(own);
++        self.sync_dir = Some(dir);
++        self.dirty = true;
++        self.save();
++    }
++
++    /// 读别的电脑的文件并合并。没变的文件只比一下修改时间与大小，不打开。
++    fn sync(&mut self, c: &Coordinator) {
++        let Some(dir) = self.sync_dir.clone() else {
++            return;
++        };
++        let own = self
++            .state_file
++            .as_ref()
++            .and_then(|p| p.file_name())
++            .and_then(|n| n.to_str())
++            .unwrap_or_default()
++            .to_string();
++        let mut present = HashSet::new();
++        let mut changed = false;
++        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
++            let path = entry.path();
++            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
++                continue;
++            };
++            if !is_peer_file(name, &own) {
++                continue;
++            }
++            let Ok(meta) = entry.metadata() else {
++                continue;
++            };
++            let Ok(modified) = meta.modified() else {
++                continue;
++            };
++            let stamp = (modified, meta.len());
++            present.insert(path.clone());
++            if self.seen.get(&path) == Some(&stamp) {
++                continue;
++            }
++            // 读不出来（同步盘正在写）：不记已读，下次通知再来。
++            let Ok(text) = std::fs::read_to_string(&path) else {
++                continue;
++            };
++            // 不以换行结尾 = 只同步到一半（同步盘不保证原子）：不读，等完整的到了再读。
++            if !text.is_empty() && !text.ends_with('\n') {
++                continue;
++            }
++            self.remote.insert(path.clone(), parse_state(&text, 0));
++            self.seen.insert(path, stamp);
++            changed = true;
++        }
++        let before = self.remote.len();
++        self.remote.retain(|p, _| present.contains(p));
++        self.seen.retain(|p, _| present.contains(p));
++        if !changed && self.remote.len() == before {
++            return;
++        }
++        let mut peers: Vec<(PathBuf, Parsed)> = self
++            .remote
++            .iter()
++            .map(|(p, v)| (p.clone(), v.clone()))
++            .collect();
++        peers.sort_by(|a, b| a.0.cmp(&b.0));
++        for (_, p) in &peers {
++            for (schema, &(time, all)) in &p.epochs {
++                self.apply_epoch(c, schema, time, all);
++            }
++        }
++        let mut deferred = false;
++        for (_, p) in &peers {
++            for (key, st) in &p.keys {
++                let own_time = self.stamps.get(key).copied().unwrap_or(0);
++                let epoch = self.epochs.get(&key.0).map_or(0, |(t, _)| *t);
++                if st.time > own_time && st.time > epoch && !self.adopt(c, key, st) {
++                    deferred = true;
++                }
++            }
++        }
++        if deferred {
++            // 表格暂时读不出：别当成读过了，下次通知（或表格重载）再来一遍。
++            self.seen.clear();
++        }
++        let mut sum: HashMap<(String, String, String), u32> = HashMap::new();
++        for (_, p) in &peers {
++            for (k, n) in &p.counts {
++                let e = sum.entry(k.clone()).or_insert(0);
++                *e = e.saturating_add(*n);
++            }
++        }
++        self.remote_counts = sum;
++        self.save();
++    }
++
++    /// 别的电脑放弃 / 恢复了某方案：清掉本机更早的暂存与锁定（之后又改过的不动）。
++    fn apply_epoch(&mut self, c: &Coordinator, schema: &str, time: u64, all: bool) {
++        if time <= self.epochs.get(schema).map_or(0, |(t, _)| *t) {
++            return;
++        }
++        self.epochs.insert(schema.to_string(), (time, all));
++        // 与 `drop_pending` 同口径：只处理有暂存调序的编码（只锁定、没暂存的不动，两边才一致）。
++        let keys: Vec<Key> = self
++            .pending
++            .keys()
++            .filter(|k| k.0 == schema && self.stamps.get(*k).copied().unwrap_or(0) <= time)
++            .cloned()
++            .collect();
++        let mut rules = Vec::new();
++        for key in &keys {
++            if let Some(p) = self.pending.remove(key) {
++                rules.push((key.clone(), p.wanted));
++            }
++            self.locked.remove(key);
++            self.awaiting.retain(|(k, _)| k != key);
++            self.stamps.insert(key.clone(), time);
++            if !all {
++                self.counts
++                    .retain(|(s, code, _), _| (s, code) != (&key.0, &key.1));
++            }
++        }
++        if all {
++            self.counts.retain(|(s, ..), _| s != schema);
++        }
++        clear_rules(c, &rules);
++        self.dirty = true;
++    }
++
++    /// 采纳别的电脑上更新的一条暂存 / 锁定状态，并让清风内的顺序（调序记录）跟上。
++    /// 返回 `false` = 表格暂时读不出，没采纳。
++    fn adopt(&mut self, c: &Coordinator, key: &Key, st: &KeyState) -> bool {
++        let current = self.order(c, &key.0).and_then(|m| m.get(&key.1)).cloned();
++        let wanted = match (&st.pending, &current) {
++            (Some(p), Some(cur)) => Some((p.clone(), cur.clone())).filter(|(p, cur)| {
++                // 表格已经是这个顺序了：没有要保存的。
++                arrange(cur, &p.wanted) != *cur
++            }),
++            (Some(_), None) => {
++                if self.order(c, &key.0).is_none() {
++                    return false;
++                }
++                None
++            }
++            (None, _) => None,
++        };
++        match wanted {
++            Some((p, cur)) => {
++                let in_table: Vec<String> = p
++                    .wanted
++                    .iter()
++                    .filter(|w| cur.contains(w))
++                    .cloned()
++                    .collect();
++                let table: Vec<String> = cur
++                    .iter()
++                    .filter(|w| in_table.contains(w))
++                    .cloned()
++                    .collect();
++                let len = (0..in_table.len())
++                    .rev()
++                    .find(|&i| table.get(i) != in_table.get(i))
++                    .map_or(0, |i| i + 1);
++                if let Some(store) = c.store.as_ref()
++                    && let Err(e) = store.replace_pins(&key.0, &key.1, &cur, &in_table[..len])
++                {
++                    warn!("sheet-order: 采纳另一台电脑的调序失败: {e}");
++                    return false;
++                }
++                self.awaiting.retain(|(k, _)| k != key);
++                self.pending.insert(key.clone(), p);
++            }
++            None => {
++                if let Some(old) = self.pending.remove(key) {
++                    clear_rules(c, &[(key.clone(), old.wanted)]);
++                }
++            }
++        }
++        if st.locked {
++            self.locked.insert(key.clone());
++        } else {
++            self.locked.remove(key);
++        }
++        self.stamps.insert(key.clone(), st.time);
++        self.dirty = true;
++        true
 +    }
 +
 +    /// 调序还没保存的编码个数（删除是立即写的，不算）。
@@ -1121,28 +1762,55 @@ index 0000000..b59348b
 +                out.push_str(&format!("c\t{s}\t{c}\t{word}\t{n}\n"));
 +            }
 +        }
-+        for (s, c) in &self.locked {
-+            out.push_str(&format!("l\t{s}\t{c}\n"));
-+        }
 +        for ((s, c), word) in &self.deletes {
 +            if clean(word) {
 +                out.push_str(&format!("d\t{s}\t{c}\t{word}\n"));
 +            }
 +        }
-+        for ((s, c), p) in &self.pending {
-+            let words: Vec<&str> = p
-+                .wanted
-+                .iter()
-+                .map(String::as_str)
-+                .filter(|w| clean(w))
-+                .collect();
-+            out.push_str(&format!("p\t{s}\t{c}\t{}\t{}\n", p.moved, words.join("\t")));
++        // 暂存、锁定、墓碑（只有时间）统一写成 `k` 行，带最近改动时间。
++        let keys: std::collections::BTreeSet<&Key> = self
++            .stamps
++            .keys()
++            .chain(self.pending.keys())
++            .chain(self.locked.iter())
++            .collect();
++        for key in keys {
++            let (s, c) = key;
++            if !clean(c) {
++                continue;
++            }
++            let time = self.stamps.get(key).copied().unwrap_or(1);
++            let locked = u8::from(self.locked.contains(key));
++            let (moved, words) = match self.pending.get(key) {
++                Some(p) => (
++                    p.moved.as_str(),
++                    p.wanted
++                        .iter()
++                        .map(String::as_str)
++                        .filter(|w| clean(w))
++                        .collect::<Vec<_>>(),
++                ),
++                None => ("", Vec::new()),
++            };
++            out.push_str(&format!(
++                "k\t{s}\t{c}\t{time}\t{locked}\t{moved}\t{}\n",
++                words.join("\t")
++            ));
++        }
++        for (s, (time, all)) in &self.epochs {
++            out.push_str(&format!("x\t{s}\t{time}\t{}\n", u8::from(*all)));
 +        }
 +        if let Some(dir) = path.parent() {
 +            let _ = std::fs::create_dir_all(dir);
 +        }
-+        if let Err(e) = std::fs::write(path, out) {
-+            warn!("sheet-order: 保存状态失败: {e}");
++        // 同步盘随时会来读：先写临时文件（名字不匹配 `sheet_order-*.tsv`）再改名，别人读不到写一半的。
++        let tmp = path.with_extension("tmp");
++        let written = std::fs::write(&tmp, &out).and_then(|()| std::fs::rename(&tmp, path));
++        if let Err(e) = written {
++            let _ = std::fs::remove_file(&tmp);
++            if let Err(e2) = std::fs::write(path, out) {
++                warn!("sheet-order: 保存状态失败: {e}; {e2}");
++            }
 +        }
 +    }
 +
@@ -1175,6 +1843,10 @@ index 0000000..b59348b
 +
 +    /// 处理一个事件（不含等待）。
 +    pub(crate) fn handle(&mut self, c: &Coordinator, msg: Msg) {
++        if self.auto_locate && !self.located {
++            self.locate(c);
++            self.sync(c);
++        }
 +        match msg {
 +            Msg::Manual {
 +                schema,
@@ -1201,6 +1873,7 @@ index 0000000..b59348b
 +            Msg::Reset { schema, code } => {
 +                let key = (schema, code);
 +                self.locked.remove(&key);
++                self.touch(&key);
 +                if let Some(p) = self.pending.remove(&key) {
 +                    clear_rules(c, &[(key, p.wanted)]);
 +                }
@@ -1213,6 +1886,8 @@ index 0000000..b59348b
 +            Msg::Export => self.export(c),
 +            Msg::Discard => self.discard(c),
 +            Msg::Retry => {
++                // 调序数据文件夹里别的电脑的文件变了（坚果云同步过来）：读进来合并。
++                self.sync(c);
 +                if self.busy {
 +                    self.flush(c);
 +                }
@@ -1224,6 +1899,8 @@ index 0000000..b59348b
 +                    .collect();
 +                clear_rules(c, &done);
 +                clear_hidden_all(c, &std::mem::take(&mut self.awaiting_deleted));
++                // 表格换了新的：上次因表格读不出而没采纳的，现在可以了。
++                self.sync(c);
 +                // 重读词库的瞬间表格可能被判成占用：读完了再试一次。
 +                if self.busy {
 +                    self.flush(c);
@@ -1238,6 +1915,7 @@ index 0000000..b59348b
 +    /// 右键调序了一次：调序记录已经让它生效，这里只记下要写进表格的顺序。
 +    fn manual(&mut self, c: &Coordinator, key: Key, word: String, visible: Vec<String>) {
 +        self.locked.insert(key.clone());
++        self.touch(&key);
 +        self.awaiting.retain(|(k, _)| k != &key);
 +        self.dirty = true;
 +        // `None` = 表格暂时读不出，先记下；`Some(None)` = 表格里没有这个编码。
@@ -1310,12 +1988,7 @@ index 0000000..b59348b
 +        if let Some(r) = &rec {
 +            base.retain(|w| !r.deleted.contains(w));
 +        }
-+        let count_of = |w: &str| {
-+            self.counts
-+                .get(&(key.0.clone(), key.1.clone(), w.to_string()))
-+                .copied()
-+                .unwrap_or(0)
-+        };
++        let count_of = |w: &str| self.count_of(&key, w);
 +        let Some(wanted) = auto_step(&key.1, &base, &word, count_of) else {
 +            return;
 +        };
@@ -1335,6 +2008,7 @@ index 0000000..b59348b
 +            warn!("sheet-order: 写调序记录失败: {e}");
 +            return;
 +        }
++        self.touch(&key);
 +        if len == 0 {
 +            self.pending.remove(&key);
 +        } else {
@@ -1447,6 +2121,7 @@ index 0000000..b59348b
 +        let mut clear_now = Vec::new();
 +        for (key, p) in group {
 +            self.pending.remove(&key);
++            self.touch(&key);
 +            let sheet = before.get(&key.1).cloned().unwrap_or_default();
 +            if outcome.skipped.contains(&key.1) {
 +                // 写不进去的编码：调序记录留着，清风内仍是调好的顺序。
@@ -1552,6 +2227,9 @@ index 0000000..b59348b
 +            })
 +            .map(|(k, _)| k.clone())
 +            .collect();
++        for k in &settled {
++            self.touch(k);
++        }
 +        let rules: Vec<(Key, Vec<String>)> = settled
 +            .into_iter()
 +            .filter_map(|k| self.pending.remove(&k).map(|p| (k, p.wanted)))
@@ -1633,8 +2311,14 @@ index 0000000..b59348b
 +                rules.push((key.clone(), p.wanted));
 +            }
 +            self.locked.remove(key);
++            self.touch(key);
 +            self.counts
 +                .retain(|(s, code, _), _| (s, code) != (&key.0, &key.1));
++        }
++        // 告诉别的电脑：这些方案里此刻之前的暂存与锁定作废。
++        let schemas: std::collections::BTreeSet<&str> = keys.iter().map(|k| k.0.as_str()).collect();
++        for s in schemas {
++            self.mark_epoch(s, false);
 +        }
 +        clear_rules(c, &rules);
 +        self.dirty = true;
@@ -1761,6 +2445,7 @@ index 0000000..b59348b
 +                }
 +                let dropped = self.drop_pending(c, |s| s == schema);
 +                self.counts.retain(|(s, ..), _| s != &schema);
++                self.mark_epoch(&schema, true);
 +                self.cache.remove(&schema);
 +                self.dirty = true;
 +                // 这些编码上若还留着调序记录，会盖住刚恢复的顺序。
@@ -2056,6 +2741,7 @@ index 0000000..b59348b
 +                .name("sheet-order".into())
 +                .spawn(move || {
 +                    let mut worker = Worker::load(state_file);
++                    worker.auto_locate = true;
 +                    worker.count = count;
 +                    worker.run(weak, rx)
 +                });
@@ -2193,10 +2879,10 @@ index 0000000..b59348b
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..60c63d0
+index 0000000..8dc04ad
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,743 @@
+@@ -0,0 +1,1042 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -2333,7 +3019,7 @@ index 0000000..60c63d0
 +    use wind_bridge::handler::MessageHandler;
 +    use wind_store::Store;
 +
-+    fn write_xlsx(path: &Path, rows: &[&[&str]]) {
++    pub(super) fn write_xlsx(path: &Path, rows: &[&[&str]]) {
 +        let mut sheet = String::from(
 +            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
 +        );
@@ -2940,12 +3626,311 @@ index 0000000..60c63d0
 +    assert!(!remove_pending(&path, "cc", "甲").unwrap());
 +    let _ = std::fs::remove_file(path);
 +}
++
++/// 自改版：两台电脑各写各的调序数据，读时合并。
++mod two_pcs {
++    use super::super::*;
++    use super::end_to_end::write_xlsx;
++    use std::sync::Arc;
++    use wind_store::Store;
++
++    fn key(code: &str) -> Key {
++        ("s".to_string(), code.to_string())
++    }
++
++    fn pc(dir: &Path, name: &str) -> Worker {
++        let mut w = Worker::load(Some(dir.join(format!("sheet_order-{name}.tsv"))));
++        w.sync_dir = Some(dir.to_path_buf());
++        w.located = true;
++        w
++    }
++
++    fn tmp(tag: &str) -> PathBuf {
++        let d = std::env::temp_dir().join(format!("qf-two-pcs-{tag}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        d
++    }
++
++    fn headless() -> Arc<Coordinator> {
++        Coordinator::new_headless(Config::default(), None)
++    }
++
++    #[test]
++    fn counts_from_both_pcs_are_summed() {
++        let dir = tmp("counts");
++        let c = headless();
++        let mut a = pc(&dir, "A");
++        let mut b = pc(&dir, "B");
++        let k = ("s".to_string(), "aa".to_string(), "式".to_string());
++        a.counts.insert(k.clone(), 2);
++        b.counts.insert(k, 5);
++        a.dirty = true;
++        b.dirty = true;
++        a.save();
++        b.save();
++        a.sync(&c);
++        b.sync(&c);
++        assert_eq!(a.count_of(&key("aa"), "式"), 7);
++        assert_eq!(b.count_of(&key("aa"), "式"), 7);
++        // 各写各的：A 的文件里只有它自己的 2。
++        let text = std::fs::read_to_string(dir.join("sheet_order-A.tsv")).unwrap();
++        assert!(text.contains("式\t2") && !text.contains("式\t5"));
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn conflict_copies_and_foreign_files_are_ignored() {
++        assert!(is_peer_file("sheet_order-B.tsv", "sheet_order-A.tsv"));
++        assert!(!is_peer_file("sheet_order-A.tsv", "sheet_order-A.tsv"));
++        assert!(!is_peer_file("sheet_order-B (1).tsv", "sheet_order-A.tsv"));
++        assert!(!is_peer_file(
++            "sheet_order-B（冲突副本）.tsv",
++            "sheet_order-A.tsv"
++        ));
++        assert!(!is_peer_file(
++            "sheet_order-B-conflict.tsv",
++            "sheet_order-A.tsv"
++        ));
++        assert!(!is_peer_file("sheet_order-B.tmp", "sheet_order-A.tsv"));
++        assert!(!is_peer_file("别的.tsv", "sheet_order-A.tsv"));
++    }
++
++    #[test]
++    fn unchanged_peer_file_is_not_reread_and_nothing_loops() {
++        let dir = tmp("loop");
++        let c = headless();
++        let mut a = pc(&dir, "A");
++        let mut b = pc(&dir, "B");
++        b.locked.insert(key("aa"));
++        b.touch(&key("aa"));
++        b.dirty = true;
++        b.save();
++        a.sync(&c);
++        assert!(a.locked.contains(&key("aa")), "锁定跟过来");
++        assert!(a.dirty || a.seen.len() == 1);
++        a.save();
++        let before = std::fs::read_to_string(dir.join("sheet_order-A.tsv")).unwrap();
++        // 再同步一次：B 没变，A 不该有任何改动。
++        a.dirty = false;
++        a.sync(&c);
++        assert!(!a.dirty);
++        // B 读到 A 的文件：A 的条目不比 B 新，B 不动、不写。
++        b.sync(&c);
++        assert!(!b.dirty);
++        assert_eq!(
++            std::fs::read_to_string(dir.join("sheet_order-A.tsv")).unwrap(),
++            before
++        );
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn latest_operation_wins_for_locks() {
++        let dir = tmp("lww");
++        let c = headless();
++        let mut a = pc(&dir, "A");
++        let mut b = pc(&dir, "B");
++        // A 先锁定，B 后来「恢复默认」（解锁）：B 的更新，A 读到后跟着解锁。
++        a.locked.insert(key("aa"));
++        a.touch(&key("aa"));
++        a.dirty = true;
++        a.save();
++        b.sync(&c);
++        assert!(b.locked.contains(&key("aa")));
++        b.locked.remove(&key("aa"));
++        b.touch(&key("aa"));
++        b.dirty = true;
++        b.save();
++        a.sync(&c);
++        assert!(!a.locked.contains(&key("aa")));
++        // 反过来：A 更早的旧状态不会盖掉 B 的新状态。
++        b.sync(&c);
++        assert!(!b.locked.contains(&key("aa")));
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn discard_on_one_pc_clears_the_other_but_later_work_survives() {
++        let dir = tmp("discard");
++        let c = headless();
++        let mut a = pc(&dir, "A");
++        let mut b = pc(&dir, "B");
++        let pend = Pending {
++            wanted: vec!["乙".into(), "甲".into()],
++            moved: "乙".into(),
++        };
++        // 两台各有一条暂存（B 的 bb 比 A 放弃得更晚）。
++        a.locked.insert(key("aa"));
++        a.pending.insert(key("aa"), pend.clone());
++        a.touch(&key("aa"));
++        a.counts.insert(("s".into(), "aa".into(), "乙".into()), 3);
++        b.locked.insert(key("aa"));
++        b.pending.insert(key("aa"), pend.clone());
++        b.touch(&key("aa"));
++        b.counts.insert(("s".into(), "aa".into(), "乙".into()), 4);
++        b.dirty = true;
++        b.save();
++        a.drop_pending(&c, |_| true);
++        a.save();
++        std::thread::sleep(std::time::Duration::from_millis(5));
++        b.locked.insert(key("bb"));
++        b.touch(&key("bb"));
++        b.dirty = true;
++        b.save();
++        b.sync(&c);
++        assert!(
++            b.pending.is_empty() && !b.locked.contains(&key("aa")),
++            "A 放弃的，B 跟着放弃"
++        );
++        assert!(b.counts.is_empty(), "放弃连计数一起清");
++        assert!(b.locked.contains(&key("bb")), "放弃之后才有的不受影响");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn half_synced_peer_file_is_not_read() {
++        let dir = tmp("half");
++        let c = headless();
++        let mut a = pc(&dir, "A");
++        // 最后一行没写完（没有换行）。
++        std::fs::write(
++            dir.join("sheet_order-B.tsv"),
++            "k\ts\taa\t99\t1\t乙\t乙\t甲\nk\ts\tbb\t99\t1\t\t",
++        )
++        .unwrap();
++        a.sync(&c);
++        assert!(a.locked.is_empty() && a.seen.is_empty());
++        std::fs::write(
++            dir.join("sheet_order-B.tsv"),
++            "k\ts\taa\t99\t1\t\t\nk\ts\tbb\t99\t1\t\t\n",
++        )
++        .unwrap();
++        a.sync(&c);
++        assert!(a.locked.contains(&key("aa")) && a.locked.contains(&key("bb")));
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn legacy_file_is_read_with_its_modification_time() {
++        let dir = tmp("legacy");
++        let old = dir.join("sheet_order.tsv");
++        std::fs::write(&old, "c\ts\taa\t式\t3\nl\ts\taa\np\ts\tbb\t戈\t工\t戈\n").unwrap();
++        let w = Worker::load(Some(old));
++        assert_eq!(w.counts.len(), 1);
++        assert!(w.locked.contains(&key("aa")));
++        assert_eq!(w.pending[&key("bb")].moved, "戈");
++        assert!(w.stamps[&key("aa")] > 0, "旧记录补上文件修改时间当操作时间");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn pending_order_follows_to_the_other_pc_through_the_sheet() {
++        let id = format!("zz_two_pcs_{}", std::process::id());
++        let root = std::env::temp_dir().join(&id);
++        let data = root.join("data");
++        let table = root.join(&id);
++        let _ = std::fs::remove_dir_all(&root);
++        std::fs::create_dir_all(data.join("schemas")).unwrap();
++        std::fs::create_dir_all(&table).unwrap();
++        let xlsx = table.join("码表.xlsx");
++        write_xlsx(
++            &xlsx,
++            &[
++                &["编码", "候选1", "候选2", "候选3"],
++                &["aaaa", "工", "七", "戈"],
++            ],
++        );
++        std::fs::write(
++            data.join(format!("schemas/{id}.schema.toml")),
++            format!(
++                "[schema]\nid = \"{id}\"\nname = \"测\"\n[engine]\ntype = \"codetable\"\n\
++                 [engine.codetable]\nmax_code_length = 4\nbase_sort = \"weight\"\n\
++                 [[dictionaries]]\nid = \"{id}_m\"\npath = '{}'\n\
++                 type = \"rime_codetable\"\ndefault = true\n",
++                xlsx.display()
++            ),
++        )
++        .unwrap();
++        let mut cfg = Config::default();
++        cfg.schema.available = vec![id.clone()];
++        cfg.schema.active = id.clone();
++        let store = Arc::new(Store::open(root.join("user.redb")).unwrap());
++        let c = Coordinator::new_headless_with_store(cfg, Some(data.as_path()), store);
++        assert!(c.engine_mgr.prewarm_schema(&id));
++
++        let sync = root.join("sync");
++        std::fs::create_dir_all(&sync).unwrap();
++        let mut a = pc(&sync, "A");
++        let mut b = pc(&sync, "B");
++        a.handle(
++            &c,
++            Msg::Manual {
++                schema: id.clone(),
++                code: "aaaa".into(),
++                word: "戈".into(),
++                visible: vec!["工".into(), "戈".into(), "七".into()],
++            },
++        );
++        assert_eq!(a.waiting(), 1);
++        b.sync(&c);
++        let k = (id.clone(), "aaaa".to_string());
++        assert_eq!(
++            b.pending[&k].wanted,
++            ["工", "戈", "七"],
++            "B 读到了 A 的调序"
++        );
++        assert!(b.locked.contains(&k));
++        let rec = c
++            .store
++            .as_ref()
++            .unwrap()
++            .get_shadow_rules(&id, "aaaa")
++            .unwrap();
++        assert!(
++            rec.is_some_and(|r| !r.pinned.is_empty()),
++            "B 这边顺序也跟上了"
++        );
++        // B 再把它调回表格原来的顺序：A 读到后暂存被清掉。
++        b.handle(
++            &c,
++            Msg::Reset {
++                schema: id.clone(),
++                code: "aaaa".into(),
++            },
++        );
++        assert_eq!(b.waiting(), 0);
++        a.sync(&c);
++        assert_eq!(a.waiting(), 0);
++        assert!(!a.locked.contains(&k));
++
++        // 第一次处理事件时：换到码表旁「调序数据」里本机的文件，旧位置读到的状态带过去，旧文件不动。
++        let legacy = root.join("sheet_order.tsv");
++        std::fs::write(&legacy, "l\tzz\tcc\n").unwrap();
++        let mut w = Worker::load(Some(legacy.clone()));
++        w.auto_locate = true;
++        w.handle(&c, Msg::Retry);
++        let own = w.state_file.clone().unwrap();
++        assert_eq!(own.parent().unwrap(), table.join(SYNC_DIR));
++        assert!(own.exists());
++        assert!(w.locked.contains(&("zz".to_string(), "cc".to_string())));
++        assert!(
++            std::fs::read_to_string(&legacy)
++                .unwrap()
++                .contains("l\tzz\tcc")
++        );
++        let _ = std::fs::remove_dir_all(&root);
++        if let Some(cache) = Config::cache_dir() {
++            let _ = std::fs::remove_dir_all(cache.join(&id));
++        }
++    }
++}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
 new file mode 100644
-index 0000000..f51fdc6
+index 0000000..61f88c7
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,336 @@
 +//! 临时调序（自改版）：只在内存里记本时段的使用，出候选时叠加。
 +//!
 +//! - 同一编码下同一个词用满设定次数（`keys.sheet_temp_hits`，默认 1）就提到前面，最近用的在最前。
@@ -3249,6 +4234,19 @@ index 0000000..f51fdc6
 +        }
 +        self.refresh_config_in_memory(|c| c.input.auto_chinese_after_punct.enabled = on);
 +        self.push_custom_en_punct_config(0);
++    }
++
++    /// 菜单「引号按前文判断左右」。DLL 只在开着时才读光标前的文字，所以要把开关推给它。
++    pub(crate) fn toggle_quote_by_context(&self) {
++        let on = !self.rt().config.input.punct.quote_by_context;
++        if let Err(e) = Config::set_user_value(
++            &["input", "punct", "quote_by_context"],
++            toml::Value::Boolean(on),
++        ) {
++            warn!("引号按前文判断左右: 保存开关失败: {e}");
++        }
++        self.refresh_config_in_memory(|c| c.input.punct.quote_by_context = on);
++        self.push_quote_context_config(0);
 +    }
 +
 +    /// 菜单「临时调序清零时间」。
@@ -5045,10 +6043,10 @@ index bc2ee96..9f1a5ad 100644
      }
  
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..6f28a68 100644
+index 4687140..63101a9 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-@@ -165,6 +165,149 @@ impl Drop for ProbeGate {
+@@ -165,6 +165,156 @@ impl Drop for ProbeGate {
  }
  
  impl Coordinator {
@@ -5077,11 +6075,12 @@ index 4687140..6f28a68 100644
 +                bound && keys.add_sheet_word_enabled,
 +            )
 +        };
-+        let (temp_count, auto_chinese) = {
++        let (temp_count, auto_chinese, quote_ctx) = {
 +            let rt = self.rt();
 +            (
 +                rt.config.keys.sheet_temp_count,
 +                rt.config.input.auto_chinese_after_punct.enabled,
++                rt.config.input.punct.quote_by_context,
 +            )
 +        };
 +        let hit_items = (0u8..)
@@ -5141,6 +6140,12 @@ index 4687140..6f28a68 100644
 +                true,
 +                auto_chinese,
 +            ),
++            M::leaf(
++                "引号按前文判断左右",
++                cmd(MenuCmd::ToggleQuoteByContext),
++                true,
++                quote_ctx,
++            ),
 +            M::leaf("词频排行", cmd(MenuCmd::OpenWordFreq), true, false),
 +        ]
 +    }
@@ -5198,7 +6203,7 @@ index 4687140..6f28a68 100644
      /// 候选窗空白处被双击（`UiEvent::CandidateDoubleClick`）：开关打开时截候选窗到剪贴板。
      ///
      /// 与右键菜单「截图到剪贴板」走同一条 UI 命令，Toast 与失败文案也就同一套。
-@@ -252,6 +395,40 @@ impl Coordinator {
+@@ -252,6 +402,41 @@ impl Coordinator {
              }
              MenuCmd::RestartService => self.restart_service(),
              MenuCmd::SyncNow => self.sync_now(),
@@ -5221,6 +6226,7 @@ index 4687140..6f28a68 100644
 +            MenuCmd::SheetTempHits(i) => self.set_sheet_temp_hits_index(i),
 +            MenuCmd::ToggleSheetTempCount => self.toggle_sheet_temp_count(),
 +            MenuCmd::ToggleAutoChineseAfterPunct => self.toggle_auto_chinese_after_punct(),
++            MenuCmd::ToggleQuoteByContext => self.toggle_quote_by_context(),
 +            MenuCmd::UndoSheetDelete => {
 +                self.sheet_order_send(crate::coordinator::sheet_order::Msg::Undo)
 +            }
@@ -5239,7 +6245,7 @@ index 4687140..6f28a68 100644
              MenuCmd::OpenSettings => self.open_settings(None),
              MenuCmd::OpenDictionary => self.open_dictionary(),
              MenuCmd::OpenAbout => self.open_settings(Some("about")),
-@@ -1955,7 +2132,18 @@ impl Coordinator {
+@@ -1955,7 +2140,18 @@ impl Coordinator {
                  self.soft_keyboard_menu_item(),
              ]);
          }
@@ -5259,7 +6265,7 @@ index 4687140..6f28a68 100644
          // 立即同步单独一组，放在重载配置 / 重启服务之上
          if self.sync_enabled() {
              items.push(M::leaf(
-@@ -1973,6 +2161,22 @@ impl Coordinator {
+@@ -1973,6 +2169,22 @@ impl Coordinator {
              M::submenu("应用独立配置", per_app_children),
              M::submenu("高级", advanced_children),
              M::separator(),
@@ -5282,7 +6288,7 @@ index 4687140..6f28a68 100644
              M::leaf("词库管理...", cmd(MenuCmd::OpenDictionary), true, false),
              M::leaf("设置...", cmd(MenuCmd::OpenSettings), true, false),
              M::separator(),
-@@ -2312,6 +2516,8 @@ impl Coordinator {
+@@ -2312,6 +2524,8 @@ impl Coordinator {
              Some(t) => self.delete_blocks_word(&sc.schema, t),
              None => wind_store::shadow::is_blockable_word(cand.freq_text()),
          });
@@ -5291,7 +6297,7 @@ index 4687140..6f28a68 100644
          drop(state);
  
          let op = |o: CandidateOp| MenuKind::Op(o);
-@@ -2394,13 +2600,25 @@ impl Coordinator {
+@@ -2394,13 +2608,25 @@ impl Coordinator {
                  None => (candidate_delete_menu(&cand, blocks_word).0, false),
              };
              let has_rule = has_rule && !emoji;
@@ -5319,10 +6325,130 @@ index 4687140..6f28a68 100644
                  ),
                  M::leaf(
 diff --git a/wind_input/crates/wind-coordinator/src/handle_punct.rs b/wind_input/crates/wind-coordinator/src/handle_punct.rs
-index 85bd148..b774b24 100644
+index 85bd148..ba42baa 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_punct.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_punct.rs
-@@ -749,6 +749,33 @@ impl Coordinator {
+@@ -109,7 +109,7 @@ impl Coordinator {
+     ///
+     /// `prev_char` 为光标前一字符的 UTF-16 单元（0=不可用），用于数字后智能判定。
+     pub(crate) fn convert_punct(&self, state: &State, ch: char, prev_char: u16) -> String {
+-        self.convert_punct_latin(state, ch, prev_char, Self::latin_before_idle(state))
++        self.convert_punct_latin(state, ch, prev_char, Self::latin_before_idle(state), "")
+     }
+ 
+     /// 顶屏出口的标点转换：标点紧跟在 `committed`（被顶出的候选 / 原码）后面上屏，「英文后」
+@@ -125,10 +125,65 @@ impl Coordinator {
+             Some(c) => wind_punct::spacing::classify(c) == wind_punct::spacing::CharClass::Latin,
+             None => Self::latin_before_idle(state),
+         };
+-        self.convert_punct_latin(state, ch, prev_char, latin)
++        self.convert_punct_latin(state, ch, prev_char, latin, committed)
+     }
+ 
+-    fn convert_punct_latin(&self, state: &State, ch: char, prev_char: u16, latin: bool) -> String {
++    /// 自改版：引号按光标前的文字判断左右。把这种引号的交替态钉成该出的那一边，
++    /// 之后走原来的转换流水线。`committed` 是同一次按键里先顶出去的候选 / 原码（它在引号之前）。
++    ///
++    /// 不介入的情况：开关关着、不是引号键、没有前文（读不到 / 旧 DLL / 32 位程序）、
++    /// 自动配对正在管这对引号（见 [`Self::pin_quote_left_if_paired`]）。
++    /// 读到空串但输入法刚在这个程序里打过字（`seq_char` 有值）= 读取不可信，也不介入，
++    /// 否则会把「读不出来」当成「前面什么都没有」而恒出左引号。
++    fn apply_quote_context(
++        &self,
++        state: &State,
++        ch: char,
++        committed: &str,
++        punct: &wind_config::config::PunctConfig,
++        conv: &mut wind_transform::punctuation::PunctuationConverter,
++    ) {
++        if ch != '"' && ch != '\'' {
++            return;
++        }
++        if !state.chinese_punct || !self.rt().config.input.punct.quote_by_context {
++            return;
++        }
++        let Some((text, seq_char)) = self
++            .quote_context_text
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .clone()
++        else {
++            return;
++        };
++        if text.is_empty()
++            && committed.is_empty()
++            && seq_char != 0
++            && seq_char != wind_ipc::protocol::SEQ_CHAR_UNKNOWN
++        {
++            return;
++        }
++        if self.quote_pair_active(state, ch) {
++            return;
++        }
++        let Some((l, r)) =
++            wind_punct::quote_forms(punct, state.chinese_punct, state.full_width, ch)
++        else {
++            return;
++        };
++        let before = format!("{text}{committed}");
++        conv.set_quote_left(ch, !wind_punct::quote_needs_right(&before, &l, &r));
++    }
++
++    fn convert_punct_latin(
++        &self,
++        state: &State,
++        ch: char,
++        prev_char: u16,
++        latin: bool,
++        committed: &str,
++    ) -> String {
+         // 小键盘恒半角的主收口：整条流水线跳过；`ch` 进来时已是 ASCII 原形，原样返回。
+         if self.numpad_raw_output(state) {
+             return ch.to_string();
+@@ -136,6 +191,7 @@ impl Coordinator {
+         let bundle = self.rt();
+         let punct = self.effective_punct(&bundle, state);
+         let mut conv = self.punct.lock().unwrap_or_else(|e| e.into_inner());
++        self.apply_quote_context(state, ch, committed, &punct, &mut conv);
+         wind_punct::convert_punct_ctx(
+             &mut conv,
+             &punct,
+@@ -157,6 +213,18 @@ impl Coordinator {
+     /// 否则引号自定义成 `「」` 后判定不命中却照样配对插入。多字符自定义值不能充当配对符，返回 false。
+     /// 须在标点流水线之前调用：钉的是本次转换的输入态。
+     pub(crate) fn pin_quote_left_if_paired(&self, state: &State, ch: char) -> bool {
++        if !self.quote_pair_active(state, ch) {
++            return false;
++        }
++        self.punct
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .pin_quote_left(ch);
++        true
++    }
++
++    /// `ch` 是引号、且其当前左右形在生效配对表里构成一对（无副作用判定）。
++    pub(crate) fn quote_pair_active(&self, state: &State, ch: char) -> bool {
+         let bundle = self.rt();
+         let Some((l, r)) = wind_punct::quote_forms(
+             &self.effective_punct(&bundle, state),
+@@ -172,14 +240,7 @@ impl Coordinator {
+         let Some(pairs) = self.active_pairs(state.chinese_punct) else {
+             return false;
+         };
+-        if !pairs.contains(&(l, r)) {
+-            return false;
+-        }
+-        self.punct
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner())
+-            .pin_quote_left(ch);
+-        true
++        pairs.contains(&(l, r))
+     }
+ 
+     /// 智能符号模式判定时限（非法值回退 500ms）。
+@@ -749,6 +810,33 @@ impl Coordinator {
          Some(Self::commit_action(piece, false))
      }
  
@@ -5372,10 +6498,10 @@ index 2aeb60a..c89194d 100644
  pub(crate) mod source_scan;
 diff --git a/wind_input/crates/wind-coordinator/src/sheet_reload_windows.rs b/wind_input/crates/wind-coordinator/src/sheet_reload_windows.rs
 new file mode 100644
-index 0000000..222c4e6
+index 0000000..acbba42
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/sheet_reload_windows.rs
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,194 @@
 +//! 表格词库（.xlsx）保存后自动重载 —— Windows 文件变动通知，**不轮询**。
 +//!
 +//! 启动时把各表格所在的文件夹登记给系统（`FindFirstChangeNotificationW`），然后阻塞在
@@ -5409,7 +6535,7 @@ index 0000000..222c4e6
 +use wind_engine::sheet_watch::{ChangeTracker, QUIET_MS, stamp_of, watch_dirs};
 +
 +use crate::coordinator::Coordinator;
-+use crate::coordinator::sheet_order::Msg;
++use crate::coordinator::sheet_order::{Msg, SYNC_DIR};
 +
 +/// 启动监视线程（只在桌面生产构造器里调用一次）。
 +pub(crate) fn spawn(coordinator: &Arc<Coordinator>) {
@@ -5472,8 +6598,17 @@ index 0000000..222c4e6
 +    let mut tracker = ChangeTracker::new();
 +    tracker.changed(&paths, stamp_of);
 +
++    // 多台电脑各写各的调序数据：码表旁的「调序数据」文件夹也要盯，坚果云把另一台电脑的文件
++    // 同步过来时会来通知（事件驱动，不轮询）。文件夹不存在就先建。
++    let mut dirs: Vec<PathBuf> = watch_dirs(&paths);
++    let extra: Vec<PathBuf> = dirs.iter().map(|d| d.join(SYNC_DIR)).collect();
++    for d in &extra {
++        let _ = std::fs::create_dir_all(d);
++    }
++    dirs.extend(extra);
++
 +    let mut handles = Vec::new();
-+    for dir in watch_dirs(&paths) {
++    for dir in dirs {
 +        let wide: Vec<u16> = dir
 +            .as_os_str()
 +            .to_string_lossy()
@@ -9112,11 +10247,174 @@ index 0000000..bf8bf36
 +    assert!(m.reload_sheet_schema(&id));
 +    assert_eq!(texts(&m, "aaaa"), ["弋"]);
 +}
+diff --git a/wind_input/crates/wind-ipc/src/codec.rs b/wind_input/crates/wind-ipc/src/codec.rs
+index 7c71c67..5114e18 100644
+--- a/wind_input/crates/wind-ipc/src/codec.rs
++++ b/wind_input/crates/wind-ipc/src/codec.rs
+@@ -62,6 +62,32 @@ pub fn decode_key_payload(payload: &[u8]) -> Result<KeyPayload, CodecError> {
+     })
+ }
+ 
++/// 取按键载荷尾部附带的「光标前文字」（自改版，引号按前文判断左右）。
++///
++/// 布局：固定 20 字节 `KeyPayload` 之后跟 `count(u16 LE)` + `count` 个 UTF-16LE 单元。
++/// 旧 DLL 不带尾巴 → None；尾巴长度对不上（残缺）也当没有，不 panic。
++pub fn decode_key_tail_text(payload: &[u8]) -> Option<String> {
++    let tail = payload.get(KeyPayload::SIZE..)?;
++    let count = u16::from_le_bytes([*tail.first()?, *tail.get(1)?]) as usize;
++    let body = tail.get(2..2 + count * 2)?;
++    let units: Vec<u16> = body
++        .chunks_exact(2)
++        .map(|b| u16::from_le_bytes([b[0], b[1]]))
++        .collect();
++    Some(String::from_utf16_lossy(&units))
++}
++
++/// 编码尾巴（测试与对拍用，DLL 侧由 C++ 自己拼）。
++pub fn encode_key_tail_text(text: &str) -> Vec<u8> {
++    let units: Vec<u16> = text.encode_utf16().take(u16::MAX as usize).collect();
++    let mut out = Vec::with_capacity(2 + units.len() * 2);
++    out.extend_from_slice(&(units.len() as u16).to_le_bytes());
++    for u in units {
++        out.extend_from_slice(&u.to_le_bytes());
++    }
++    out
++}
++
+ /// 从载荷字节解码 FocusGainedPayload
+ pub fn decode_focus_gained(payload: &[u8]) -> Result<FocusGainedPayload, CodecError> {
+     FocusGainedPayload::from_bytes(payload).ok_or(CodecError::BufferTooShort {
+@@ -1372,6 +1398,11 @@ pub fn encode_ctrl_space_toggle_value(enabled: bool) -> Vec<u8> {
+     vec![enabled as u8]
+ }
+ 
++/// 编码「引号按前文判断左右」开关（对齐 TSF `OnSyncConfig` 的 CONFIG_KEY_QUOTE_CONTEXT）。格式：enabled(u8)。
++pub fn encode_quote_context_value(enabled: bool) -> Vec<u8> {
++    vec![enabled as u8]
++}
++
+ /// 编码空格行自定义映射的列掩码（对齐 TSF `OnSyncConfig` 的 CONFIG_KEY_SPACE_CUSTOM_COLS）。
+ /// 格式：mask(u8)。
+ pub fn encode_space_custom_cols_value(mask: u8) -> Vec<u8> {
+diff --git a/wind_input/crates/wind-ipc/src/codec_tests.rs b/wind_input/crates/wind-ipc/src/codec_tests.rs
+index 58abd3b..210e6bf 100644
+--- a/wind_input/crates/wind-ipc/src/codec_tests.rs
++++ b/wind_input/crates/wind-ipc/src/codec_tests.rs
+@@ -516,3 +516,42 @@ fn multiline_commit_value_is_one_byte() {
+     assert_eq!(encode_multiline_commit_value(false), vec![0]);
+     assert_eq!(encode_multiline_commit_value(true), vec![1]);
+ }
++
++#[test]
++fn key_tail_text_roundtrip_and_tolerance() {
++    let base = KeyPayload {
++        key_code: 0xDE,
++        scan_code: 0,
++        modifiers: 0,
++        event_type: 0,
++        toggles: 0,
++        event_seq: 0,
++        prev_char: 0,
++        seq_char: 0,
++    }
++    .to_bytes();
++    // 没尾巴（旧 DLL）→ None，主体照常解。
++    assert_eq!(decode_key_tail_text(&base), None);
++    assert!(decode_key_payload(&base).is_ok());
++    // 带尾巴：主体照常解，文字原样取回（含 BMP 外字符）。
++    let mut with = base.to_vec();
++    with.extend(encode_key_tail_text("他说\u{201C}你好😀"));
++    assert!(decode_key_payload(&with).is_ok());
++    assert_eq!(
++        decode_key_tail_text(&with).as_deref(),
++        Some("他说\u{201C}你好😀")
++    );
++    // 空文字（读到了但前面没东西）≠ 没带。
++    let mut empty = base.to_vec();
++    empty.extend(encode_key_tail_text(""));
++    assert_eq!(decode_key_tail_text(&empty).as_deref(), Some(""));
++    // 残缺尾巴：只有 1 字节 / 声明长度大于实际 → None，不 panic。
++    let mut cut = base.to_vec();
++    cut.push(5);
++    assert_eq!(decode_key_tail_text(&cut), None);
++    let mut lie = base.to_vec();
++    lie.extend([3, 0, 0x41, 0]);
++    assert_eq!(decode_key_tail_text(&lie), None);
++    // 18 字节旧布局：没有尾巴可言。
++    assert_eq!(decode_key_tail_text(&base[..18]), None);
++}
+diff --git a/wind_input/crates/wind-ipc/src/protocol.rs b/wind_input/crates/wind-ipc/src/protocol.rs
+index 91ac273..4951ab7 100644
+--- a/wind_input/crates/wind-ipc/src/protocol.rs
++++ b/wind_input/crates/wind-ipc/src/protocol.rs
+@@ -505,6 +505,10 @@ pub const CONFIG_KEY_CTRL_SPACE_TOGGLE: &str = "ctrl_space_toggle";
+ /// （集合为空 = 不额外吃）。判据须与 `wind_punct::custom_english_punct_chars`
+ /// 同源，漂移即「吃了再吐」丢键。
+ pub const CONFIG_KEY_CUSTOM_EN_PUNCT: &str = "custom_en_punct";
++/// 「引号按前文判断左右」开关同步键名（自改版）。格式 `enabled(u8)`。开着时 DLL 在按下引号键
++/// 前同步读光标前最多 500 个字符，附在 `CMD_KEY_EVENT` 载荷的 20 字节固定部分之后
++/// （`count(u16 LE)` + UTF-16LE）。DLL 每次重连从关起步，握手必推。旧 DLL 不认该键、忽略。
++pub const CONFIG_KEY_QUOTE_CONTEXT: &str = "quote_context";
+ /// 「中文模式下产物就是原样半角 ASCII、该由 TSF 直接透传」的标点集合同步键名。
+ /// 与 `CONFIG_KEY_CUSTOM_EN_PUNCT` 共用编码格式（count(u8) + UTF-16LE 字符数组）。
+ ///
 diff --git a/wind_input/crates/wind-punct/src/lib.rs b/wind_input/crates/wind-punct/src/lib.rs
-index d48f150..11515bf 100644
+index d48f150..b3c8bc2 100644
 --- a/wind_input/crates/wind-punct/src/lib.rs
 +++ b/wind_input/crates/wind-punct/src/lib.rs
-@@ -227,6 +227,24 @@ pub fn participates(cfg: &InputConfig, cn: &str) -> bool {
+@@ -91,6 +91,51 @@ pub fn quote_forms(
+     Some((pick(left_key, def_left), pick(right_key, def_right)))
+ }
+ 
++/// 按光标前的文字判断下一个引号该出右形（true）还是左形（false）。
++///
++/// 只看 `before` 里最后一个换行之后的部分；`left`/`right` 是这种引号当前的实际左右形
++/// （取自 [`quote_forms`]，含自定义）。有没配上对的左形 → 出右形。左右形相同（自定义成同一个
++/// 字符）时按奇偶判断。夹在两个 ASCII 字母之间的右单引号 `’` 是撇号（don’t），不算收引号。
++pub fn quote_needs_right(before: &str, left: &str, right: &str) -> bool {
++    if left.is_empty() || right.is_empty() {
++        return false;
++    }
++    let line = before.rsplit(['\r', '\n']).next().unwrap_or("");
++    let same = left == right;
++    let mut depth: u32 = 0;
++    let mut prev: Option<char> = None;
++    let mut i = 0;
++    while i < line.len() {
++        let rest = &line[i..];
++        let ch = rest.chars().next().unwrap_or(' ');
++        if rest.starts_with(left) {
++            if same {
++                depth = if depth > 0 { depth - 1 } else { 1 };
++            } else {
++                depth += 1;
++            }
++            i += left.len();
++            prev = Some(ch);
++            continue;
++        }
++        if rest.starts_with(right) {
++            let next = rest[right.len()..].chars().next();
++            let apostrophe = right == "\u{2019}"
++                && prev.is_some_and(|p| p.is_ascii_alphabetic())
++                && next.is_some_and(|n| n.is_ascii_alphabetic());
++            if !apostrophe {
++                depth = depth.saturating_sub(1);
++            }
++            i += right.len();
++            prev = Some(ch);
++            continue;
++        }
++        prev = Some(ch);
++        i += ch.len_utf8();
++    }
++    depth > 0
++}
++
+ /// 「英文半角列有自定义覆盖」的源字符集合（去重、升序）。
+ ///
+ /// 英文半角下 DLL 默认透传标点键，引擎收不到，英半列会成死格。core 把这个集合推给 DLL，
+@@ -227,6 +272,24 @@ pub fn participates(cfg: &InputConfig, cn: &str) -> bool {
      !cn.is_empty() && cfg.symbol.smart_chars.contains(cn)
  }
  
@@ -9141,6 +10439,65 @@ index d48f150..11515bf 100644
  /// 英文智能符号：源字符 `ch`（键本身的 ASCII 标点）是否在 `symbol.english_chars` 里。
  ///
  /// 与中文侧 [`participates`] 按产物判定刻意不同：推给 DLL 的吃键集必须是源字符（见
+diff --git a/wind_input/crates/wind-punct/src/lib_tests.rs b/wind_input/crates/wind-punct/src/lib_tests.rs
+index 10bfbc1..f79b900 100644
+--- a/wind_input/crates/wind-punct/src/lib_tests.rs
++++ b/wind_input/crates/wind-punct/src/lib_tests.rs
+@@ -507,3 +507,54 @@ fn passthrough_excludes_smart_symbol_and_pair_chars() {
+     let got3 = chinese_passthrough_punct_chars(&conv, &c3);
+     assert!(got3.contains(&'@'), "配对开关关着，光有表不该挡住透传");
+ }
++
++mod quote_context {
++    use super::super::quote_needs_right;
++
++    const L: &str = "\u{201C}";
++    const R: &str = "\u{201D}";
++
++    #[test]
++    fn open_left_means_right_next() {
++        assert!(!quote_needs_right("", L, R));
++        assert!(!quote_needs_right("他说", L, R));
++        assert!(quote_needs_right("他说\u{201C}你好", L, R));
++        assert!(!quote_needs_right("他说\u{201C}你好\u{201D}", L, R));
++        assert!(quote_needs_right("\u{201C}a\u{201D}\u{201C}b", L, R));
++    }
++
++    #[test]
++    fn only_current_line_counts() {
++        assert!(!quote_needs_right("\u{201C}上一段没收\n新的一行", L, R));
++        assert!(!quote_needs_right("\u{201C}上一段没收\r\n新的一行", L, R));
++        assert!(quote_needs_right("上一行\n\u{201C}这行开着", L, R));
++    }
++
++    #[test]
++    fn stray_right_never_goes_negative() {
++        assert!(!quote_needs_right("\u{201D}\u{201D}", L, R));
++        assert!(quote_needs_right("\u{201D}\u{201C}x", L, R));
++    }
++
++    #[test]
++    fn apostrophe_between_letters_is_not_a_closing_quote() {
++        let (l, r) = ("\u{2018}", "\u{2019}");
++        assert!(quote_needs_right("\u{2018}don\u{2019}t", l, r));
++        assert!(!quote_needs_right("\u{2018}don\u{2019}t\u{2019}", l, r));
++        assert!(!quote_needs_right("\u{2018}x\u{2019}", l, r));
++    }
++
++    #[test]
++    fn custom_forms_and_same_char() {
++        assert!(quote_needs_right("看「这里", "「", "」"));
++        assert!(!quote_needs_right("看「这里」", "「", "」"));
++        // 左右同形：按奇偶。
++        assert!(quote_needs_right("a|b", "|", "|"));
++        assert!(!quote_needs_right("a|b|", "|", "|"));
++        // 多字符形也能数。
++        assert!(quote_needs_right("x<<y", "<<", ">>"));
++        assert!(!quote_needs_right("x<<y>>", "<<", ">>"));
++        // 空形不判断。
++        assert!(!quote_needs_right("abc", "", R));
++    }
++}
 diff --git a/wind_input/crates/wind-store/AGENTS.md b/wind_input/crates/wind-store/AGENTS.md
 index f3b3eb5..b4b340a 100644
 --- a/wind_input/crates/wind-store/AGENTS.md
@@ -9621,6 +10978,26 @@ index 32058c8..071e0a4 100644
      #[serde(default)]
      pub grip: ViewNode,
      #[serde(default)]
+diff --git a/wind_input/crates/wind-transform/src/punctuation.rs b/wind_input/crates/wind-transform/src/punctuation.rs
+index 6ec74c1..7d065ea 100644
+--- a/wind_input/crates/wind-transform/src/punctuation.rs
++++ b/wind_input/crates/wind-transform/src/punctuation.rs
+@@ -124,6 +124,15 @@ impl PunctuationConverter {
+         }
+     }
+ 
++    /// 按前文把某种引号的下一次输出钉成左（`left=true`）或右（自改版：引号按前文判断左右）。
++    pub fn set_quote_left(&mut self, c: char, left: bool) {
++        match c {
++            '\'' => self.single_quote_left = left,
++            '"' => self.double_quote_left = left,
++            _ => {}
++        }
++    }
++
+     /// 无状态中文标点映射（非引号部分），供 to_chinese / peek 共用。
+     fn static_chinese(c: char) -> Option<String> {
+         match c {
 diff --git a/wind_input/crates/wind-ui-types/src/command.rs b/wind_input/crates/wind-ui-types/src/command.rs
 index 9b9ff82..3018e18 100644
 --- a/wind_input/crates/wind-ui-types/src/command.rs
@@ -9667,10 +11044,10 @@ index b43bad3..ae546ad 100644
  pub use toolbar::*;
 +pub use word_freq::*;
 diff --git a/wind_input/crates/wind-ui-types/src/menu.rs b/wind_input/crates/wind-ui-types/src/menu.rs
-index 520b42c..0da5878 100644
+index 520b42c..d8c5098 100644
 --- a/wind_input/crates/wind-ui-types/src/menu.rs
 +++ b/wind_input/crates/wind-ui-types/src/menu.rs
-@@ -109,6 +109,46 @@ pub enum MenuCmd {
+@@ -109,6 +109,48 @@ pub enum MenuCmd {
      RestartService,
      /// 立即同步数据（仅数据同步启用时出现在菜单里）
      SyncNow,
@@ -9704,6 +11081,8 @@ index 520b42c..0da5878 100644
 +    ToggleSheetTempCount,
 +    /// 英文标点后切回中文（自改版）。
 +    ToggleAutoChineseAfterPunct,
++    /// 中文引号按前文判断左右（自改版）。
++    ToggleQuoteByContext,
 +    /// 恢复开启自动调序前的顺序（自改版）。
 +    RestoreSheetOrder,
 +    /// 撤销上次从码表删除的词（自改版）。
@@ -9717,7 +11096,7 @@ index 520b42c..0da5878 100644
      /// 打开用户数据目录（配置/词库等用户数据所在目录）
      OpenConfigDir,
      /// 打开应用程序目录（exe 所在目录，高级菜单）
-@@ -307,6 +347,26 @@ impl MenuKind {
+@@ -307,6 +349,27 @@ impl MenuKind {
                  MenuCmd::TooltipCopyLine => 135,
                  MenuCmd::TooltipCommitLine => 136,
                  MenuCmd::SyncNow => 137,
@@ -9736,6 +11115,7 @@ index 520b42c..0da5878 100644
 +                MenuCmd::SheetTempHits(i) => 160 + i as i32,
 +                MenuCmd::ToggleSheetTempCount => 164,
 +                MenuCmd::ToggleAutoChineseAfterPunct => 165,
++                MenuCmd::ToggleQuoteByContext => 166,
 +                MenuCmd::RestoreSheetOrder => 146,
 +                MenuCmd::UndoSheetDelete => 147,
 +                MenuCmd::WriteSheetOrder => 148,
@@ -9744,7 +11124,7 @@ index 520b42c..0da5878 100644
                  MenuCmd::IconBadgeStyle(i) => 10000 + i as i32,
                  MenuCmd::SoftKeyboardPage(i) => 11000 + i as i32,
                  MenuCmd::InputDiagToggleSection(i) => 8000 + i as i32,
-@@ -383,6 +443,26 @@ impl MenuKind {
+@@ -383,6 +446,27 @@ impl MenuKind {
              135 => MenuCmd::TooltipCopyLine,
              136 => MenuCmd::TooltipCommitLine,
              137 => MenuCmd::SyncNow,
@@ -9763,6 +11143,7 @@ index 520b42c..0da5878 100644
 +            160..=163 => MenuCmd::SheetTempHits((id - 160) as u8),
 +            164 => MenuCmd::ToggleSheetTempCount,
 +            165 => MenuCmd::ToggleAutoChineseAfterPunct,
++            166 => MenuCmd::ToggleQuoteByContext,
 +            146 => MenuCmd::RestoreSheetOrder,
 +            147 => MenuCmd::UndoSheetDelete,
 +            148 => MenuCmd::WriteSheetOrder,
@@ -9920,10 +11301,10 @@ index c397d5c..054e119 100644
                          if let Some(h) = input_diag_hud.as_ref() {
                              h.copy_text();
 diff --git a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-index a9fd82b..cb3c3b4 100644
+index a9fd82b..b947c0d 100644
 --- a/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
 +++ b/wind_input/crates/wind-ui/src/manager_menu_id_tests.rs
-@@ -16,6 +16,28 @@ fn menu_cmd_id_roundtrip() {
+@@ -16,6 +16,29 @@ fn menu_cmd_id_roundtrip() {
          MenuCmd::ReloadConfig,
          MenuCmd::RestartService,
          MenuCmd::SyncNow,
@@ -9944,6 +11325,7 @@ index a9fd82b..cb3c3b4 100644
 +        MenuCmd::SheetTempHits(3),
 +        MenuCmd::ToggleSheetTempCount,
 +        MenuCmd::ToggleAutoChineseAfterPunct,
++        MenuCmd::ToggleQuoteByContext,
 +        MenuCmd::RestoreSheetOrder,
 +        MenuCmd::UndoSheetDelete,
 +        MenuCmd::WriteSheetOrder,

@@ -43,6 +43,11 @@ if ($Step -eq 'test') {
     # 英文标点后切回中文
     Run 'cargo test -p wind-punct'
     Run 'cargo test -p wind-coordinator --lib auto_chinese'
+    # 引号按前文判断左右 / 两台电脑各写各的调序数据
+    Run 'cargo test -p wind-ipc'
+    Run 'cargo test -p wind-bridge'
+    Run 'cargo test -p wind-coordinator --lib quote_context'
+    Run 'cargo test -p wind-coordinator --lib two_pcs'
     exit 0
 }
 

@@ -1,5 +1,35 @@
+diff --git a/wind_tsf/include/BinaryProtocol.h b/wind_tsf/include/BinaryProtocol.h
+index 5fb38a6..8c9b298 100644
+--- a/wind_tsf/include/BinaryProtocol.h
++++ b/wind_tsf/include/BinaryProtocol.h
+@@ -820,6 +820,11 @@ constexpr const char* CONFIG_KEY_EXTENSION_KEY_OBSERVE = "extension_key_observe"
+ // 「英文半角列有自定义标点映射」的源字符集合。英文半角下 DLL 默认透传标点键，core 收不到，
+ // 据此集合精确吃下这些键转发给 core。为空（默认）= 不额外吃。格式：count(u8) + [ch:u16(LE)]...
+ constexpr const char* CONFIG_KEY_CUSTOM_EN_PUNCT = "custom_en_punct";
++// 「引号按前文判断左右」开关（自改版）。格式：enabled(u8)，默认关，重连从关起步，core 握手必推。
++// 开着时按下引号键（VK_OEM_7，无 Ctrl/Alt）前同步读光标前最多 kQuoteContextMaxChars 个 UTF-16 单元，
++// 附在 CMD_KEY_EVENT 载荷的 20 字节固定部分之后：count(u16 LE) + count 个 UTF-16LE 单元。读不到就不附。
++constexpr const char* CONFIG_KEY_QUOTE_CONTEXT = "quote_context";
++constexpr int32_t kQuoteContextMaxChars = 500;
+ // 中文模式下产物就是原样半角 ASCII、DLL 该直接透传的标点集合（与上一个键方向相反）。
+ // 吃下再原样吐回时，CUAS 桥接的宿主会把字符码当虚拟键码解释（如 `#`→VK_END），见
+ // docs/architecture/smart-symbol-compat-notes.md「产物不变的标点要透传」。
+diff --git a/wind_tsf/include/IPCClient.h b/wind_tsf/include/IPCClient.h
+index 799ff0c..c52cbbf 100644
+--- a/wind_tsf/include/IPCClient.h
++++ b/wind_tsf/include/IPCClient.h
+@@ -154,7 +154,8 @@ public:
+     // seqChar: last char of the IME's own input sequence (InputSequenceChar.h, 0 if unknown)
+     BOOL SendKeyEvent(uint32_t keyCode, uint32_t scanCode, uint32_t modifiers, uint8_t eventType,
+                       uint8_t toggles = 0, uint16_t eventSeq = 0, uint16_t prevChar = 0,
+-                      uint16_t seqChar = 0);
++                      uint16_t seqChar = 0,
++                      const std::wstring* textBeforeCaret = nullptr);
+ 
+     // Send commit request (barrier mechanism for Space/Enter/number selection)
+     // Returns TRUE if request was sent successfully
 diff --git a/wind_tsf/include/KeyEventSink.h b/wind_tsf/include/KeyEventSink.h
-index c13fd91..80779aa 100644
+index c13fd91..70ac61c 100644
 --- a/wind_tsf/include/KeyEventSink.h
 +++ b/wind_tsf/include/KeyEventSink.h
 @@ -4,6 +4,7 @@
@@ -38,6 +68,15 @@ index c13fd91..80779aa 100644
      uint32_t _pendingKeyUpKey;   // Key code of pending KeyUp toggle key
      uint32_t _pendingKeyUpModifiers; // Modifiers when KeyDown was pressed
      DWORD    _pendingKeyDownTime;    // GetTickCount() when toggle key was pressed down
+@@ -522,6 +530,8 @@ private:
+     // 宿主（IDEA 代码提示），兜底切换也随之不走。每次重连从默认起步，握手时服务端必推。
+     // 判据见 CtrlSpacePolicy.h。写在 IPC 读线程、读在 TSF 线程，故 atomic。
+     std::atomic<bool> _ctrlSpaceToggleEnabled{wind::ctrlspace::kDefaultEnabled};
++    // 引号按前文判断左右（core 经 CONFIG_KEY_QUOTE_CONTEXT 下发）。关着时不读光标前文字。
++    std::atomic<bool> _quoteContextEnabled{false};
+ 
+     // 配对插入走按键注入提交（服务端经 CONFIG_KEY_PAIR_VIA_COMP 下发，compat
+     // `pair_via_comp` 覆盖全局 `input.auto_pair.commit_via_composition`，默认关 = 直写）。
 diff --git a/wind_tsf/include/KeyUpMirrorPolicy.h b/wind_tsf/include/KeyUpMirrorPolicy.h
 new file mode 100644
 index 0000000..f2a8e0f
@@ -119,8 +158,71 @@ index 0000000..f2a8e0f
 +};
 +
 +} // namespace wind::keyupmirror
+diff --git a/wind_tsf/include/TextService.h b/wind_tsf/include/TextService.h
+index 1633c36..a3794f9 100644
+--- a/wind_tsf/include/TextService.h
++++ b/wind_tsf/include/TextService.h
+@@ -306,6 +306,9 @@ public:
+     // 扩展旁路上报据此一个键都不报（隐私），而上面那个是吃键闸门，管的是输入行为。
+     BOOL IsPasswordScope() const;
+     void SetPasswordSuppressEnabled(BOOL bEnabled) { _passwordSuppressEnabled = bEnabled; }
++    // 同步只读：取焦点文档里光标（选区起点）之前最多 maxChars 个 UTF-16 单元（自改版，引号按前文判断左右）。
++    // 失败（无焦点文档、宿主占着文档锁、密码框）返回 FALSE 且 out 为空；成功时 out 可以是空串（文档开头）。
++    BOOL ReadTextBeforeCaret(std::wstring& out, LONG maxChars);
+     // 诊断快照采集开关（core 经 CONFIG_KEY_DIAG_SNAPSHOT 推；默认关）。
+     void SetDiagSnapshotEnabled(BOOL bEnabled) { _diagSnapshotEnabled = bEnabled; }
+     // 窗口标题采集开关（core 经 CONFIG_KEY_COMPAT_TITLE_MATCH 推「本进程可能命中标题规则」；默认关）。
+diff --git a/wind_tsf/src/IPCClient.cpp b/wind_tsf/src/IPCClient.cpp
+index 4a34de8..e27635e 100644
+--- a/wind_tsf/src/IPCClient.cpp
++++ b/wind_tsf/src/IPCClient.cpp
+@@ -5,6 +5,7 @@
+ #include <sstream>
+ #include <cstdarg>
+ #include <cstring>
++#include <algorithm>
+ #include <vector>
+ #include <string>
+ 
+@@ -845,7 +846,8 @@ BOOL CIPCClient::_SendBinaryMessage(uint16_t command, const void* payload, uint3
+ // ============================================================================
+ 
+ BOOL CIPCClient::SendKeyEvent(uint32_t keyCode, uint32_t scanCode, uint32_t modifiers, uint8_t eventType,
+-                              uint8_t toggles, uint16_t eventSeq, uint16_t prevChar, uint16_t seqChar)
++                              uint8_t toggles, uint16_t eventSeq, uint16_t prevChar, uint16_t seqChar,
++                              const std::wstring* textBeforeCaret)
+ {
+     if (!_ShouldAttemptOperation())
+     {
+@@ -872,8 +874,24 @@ BOOL CIPCClient::SendKeyEvent(uint32_t keyCode, uint32_t scanCode, uint32_t modi
+     _LogDebug(L"Sending key event: keyCode=0x%X, mods=0x%X, type=%d, toggles=0x%X, seq=%d, prevChar=0x%X, seqKnown=%d",
+               keyCode, modifiers, eventType, toggles, eventSeq, prevChar, (seqChar != 0 && seqChar != 0xFFFF) ? 1 : 0);
+ 
+-    if (!_SendBinaryMessage(CMD_KEY_EVENT, &payload, sizeof(payload)))
+-        return FALSE;
++    if (textBeforeCaret == nullptr)
++    {
++        if (!_SendBinaryMessage(CMD_KEY_EVENT, &payload, sizeof(payload)))
++            return FALSE;
++    }
++    else
++    {
++        // 光标前文字尾巴：20 字节固定部分之后 count(u16 LE) + UTF-16LE。旧 core 只读前 20 字节，多出的忽略。
++        const size_t units = (std::min)(textBeforeCaret->length(), (size_t)0xFFFF);
++        std::vector<uint8_t> buf(sizeof(payload) + 2 + units * 2);
++        memcpy(buf.data(), &payload, sizeof(payload));
++        buf[sizeof(payload)] = (uint8_t)(units & 0xFF);
++        buf[sizeof(payload) + 1] = (uint8_t)((units >> 8) & 0xFF);
++        if (units > 0)
++            memcpy(buf.data() + sizeof(payload) + 2, textBeforeCaret->data(), units * 2);
++        if (!_SendBinaryMessage(CMD_KEY_EVENT, buf.data(), (uint32_t)buf.size()))
++            return FALSE;
++    }
+     // 按键已在本连接往来（含陈旧句柄自愈后的新连接）：之后的过期重试不得再发 IME_ACTIVATED。
+     _stateEstablished = TRUE;
+     return TRUE;
 diff --git a/wind_tsf/src/KeyEventSink.cpp b/wind_tsf/src/KeyEventSink.cpp
-index f97cec3..59b962e 100644
+index f97cec3..d75faf8 100644
 --- a/wind_tsf/src/KeyEventSink.cpp
 +++ b/wind_tsf/src/KeyEventSink.cpp
 @@ -1719,6 +1719,9 @@ STDAPI CKeyEventSink::OnTestKeyUp(ITfContext* pContext, WPARAM wParam, LPARAM lP
@@ -143,6 +245,175 @@ index f97cec3..59b962e 100644
      return S_OK;
  }
  
+@@ -2278,8 +2284,19 @@ BOOL CKeyEventSink::_SendKeyToService(uint32_t keyCode, uint32_t modifiers, uint
+         WIND_LOG_DEBUG(L"passthrough_before_key: 上一次按键送达后有键进了宿主，随本事件上报\n");
+     }
+ 
++    // 引号按前文判断左右：只在开关开着、按下引号键（无 Ctrl/Alt）时同步读一次光标前的文字，随键附给 core。
++    // 读不到（宿主占着文档锁、不支持）就不附，core 退回一左一右交替。文字是用户内容，不进日志。
++    std::wstring quoteBefore;
++    BOOL haveQuoteBefore = FALSE;
++    if (isKeyDown && keyCode == VK_OEM_7 && _quoteContextEnabled.load() &&
++        (modifiers & (KEYMOD_CTRL | KEYMOD_ALT | KEYMOD_WIN)) == 0)
++    {
++        haveQuoteBefore = _pTextService->ReadTextBeforeCaret(quoteBefore, kQuoteContextMaxChars);
++        WIND_LOG_DEBUG_FMT(L"quote_context: read=%d len=%zu\n", haveQuoteBefore ? 1 : 0, quoteBefore.length());
++    }
++
+     BOOL result = pIPCClient->SendKeyEvent(keyCode, scanCode, modifiers, eventType, toggles, eventSeq, prevChar,
+-                                           _seqChar);
++                                           _seqChar, haveQuoteBefore ? &quoteBefore : nullptr);
+     if (result && isKeyDown)
+         _observeGate.OnSentToCore(keyCode); // 核心会自己给扩展报这一键，旁路不再报
+     // 发送失败必须把位放回：漏报是唯一不可接受的方向（服务端会把下一按判成 press2，删掉用户刚打的字）。
+@@ -2996,6 +3013,13 @@ void CKeyEventSink::OnSyncConfig(const std::string& key, const std::vector<uint8
+         _pairViaComposition.store(enabled);
+         WIND_LOG_INFO_FMT(L"Pair via composition updated: enabled=%d\n", enabled ? 1 : 0);
+     }
++    else if (key == CONFIG_KEY_QUOTE_CONTEXT)
++    {
++        // 格式：enabled(u8)（对齐 Rust encode_quote_context_value）。空值视为畸形，保持原状。
++        if (value.empty()) return;
++        _quoteContextEnabled.store(value[0] != 0);
++        WIND_LOG_INFO_FMT(L"Quote context updated: enabled=%d\n", value[0] != 0 ? 1 : 0);
++    }
+     else if (key == CONFIG_KEY_CTRL_SPACE_TOGGLE)
+     {
+         // 格式：enabled(u8)（对齐 Rust encode_ctrl_space_toggle_value）。
+diff --git a/wind_tsf/src/TextService.cpp b/wind_tsf/src/TextService.cpp
+index 0fa6012..383e5a1 100644
+--- a/wind_tsf/src/TextService.cpp
++++ b/wind_tsf/src/TextService.cpp
+@@ -4968,6 +4968,129 @@ BOOL CTextService::RefreshTextInputContext()
+     return _hasTextInputContext;
+ }
+ 
++// 只读 edit session：取光标（选区起点）之前最多 maxChars 个 UTF-16 单元。只读不改文档。
++class CReadBeforeCaretEditSession : public ITfEditSession
++{
++public:
++    CReadBeforeCaretEditSession(ITfContext* pContext, std::wstring* pOut, LONG maxChars, BOOL* pOk)
++        : _refCount(1), _pContext(pContext), _pOut(pOut), _maxChars(maxChars), _pOk(pOk)
++    {
++        if (_pContext)
++            _pContext->AddRef();
++    }
++    ~CReadBeforeCaretEditSession()
++    {
++        if (_pContext)
++            _pContext->Release();
++    }
++
++    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override
++    {
++        if (ppvObj == nullptr)
++            return E_INVALIDARG;
++        *ppvObj = nullptr;
++        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITfEditSession))
++            *ppvObj = static_cast<ITfEditSession*>(this);
++        if (*ppvObj)
++        {
++            AddRef();
++            return S_OK;
++        }
++        return E_NOINTERFACE;
++    }
++
++    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&_refCount); }
++    STDMETHODIMP_(ULONG) Release() override
++    {
++        LONG cr = InterlockedDecrement(&_refCount);
++        if (cr == 0)
++            delete this;
++        return cr;
++    }
++
++    STDMETHODIMP DoEditSession(TfEditCookie ec) override
++    {
++        if (_pContext == nullptr || _pOut == nullptr || _pOk == nullptr)
++            return E_FAIL;
++        TF_SELECTION sel = {};
++        ULONG fetched = 0;
++        if (FAILED(_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) || fetched == 0 ||
++            sel.range == nullptr)
++            return E_FAIL;
++        ITfRange* pRange = nullptr;
++        HRESULT hr = sel.range->Clone(&pRange);
++        sel.range->Release();
++        if (FAILED(hr) || pRange == nullptr)
++            return E_FAIL;
++        // 选区有内容时以选区起点为「光标」：收成空区间，起点往前推，终点留在光标处。
++        hr = pRange->Collapse(ec, TF_ANCHOR_START);
++        LONG shifted = 0;
++        if (SUCCEEDED(hr))
++            hr = pRange->ShiftStart(ec, -_maxChars, &shifted, nullptr);
++        if (SUCCEEDED(hr))
++        {
++            std::wstring text;
++            if (shifted < 0)
++            {
++                text.resize((size_t)(-shifted));
++                ULONG got = 0;
++                hr = pRange->GetText(ec, 0, &text[0], (ULONG)(-shifted), &got);
++                if (SUCCEEDED(hr))
++                    text.resize(got);
++            }
++            if (SUCCEEDED(hr))
++            {
++                *_pOut = std::move(text);
++                *_pOk = TRUE;
++            }
++        }
++        pRange->Release();
++        return S_OK;
++    }
++
++private:
++    LONG _refCount;
++    ITfContext* _pContext;
++    std::wstring* _pOut;
++    LONG _maxChars;
++    BOOL* _pOk;
++};
++
++BOOL CTextService::ReadTextBeforeCaret(std::wstring& out, LONG maxChars)
++{
++    out.clear();
++    // 密码框里的文字是秘密：连读都不读。
++    if (_pThreadMgr == nullptr || maxChars <= 0 || IsPasswordScope())
++        return FALSE;
++    ITfDocumentMgr* pDocMgr = nullptr;
++    if (FAILED(_pThreadMgr->GetFocus(&pDocMgr)) || pDocMgr == nullptr)
++        return FALSE;
++    ITfContext* pCtx = nullptr;
++    HRESULT hr = pDocMgr->GetTop(&pCtx);
++    pDocMgr->Release();
++    if (FAILED(hr) || pCtx == nullptr)
++        return FALSE;
++
++    BOOL ok = FALSE;
++    CReadBeforeCaretEditSession* pES = new CReadBeforeCaretEditSession(pCtx, &out, maxChars, &ok);
++    if (pES != nullptr)
++    {
++        HRESULT hrSession = S_OK;
++        hr = pCtx->RequestEditSession(_tfClientId, pES, TF_ES_SYNC | TF_ES_READ, &hrSession);
++        if (FAILED(hr) || FAILED(hrSession))
++        {
++            // 只记结果码；文字是用户内容，不进日志。
++            WIND_LOG_DEBUG_FMT(L"ReadTextBeforeCaret: RequestEditSession hr=0x%08X hrSession=0x%08X", hr, hrSession);
++            ok = FALSE;
++        }
++        pES->Release();
++    }
++    pCtx->Release();
++    if (!ok)
++        out.clear();
++    return ok;
++}
++
+ // 读取焦点文档的 TSF InputScope 集合，编码为 bitmask（bit N = 枚举值 N 存在）。
+ // 失败/无 InputScope 时返回 0（视为 IS_DEFAULT/未知）。详见 CQueryInputScopeEditSession。
+ UINT64 CTextService::_QueryInputScopeMask(ITfDocumentMgr* pDocMgr)
 diff --git a/wind_tsf/tests/key_up_mirror_test.cpp b/wind_tsf/tests/key_up_mirror_test.cpp
 new file mode 100644
 index 0000000..3d54adf
