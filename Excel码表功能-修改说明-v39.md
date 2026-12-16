@@ -23,7 +23,7 @@
 ### 验证
 - 新增 `coordinator/shift_keep_tests.rs` 6 项：默认关、开着时有编码只上屏并留在中文、`commit_on_switch` 关着也上屏、大写标志生效、无编码时正常切换且再按回中文、指定目标的切换不受影响。
 - 本机（Linux）`cargo test -p wind-coordinator --lib` 1607 项全过，`wind-ui-types` / `wind-config` / `wind-ui` 菜单相关测试全过；`rustfmt --edition 2024` 已处理。补丁在干净 v0.136.0 上 `git apply --check` 通过，且与 v38 补丁相比只多出本次改动（新增 1 个测试文件，旧补丁只有 1 行被替换）。
-- 云端构建：**待推送后运行**（本版尚未推送）。
+- 云端构建 49720101098 成功（含 Windows 测试与编译）。
 
 ### 部署
 - 只替换 `wind_input.exe`，重启输入法；菜单「码表工具 → 其他」里勾选后立即生效，不用重启。
