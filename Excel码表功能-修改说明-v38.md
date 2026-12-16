@@ -35,7 +35,7 @@
 
 ### 验证
 - 新增测试：`wind-punct` 引号判断 5 组、`wind-ipc` 尾巴编解码 1 组、`wind-coordinator` `quote_context_tests` 6 项、`sheet_order_tests::two_pcs` 8 项（次数相加、冲突副本过滤、不回写不循环、最新操作为准、放弃传播、半截文件不读、旧文件迁移、暂存顺序经表格传到另一台）。
-- `CI=1 cargo test` 覆盖 `wind-coordinator` / `wind-config` / `wind-punct` / `wind-ipc` / `wind-bridge` / `wind-ui-types` / `wind-ui` / `wind-dict` / `wind-transform`，全过（`mode_comment_e2e_tests` 偶发失败，单独重跑通过）。两个补丁在干净 v0.136.0 上能套用且结果与工作树一致。
+- `CI=1 cargo test` 覆盖 `wind-coordinator` / `wind-config` / `wind-punct` / `wind-ipc` / `wind-bridge` / `wind-ui-types` / `wind-ui` / `wind-dict` / `wind-transform`，全过（`mode_comment_e2e_tests` 偶发失败，单独重跑通过）。两个补丁在干净 v0.136.0 上能套用且结果与工作树一致。云端构建 49698701778 成功（含 Windows 测试，C++ 的 DLL 也编译通过）。
 - **DLL 与 Windows 专属代码（文件通知）本机无法编译或运行**，只经云端构建和一次独立通读检查；实际能否读到前文、两台电脑同步，**需实机确认**。
 
 ### 部署
