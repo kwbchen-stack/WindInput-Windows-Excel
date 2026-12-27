@@ -29,7 +29,7 @@
 
 ### 验证
 - 本机（Linux）`wind-coordinator` 1623 项、`wind-ui` 542 项、`wind-config`、`wind-dict`、`wind-ui-types` 测试通过；补丁在干净 v0.136.0 上 `git apply --check` 通过。`ci.ps1` 增加 `sheet_long` 测试。
-- **Windows 专属代码（定时器、鼠标移出、键盘输入、窗口绘制）本机无法编译**，须经云端构建；面板外观、输入框、下拉、动画**需实机确认**。
+- **Windows 专属代码（定时器、鼠标移出、键盘输入、窗口绘制）本机无法编译**，已由云端构建 52109575956 编译通过（含 Windows 测试）；面板外观、输入框、下拉、动画**需实机确认**。
 
 ### 部署
 - 只替换 `wind_input.exe`，重启输入法。
