@@ -61,7 +61,7 @@ Copy-Item $Exe $Out
 if (-not $Dll -or -not (Test-Path $Dll)) { throw '缺少 wind_tsf.dll（-Dll）' }
 Copy-Item $Dll $Out
 $installDir = Join-Path $PSScriptRoot '..\install'
-foreach ($f in 'install.ps1', 'wubi86.schema.toml', '双击-替换核心程序.bat', '双击-还原原版.bat') {
+foreach ($f in 'install.ps1', 'wubi86.schema.toml', '双击-替换核心程序.bat', '双击-还原原版.bat', 'underline.ps1', '双击-去掉下划线.bat', '双击-还原下划线设置.bat') {
     Copy-Item (Join-Path $installDir $f) $Out
 }
 $v = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path (Join-Path $Out 'wind_input.exe')).Path)
