@@ -23,7 +23,7 @@
 
 ### 验证
 - 本机（Linux）`wind-coordinator`、`wind-ui`、`wind-ui-types`、`wind-config`、`wind-dict` 测试通过（`mode_comment_e2e_tests` 偶发失败，单独重跑通过）；两个补丁在干净 v0.136.0 上能套用。
-- Windows 专属绘制与 PowerShell 脚本本机无法验证，**尚未推送、未云端构建、未实机**。
+- 云端构建 52246725812 成功（含 Windows 测试、编译、脚本语法检查）。**尚未实机**。
 
 ---
 
