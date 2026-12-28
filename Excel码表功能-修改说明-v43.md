@@ -28,7 +28,7 @@
 
 ### 验证
 - 本机（Linux）`CI=1 cargo test -p wind-coordinator -p wind-ui -p wind-ui-types -p wind-config -p wind-dict` 共 5066 项全过；两个补丁在干净 v0.136.0 上能套用。
-- **尚未云端构建，尚未实机**：按钮动画、圆圈与输入框操作、下拉需实机确认。
+- 云端构建 52237364333 成功（含 Windows 测试与编译）。**尚未实机**：按钮动画、圆圈与输入框操作、下拉需实机确认。
 
 ---
 
