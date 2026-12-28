@@ -1,5 +1,5 @@
 diff --git a/data/config.toml b/data/config.toml
-index 76a9da2..f62dc4f 100644
+index 76a9da2..cc4de9f 100644
 --- a/data/config.toml
 +++ b/data/config.toml
 @@ -606,6 +606,13 @@ password_force_english = true
@@ -26,7 +26,7 @@ index 76a9da2..f62dc4f 100644
  # 英文单词后直出英文的标点字符集，不含 ,;!?，因为中文句子里英文词后常接中文逗号。
  latin_smart_list = "./_:@"
  # 自定义标点映射总开关；custom_mappings 留空时全部走内置转换。
-@@ -1170,6 +1180,35 @@ toggle_t2s = "none"
+@@ -1170,6 +1180,36 @@ toggle_t2s = "none"
  activate_ime = "ctrl+shift+["
  # 截屏的快捷键。
  take_screenshot = "ctrl+shift+f11"
@@ -51,9 +51,10 @@ index 76a9da2..f62dc4f 100644
 +sheet_temp_hits = 1
 +# 临时调序按天清零：每个词距最后一次使用超过这么多天失效（记录存在码表旁「调序数据」文件夹）；0 = 按分钟 / 当天。
 +sheet_temp_days = 0
-+# 清零时间编辑框：填的数（0 = 没填）、单位是否为天、是否用它。
++# 清零时间编辑框：填的数（0 = 没填）、单位是否为天 / 是否为年、是否用它。
 +sheet_temp_custom = 0
 +sheet_temp_custom_days = false
++sheet_temp_custom_years = false
 +sheet_temp_custom_on = false
 +# 永久调序：比前一个词多用几次就超过它（面板里可选 1/2/3/5）。
 +sheet_lead = 3
@@ -62,7 +63,7 @@ index 76a9da2..f62dc4f 100644
  # 软键盘面板的开关键，清空表示不绑（面板仍可从工具栏与主菜单打开）。
  # 默认绑定写在这里而不是 key_actions：key_actions 逐键深合并，本文件里的条目用户在设置页
  # 删掉后每次加载都会被合并回来；本字段是普通标量，清空即禁用。
-@@ -1752,6 +1791,9 @@ track_english = true
+@@ -1752,6 +1792,9 @@ track_english = true
  # 打字速度的修正系数，只作用于速度展示，不影响任何字数统计。
  # 打错后退格重打会让字符计两遍而耗时只算一遍，速度恒偏高，所以默认取小于 1 做折价；填 1 或更大会让显示值偏离真实手速。
  speed_factor = 0.85
@@ -195,7 +196,7 @@ index 7257444..0e68b79 100644
              let t0 = std::time::Instant::now();
              let action = handler.handle_key_event_policed(&data);
 diff --git a/wind_input/crates/wind-config/src/config.rs b/wind_input/crates/wind-config/src/config.rs
-index eb04c50..122ad32 100644
+index eb04c50..1377518 100644
 --- a/wind_input/crates/wind-config/src/config.rs
 +++ b/wind_input/crates/wind-config/src/config.rs
 @@ -1497,6 +1497,9 @@ impl BoundAction {
@@ -278,7 +279,7 @@ index eb04c50..122ad32 100644
              latin_smart_list: default_latin_smart_punct_list(),
              custom_enabled: false,
              custom_mappings: HashMap::new(),
-@@ -4980,6 +5018,53 @@ pub struct KeysConfig {
+@@ -4980,6 +5018,56 @@ pub struct KeysConfig {
      pub quick_input_select: String,
      #[serde(default = "default_take_screenshot")]
      pub take_screenshot: String,
@@ -317,9 +318,12 @@ index eb04c50..122ad32 100644
 +    /// 清零时间编辑框里填的数；0 = 没填。
 +    #[serde(default)]
 +    pub sheet_temp_custom: u32,
-+    /// 编辑框的单位：`true` = 天，`false` = 分钟。
++    /// 编辑框的单位：`true` = 天，`false` = 分钟（单位为年时见下一项）。
 +    #[serde(default)]
 +    pub sheet_temp_custom_days: bool,
++    /// 编辑框的单位是年（1 年按 365 天）。
++    #[serde(default)]
++    pub sheet_temp_custom_years: bool,
 +    /// 清零时间是否用编辑框里的值。
 +    #[serde(default)]
 +    pub sheet_temp_custom_on: bool,
@@ -332,7 +336,7 @@ index eb04c50..122ad32 100644
      /// 软键盘面板开关热键。
      ///
      /// 默认绑定住在本字段而不是 [`Self::key_actions`]：那张表四层深合并表达不了删除，写在 L2 的
-@@ -5099,6 +5184,35 @@ fn default_toggle_t2s() -> String {
+@@ -5099,6 +5187,35 @@ fn default_toggle_t2s() -> String {
  fn default_take_screenshot() -> String {
      "ctrl+shift+f11".to_string()
  }
@@ -368,7 +372,7 @@ index eb04c50..122ad32 100644
  fn default_softkeyboard() -> String {
      "ctrl+shift+k".to_string()
  }
-@@ -5277,6 +5391,21 @@ impl Default for KeysConfig {
+@@ -5277,6 +5394,22 @@ impl Default for KeysConfig {
              delete_candidate: default_delete_candidate(),
              quick_input_select: default_quick_input_select(),
              take_screenshot: default_take_screenshot(),
@@ -384,13 +388,14 @@ index eb04c50..122ad32 100644
 +            sheet_temp_days: 0,
 +            sheet_temp_custom: 0,
 +            sheet_temp_custom_days: false,
++            sheet_temp_custom_years: false,
 +            sheet_temp_custom_on: false,
 +            sheet_lead: default_sheet_lead(),
 +            sheet_single_first: default_sheet_single_first(),
              softkeyboard: default_softkeyboard(),
              global_hotkeys: Vec::new(),
              legacy_schema_hotkeys: HashMap::new(),
-@@ -6773,6 +6902,10 @@ pub struct StatsConfig {
+@@ -6773,6 +6906,10 @@ pub struct StatsConfig {
      /// 填 ≥ 1 只会让显示值偏离真实手速。暂不进设置页。
      #[serde(default = "default_speed_factor")]
      pub speed_factor: f32,
@@ -401,7 +406,7 @@ index eb04c50..122ad32 100644
  }
  
  fn default_speed_factor() -> f32 {
-@@ -6785,6 +6918,7 @@ impl Default for StatsConfig {
+@@ -6785,6 +6922,7 @@ impl Default for StatsConfig {
              enabled: true,
              track_english: true,
              speed_factor: default_speed_factor(),
@@ -422,7 +427,7 @@ index 4eb3653..de272bf 100644
          ("toggle_punct", true),
          ("toggle_s2t", true),
 diff --git a/wind_input/crates/wind-config/src/config_schema.rs b/wind_input/crates/wind-config/src/config_schema.rs
-index 9371aea..d915171 100644
+index 9371aea..ab67a41 100644
 --- a/wind_input/crates/wind-config/src/config_schema.rs
 +++ b/wind_input/crates/wind-config/src/config_schema.rs
 @@ -437,11 +437,14 @@ static REGISTRY: &[ConfigField] = &[
@@ -440,7 +445,7 @@ index 9371aea..d915171 100644
      f("input.symbol.smart_mode", Bool),
      f("input.symbol.smart_timeout_ms", Int),
      f("input.symbol.smart_chars", Str),
-@@ -599,6 +602,21 @@ static REGISTRY: &[ConfigField] = &[
+@@ -599,6 +602,22 @@ static REGISTRY: &[ConfigField] = &[
      f("keys.delete_candidate", Str),
      f("keys.quick_input_select", Str),
      f("keys.take_screenshot", Str),
@@ -456,13 +461,14 @@ index 9371aea..d915171 100644
 +    f("keys.sheet_temp_days", Int),
 +    f("keys.sheet_temp_custom", Int),
 +    f("keys.sheet_temp_custom_days", Bool),
++    f("keys.sheet_temp_custom_years", Bool),
 +    f("keys.sheet_temp_custom_on", Bool),
 +    f("keys.sheet_lead", Int),
 +    f("keys.sheet_single_first", Bool),
      f("keys.softkeyboard", Str),
      f("keys.global_hotkeys", StrList),
      // `keys.schema_hotkeys` 已废弃、不登记：改写进 key_actions（`switch_schema:<id>`），无兼容
-@@ -771,6 +789,7 @@ static REGISTRY: &[ConfigField] = &[
+@@ -771,6 +790,7 @@ static REGISTRY: &[ConfigField] = &[
      f("stats.enabled", Bool),
      f("stats.track_english", Bool),
      f("stats.speed_factor", Float),
@@ -1281,10 +1287,10 @@ index 0000000..777100a
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_long.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_long.rs
 new file mode 100644
-index 0000000..1aae7f7
+index 0000000..6a32c32
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_long.rs
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,385 @@
 +//! 临时调序的长期记录（按天清零）：存盘，多台电脑各写各的、读时合并（自改版）。
 +//!
 +//! 文件在码表旁的「调序数据」文件夹，每台电脑一个 `sheet_temp-<电脑名>.tsv`：
@@ -1409,7 +1415,16 @@ index 0000000..1aae7f7
 +    }
 +
 +    pub(crate) fn note(&mut self, key: Key, word: &str, now: u64, days: u32) {
++        self.add(key, word, 1, now, days);
++    }
++
++    /// 记 `n` 次（换档时并入短期记录用 `n > 1`）。
++    pub(crate) fn add(&mut self, key: Key, word: &str, n: u32, now: u64, days: u32) {
 +        let tomb = self.tomb(&key);
++        // 清空 / 手动调序之后别的电脑才作废的旧记录不能复活。
++        if now <= tomb {
++            return;
++        }
 +        let merged = self.merged(&key, days, now);
 +        let going_on = merged.contains_key(word);
 +        // 比同编码里已有的都新，保证「最近用的在最前」。
@@ -1423,12 +1438,38 @@ index 0000000..1aae7f7
 +            .entry(word.to_string())
 +            .or_insert(Rec { count: 0, last: 0 });
 +        r.count = if going_on && r.last > tomb {
-+            r.count.saturating_add(1)
++            r.count.saturating_add(n)
 +        } else {
-+            1
++            n
 +        };
 +        r.last = last;
 +        self.dirty = true;
++    }
++
++    /// 今天用过且没到期的词：`(键, 词, 次数, 时间)`，按时间从早到晚。
++    pub(crate) fn used_today(
++        &self,
++        days: u32,
++        now: DateTime<Local>,
++    ) -> Vec<(Key, String, u32, u64)> {
++        let ms = u64::try_from(now.timestamp_millis()).unwrap_or(0);
++        let today = |at: u64| {
++            i64::try_from(at)
++                .ok()
++                .and_then(DateTime::from_timestamp_millis)
++                .is_some_and(|t| t.with_timezone(&Local).date_naive() == now.date_naive())
++        };
++        let keys: HashSet<&Key> = self.all().flat_map(|d| d.used.keys()).collect();
++        let mut out = Vec::new();
++        for key in keys {
++            for (word, r) in self.merged(key, days, ms) {
++                if today(r.last) {
++                    out.push((key.clone(), word.to_string(), r.count, r.last));
++                }
++            }
++        }
++        out.sort_by_key(|r| r.3);
++        out
 +    }
 +
 +    /// 用满 `hits` 次且没到期的词，最近用的在前。
@@ -4719,7 +4760,7 @@ index 0000000..564cca1
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
 new file mode 100644
-index 0000000..146a4a3
+index 0000000..0474ca8
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
 @@ -0,0 +1,205 @@
@@ -4823,7 +4864,7 @@ index 0000000..146a4a3
 +                    .unwrap_or(usize::MAX)
 +            },
 +            custom: custom_of(keys).0,
-+            custom_days: custom_of(keys).1,
++            custom_unit: custom_of(keys).1,
 +            can_clear_temp: has_temp,
 +            single_first: keys.sheet_single_first,
 +            temp_count: keys.sheet_temp_count,
@@ -4883,7 +4924,7 @@ index 0000000..146a4a3
 +            A::Reset(i) => self.set_sheet_temp_reset(i),
 +            A::Lead(i) => self.set_sheet_lead_index(i),
 +            A::CustomValue(n) => self.set_sheet_temp_custom_value(n),
-+            A::CustomUnit(days) => self.set_sheet_temp_custom_unit(days),
++            A::CustomUnit(unit) => self.set_sheet_temp_custom_unit(unit),
 +            A::ToggleSingleFirst => self.toggle_sheet_single_first(),
 +            A::Confirm(SheetPanelConfirm::ClearTemp) => self.clear_sheet_temp(),
 +            A::ToggleTempCount => self.toggle_sheet_temp_count(),
@@ -4930,10 +4971,10 @@ index 0000000..146a4a3
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel_tests.rs
 new file mode 100644
-index 0000000..adc74fb
+index 0000000..589c57a
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel_tests.rs
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,143 @@
 +use super::*;
 +use std::sync::mpsc::Receiver;
 +
@@ -5031,8 +5072,8 @@ index 0000000..adc74fb
 +    c.open_sheet_panel();
 +    let v = last_view(&rx).unwrap();
 +    assert_eq!(
-+        (v.reset, v.custom, v.custom_days),
-+        (4, 60, false),
++        (v.reset, v.custom, v.custom_unit),
++        (4, 60, wind_ui_types::SheetTimeUnit::Minute),
 +        "旧值进编辑框"
 +    );
 +    // 换到固定项：旧值留在框里。
@@ -5040,9 +5081,12 @@ index 0000000..adc74fb
 +    let v = last_view(&rx).unwrap();
 +    assert_eq!((v.reset, v.custom), (3, 60));
 +    c.on_sheet_panel_action(A::CustomValue(200));
-+    c.on_sheet_panel_action(A::CustomUnit(true));
++    c.on_sheet_panel_action(A::CustomUnit(wind_ui_types::SheetTimeUnit::Day));
 +    let v = last_view(&rx).unwrap();
-+    assert_eq!((v.reset, v.custom, v.custom_days), (4, 200, true));
++    assert_eq!(
++        (v.reset, v.custom, v.custom_unit),
++        (4, 200, wind_ui_types::SheetTimeUnit::Day)
++    );
 +}
 +
 +#[test]
@@ -5076,10 +5120,10 @@ index 0000000..adc74fb
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
 new file mode 100644
-index 0000000..a645184
+index 0000000..adbf6ad
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
-@@ -0,0 +1,542 @@
+@@ -0,0 +1,659 @@
 +//! 临时调序（自改版）：记下本时段的使用，出候选时叠加。
 +//! 按分钟 / 当天清零的记录只在内存（本文件）；按天清零的存盘（[`super::sheet_long`]）。
 +//!
@@ -5095,7 +5139,7 @@ index 0000000..a645184
 +use super::*;
 +use chrono::{DateTime, Local, TimeDelta};
 +use std::collections::HashMap;
-+use wind_ui_types::CandidateOp;
++use wind_ui_types::{CandidateOp, SheetTimeUnit};
 +
 +/// 设置里可选的「用几次就提到前面」。
 +pub(crate) const HITS_OPTIONS: [u32; 4] = [1, 2, 3, 5];
@@ -5127,31 +5171,39 @@ index 0000000..a645184
 +
 +pub(crate) const CUSTOM_INDEX: usize = RESET_PRESETS.len();
 +
-+/// 编辑框的上限。
-+pub(crate) const CUSTOM_MAX: u32 = 999;
++/// 一年按几天算。
++pub(crate) const YEAR_DAYS: u32 = 365;
 +
-+/// 配置 → 编辑框的 `(值, 单位是否为天, 是否选中)`。值 0 = 没填。
++/// 配置 → 编辑框的 `(值, 单位, 是否选中)`。值 0 = 没填。
 +/// 旧版留下的 60 / 120 分钟这类不在固定项里的值，显示在编辑框里。
-+pub(crate) fn custom_of(keys: &wind_config::config::KeysConfig) -> (u32, bool, bool) {
-+    if keys.sheet_temp_custom_on && keys.sheet_temp_custom > 0 {
-+        return (keys.sheet_temp_custom, keys.sheet_temp_custom_days, true);
++pub(crate) fn custom_of(keys: &wind_config::config::KeysConfig) -> (u32, SheetTimeUnit, bool) {
++    let unit = if keys.sheet_temp_custom_years {
++        SheetTimeUnit::Year
++    } else if keys.sheet_temp_custom_days {
++        SheetTimeUnit::Day
++    } else {
++        SheetTimeUnit::Minute
++    };
++    let custom = keys.sheet_temp_custom.min(unit.max());
++    if keys.sheet_temp_custom_on && custom > 0 {
++        return (custom, unit, true);
 +    }
 +    let (days, minutes) = (keys.sheet_temp_days, keys.sheet_temp_minutes);
 +    if days > 0 && !RESET_PRESETS.contains(&Span::Days(days)) {
-+        (days, true, true)
++        (days, SheetTimeUnit::Day, true)
 +    } else if days == 0 && !RESET_PRESETS.contains(&Span::Minutes(minutes)) {
-+        (minutes, false, true)
++        (minutes, SheetTimeUnit::Minute, true)
 +    } else {
-+        (keys.sheet_temp_custom, keys.sheet_temp_custom_days, false)
++        (custom, unit, false)
 +    }
 +}
 +
 +/// 当前生效的清零时间。
 +pub(crate) fn span_of(keys: &wind_config::config::KeysConfig) -> Span {
-+    let (v, days, on) = custom_of(keys);
-+    match (on, days) {
-+        (true, true) => Span::Days(v.min(CUSTOM_MAX)),
-+        (true, false) => Span::Minutes(v.min(CUSTOM_MAX)),
++    match custom_of(keys) {
++        (v, SheetTimeUnit::Minute, true) => Span::Minutes(v.min(999)),
++        (v, SheetTimeUnit::Day, true) => Span::Days(v.min(999)),
++        (v, SheetTimeUnit::Year, true) => Span::Days(v * YEAR_DAYS),
 +        _ if keys.sheet_temp_days > 0 => Span::Days(keys.sheet_temp_days),
 +        _ => Span::Minutes(keys.sheet_temp_minutes),
 +    }
@@ -5159,10 +5211,21 @@ index 0000000..a645184
 +
 +type Key = (String, String);
 +
++/// 内存里一个词的使用记录。
++#[derive(Default, Clone, Copy)]
++struct Use {
++    count: u32,
++    /// 其中从长期记录带过来的次数（并回去时要扣掉，免得重复累计）。
++    carried: u32,
++    /// 最近一次使用的序号与时间（毫秒）。
++    seq: u64,
++    at: u64,
++}
++
 +#[derive(Default)]
 +pub(crate) struct TempOrder {
-+    /// (方案, 编码) → 词 → (次数, 最近一次使用的序号)。
-+    used: HashMap<Key, HashMap<String, (u32, u64)>>,
++    /// (方案, 编码) → 词 → 使用记录。
++    used: HashMap<Key, HashMap<String, Use>>,
 +    seq: u64,
 +    /// 最近一次上屏的时间。
 +    last: Option<DateTime<Local>>,
@@ -5200,7 +5263,47 @@ index 0000000..a645184
 +            .or_default()
 +            .entry(word.to_string())
 +            .or_default();
-+        *e = (e.0.saturating_add(1), seq);
++        e.count = e.count.saturating_add(1);
++        e.seq = seq;
++        e.at = u64::try_from(now.timestamp_millis()).unwrap_or(0);
++    }
++
++    /// 换到按天清零时：取走全部记录，只返回本时段新增的次数，按使用时间从早到晚。
++    fn take_new(&mut self) -> Vec<(Key, String, u32, u64)> {
++        let mut out: Vec<(u64, Key, String, u32, u64)> = Vec::new();
++        for (key, words) in self.used.drain() {
++            for (word, u) in words {
++                let n = u.count.saturating_sub(u.carried);
++                if n > 0 {
++                    out.push((u.seq, key.clone(), word, n, u.at));
++                }
++            }
++        }
++        self.last = None;
++        out.sort_by_key(|r| r.0);
++        out.into_iter()
++            .map(|(_, k, w, n, at)| (k, w, n, at))
++            .collect()
++    }
++
++    /// 从长期记录带过来的词；调用方按使用时间从早到晚给。
++    fn carry_in(&mut self, key: Key, word: String, count: u32, at: u64, now: DateTime<Local>) {
++        self.last = Some(now);
++        self.seq += 1;
++        let u = Use {
++            count,
++            carried: count,
++            seq: self.seq,
++            at,
++        };
++        self.used.entry(key).or_default().insert(word, u);
++    }
++
++    /// 这个编码里有没有带过来的词。
++    fn has_carried(&self, key: &Key) -> bool {
++        self.used
++            .get(key)
++            .is_some_and(|m| m.values().any(|u| u.carried > 0))
 +    }
 +
 +    /// 用满 `hits` 次的词，最近用的在前。
@@ -5210,8 +5313,8 @@ index 0000000..a645184
 +        };
 +        let mut hot: Vec<(u64, &String)> = words
 +            .iter()
-+            .filter(|(_, (n, _))| *n >= hits)
-+            .map(|(w, (_, seq))| (*seq, w))
++            .filter(|(_, u)| u.count >= hits)
++            .map(|(w, u)| (u.seq, w))
 +            .collect();
 +        hot.sort_by(|a, b| b.0.cmp(&a.0));
 +        hot.into_iter().map(|(_, w)| w.clone()).collect()
@@ -5227,14 +5330,14 @@ index 0000000..a645184
 +        self.used
 +            .get(key)
 +            .and_then(|m| m.get(word))
-+            .is_some_and(|(n, _)| *n >= hits)
++            .is_some_and(|u| u.count >= hits)
 +    }
 +
 +    /// 丢掉一个编码的记录。返回它是否影响过次序。
 +    fn forget(&mut self, key: &Key, hits: u32) -> bool {
 +        self.used
 +            .remove(key)
-+            .is_some_and(|m| m.values().any(|(n, _)| *n >= hits))
++            .is_some_and(|m| m.values().any(|u| u.count >= hits))
 +    }
 +
 +    pub(crate) fn clear(&mut self) {
@@ -5391,7 +5494,18 @@ index 0000000..a645184
 +        let key = (schema, state.input_buffer.to_ascii_lowercase());
 +        let hits = self.temp_hits();
 +        let changed = match self.temp_span() {
-+            Span::Minutes(_) => self.temp_order().forget(&key, hits),
++            Span::Minutes(_) => {
++                let mut temp = self.temp_order();
++                let carried = temp.has_carried(&key);
++                let hot = temp.forget(&key, hits);
++                drop(temp);
++                // 带过来的记录在长期那边也要作废，换回去才不会又被提前。
++                if hot && carried {
++                    self.long_order().forget(key.clone(), now_ms());
++                    self.sheet_order_send(sheet_order::Msg::SaveTemp);
++                }
++                hot
++            }
 +            Span::Days(days) => {
 +                // 只在这个编码确实被提前过时删（别的电脑的记录一并作废）。
 +                let mut long = self.long_order();
@@ -5530,10 +5644,49 @@ index 0000000..a645184
 +
 +    /// 清零时间：`index` 是 [`RESET_PRESETS`] 的下标，[`CUSTOM_INDEX`] = 编辑框。
 +    pub(crate) fn set_sheet_temp_reset(&self, index: u8) {
-+        let (value, days, on) = custom_of(&self.rt().config.keys);
++        let before = self.temp_span();
++        self.apply_temp_reset(index);
++        self.sheet_temp_carry(before);
++    }
++
++    /// 换档后把记录带过去：短期（分钟 / 当天）换到按天 → 并入长期记录并存盘；
++    /// 反向 → 今天用过的长期记录在短期档继续生效（长期记录不删）。
++    fn sheet_temp_carry(&self, before: Span) {
++        match (before, self.temp_span()) {
++            (Span::Minutes(minutes), Span::Days(days)) => {
++                let words = {
++                    let mut temp = self.temp_order();
++                    temp.expire(Local::now(), minutes);
++                    temp.take_new()
++                };
++                if words.is_empty() {
++                    return;
++                }
++                let mut long = self.long_order();
++                for (key, word, n, at) in words {
++                    long.add(key, &word, n, at, days);
++                }
++                drop(long);
++                self.sheet_order_send(sheet_order::Msg::SaveTemp);
++            }
++            (Span::Days(days), Span::Minutes(_)) => {
++                let now = Local::now();
++                let words = self.long_order().used_today(days, now);
++                let mut temp = self.temp_order();
++                temp.clear();
++                for (key, word, n, at) in words {
++                    temp.carry_in(key, word, n, at, now);
++                }
++            }
++            _ => {}
++        }
++    }
++
++    fn apply_temp_reset(&self, index: u8) {
++        let (value, unit, on) = custom_of(&self.rt().config.keys);
 +        let index = usize::from(index);
 +        if index == CUSTOM_INDEX {
-+            self.save_temp_custom(value, days, value > 0);
++            self.save_temp_custom(value, unit, value > 0);
 +            return;
 +        }
 +        let Some(&span) = RESET_PRESETS.get(index) else {
@@ -5546,7 +5699,7 @@ index 0000000..a645184
 +        } else {
 +            self.rt().config.keys.sheet_temp_custom
 +        };
-+        self.save_temp_custom(value, days, false);
++        self.save_temp_custom(value, unit, false);
 +        let (minutes, days) = match span {
 +            Span::Minutes(m) => (m, 0),
 +            Span::Days(d) => (self.rt().config.keys.sheet_temp_minutes, d),
@@ -5564,14 +5717,18 @@ index 0000000..a645184
 +        if value == 0 {
 +            return;
 +        }
-+        let (_, days, _) = custom_of(&self.rt().config.keys);
-+        self.save_temp_custom(value.min(CUSTOM_MAX), days, true);
++        let before = self.temp_span();
++        let (_, unit, _) = custom_of(&self.rt().config.keys);
++        self.save_temp_custom(value, unit, true);
++        self.sheet_temp_carry(before);
 +    }
 +
 +    /// 下拉选了单位。
-+    pub(crate) fn set_sheet_temp_custom_unit(&self, days: bool) {
++    pub(crate) fn set_sheet_temp_custom_unit(&self, unit: SheetTimeUnit) {
++        let before = self.temp_span();
 +        let (value, ..) = custom_of(&self.rt().config.keys);
-+        self.save_temp_custom(value, days, value > 0);
++        self.save_temp_custom(value, unit, value > 0);
++        self.sheet_temp_carry(before);
 +    }
 +
 +    fn save_temp_int(&self, name: &str, v: u32) {
@@ -5581,10 +5738,13 @@ index 0000000..a645184
 +        }
 +    }
 +
-+    fn save_temp_custom(&self, value: u32, days: bool, on: bool) {
++    fn save_temp_custom(&self, value: u32, unit: SheetTimeUnit, on: bool) {
++        let value = value.min(unit.max());
++        let (days, years) = (unit == SheetTimeUnit::Day, unit == SheetTimeUnit::Year);
 +        self.save_temp_int("sheet_temp_custom", value);
 +        for (name, v) in [
 +            ("sheet_temp_custom_days", days),
++            ("sheet_temp_custom_years", years),
 +            ("sheet_temp_custom_on", on),
 +        ] {
 +            if let Err(e) = Config::set_user_value(&["keys", name], toml::Value::Boolean(v)) {
@@ -5594,6 +5754,7 @@ index 0000000..a645184
 +        self.refresh_config_in_memory(|c| {
 +            c.keys.sheet_temp_custom = value;
 +            c.keys.sheet_temp_custom_days = days;
++            c.keys.sheet_temp_custom_years = years;
 +            c.keys.sheet_temp_custom_on = on;
 +        });
 +    }
@@ -5624,10 +5785,10 @@ index 0000000..a645184
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp_tests.rs
 new file mode 100644
-index 0000000..5aecb60
+index 0000000..78832ab
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp_tests.rs
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,181 @@
 +use super::*;
 +use chrono::TimeZone;
 +
@@ -5768,6 +5929,46 @@ index 0000000..5aecb60
 +    assert_eq!(promoted_at("abcd", &w, &once, 2), w);
 +    assert_eq!(clamp_hits(0), 1);
 +    assert_eq!(clamp_hits(5), 5);
++}
++
++#[test]
++fn switching_between_short_and_day_spans_carries_the_records_once() {
++    let user = std::env::temp_dir().join(format!("wind_carry-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&user);
++    let (c, _rx) = Coordinator::new_headless_with_ui_at(Config::default(), None, Some(&user));
++    // 长期记录落在本机配置目录，方案名每次不同，免得读到上一次测试留下的记录。
++    let schema = format!("carry-{}-{}", std::process::id(), now_ms());
++    let key: Key = (schema.clone(), "abcd".into());
++    let long_hot = |hits| c.long_order().hot(&key, hits, 15, now_ms());
++    let short_hot = |hits| c.temp_order().hot(&key, hits);
++    let note = |w: &str| c.sheet_temp_note(schema.clone(), "abcd".into(), w);
++
++    c.set_sheet_temp_reset(2); // 当天
++    note("甲词");
++    note("甲词");
++    note("乙词");
++    assert!(long_hot(1).is_empty());
++
++    c.set_sheet_temp_reset(3); // 15天：并入长期记录
++    assert_eq!(long_hot(1), ["乙词", "甲词"]);
++    assert_eq!(long_hot(2), ["甲词"]);
++    assert!(c.temp_order().is_empty());
++
++    c.set_sheet_temp_reset(2); // 换回当天：今天用过的继续生效
++    assert_eq!(short_hot(1), ["乙词", "甲词"]);
++    note("乙词");
++
++    c.set_sheet_temp_reset(3); // 只并回新增的 1 次，不重复累计
++    assert_eq!(long_hot(2), ["乙词", "甲词"]);
++    assert!(long_hot(3).is_empty());
++
++    // 年：1 年 = 365 天，最多 9 年。
++    c.set_sheet_temp_custom_value(30);
++    c.set_sheet_temp_custom_unit(SheetTimeUnit::Year);
++    assert_eq!(c.temp_span(), Span::Days(9 * 365));
++    c.set_sheet_temp_custom_value(1);
++    assert_eq!(c.temp_span(), Span::Days(365));
++    assert_eq!(long_hot(2), ["乙词", "甲词"]);
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
@@ -7486,10 +7687,10 @@ index bc2ee96..9f1a5ad 100644
      }
  
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..63d08b7 100644
+index 4687140..ec54bca 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-@@ -165,6 +165,70 @@ impl Drop for ProbeGate {
+@@ -165,6 +165,72 @@ impl Drop for ProbeGate {
  }
  
  impl Coordinator {
@@ -7513,6 +7714,7 @@ index 4687140..63d08b7 100644
 +                let label = match p {
 +                    Span::Minutes(0) => "当天（第二天清零）".to_string(),
 +                    Span::Minutes(m) => format!("停打 {m} 分钟"),
++                    Span::Days(d) if d % 365 == 0 => format!("{} 年", d / 365),
 +                    Span::Days(d) => format!("{d} 天"),
 +                };
 +                M::leaf(label, cmd(MenuCmd::SheetTempReset(i)), true, p == span)
@@ -7522,6 +7724,7 @@ index 4687140..63d08b7 100644
 +        if !RESET_PRESETS.contains(&span) {
 +            let label = match span {
 +                Span::Minutes(m) => format!("停打 {m} 分钟"),
++                Span::Days(d) if d % 365 == 0 => format!("{} 年", d / 365),
 +                Span::Days(d) => format!("{d} 天"),
 +            };
 +            let custom = crate::coordinator::sheet_temp::CUSTOM_INDEX as u8;
@@ -7560,7 +7763,7 @@ index 4687140..63d08b7 100644
      /// 候选窗空白处被双击（`UiEvent::CandidateDoubleClick`）：开关打开时截候选窗到剪贴板。
      ///
      /// 与右键菜单「截图到剪贴板」走同一条 UI 命令，Toast 与失败文案也就同一套。
-@@ -252,6 +316,44 @@ impl Coordinator {
+@@ -252,6 +318,44 @@ impl Coordinator {
              }
              MenuCmd::RestartService => self.restart_service(),
              MenuCmd::SyncNow => self.sync_now(),
@@ -7605,7 +7808,7 @@ index 4687140..63d08b7 100644
              MenuCmd::OpenSettings => self.open_settings(None),
              MenuCmd::OpenDictionary => self.open_dictionary(),
              MenuCmd::OpenAbout => self.open_settings(Some("about")),
-@@ -1955,7 +2057,18 @@ impl Coordinator {
+@@ -1955,7 +2059,18 @@ impl Coordinator {
                  self.soft_keyboard_menu_item(),
              ]);
          }
@@ -7625,7 +7828,7 @@ index 4687140..63d08b7 100644
          // 立即同步单独一组，放在重载配置 / 重启服务之上
          if self.sync_enabled() {
              items.push(M::leaf(
-@@ -1973,6 +2086,22 @@ impl Coordinator {
+@@ -1973,6 +2088,22 @@ impl Coordinator {
              M::submenu("应用独立配置", per_app_children),
              M::submenu("高级", advanced_children),
              M::separator(),
@@ -7648,7 +7851,7 @@ index 4687140..63d08b7 100644
              M::leaf("词库管理...", cmd(MenuCmd::OpenDictionary), true, false),
              M::leaf("设置...", cmd(MenuCmd::OpenSettings), true, false),
              M::separator(),
-@@ -2312,6 +2441,8 @@ impl Coordinator {
+@@ -2312,6 +2443,8 @@ impl Coordinator {
              Some(t) => self.delete_blocks_word(&sc.schema, t),
              None => wind_store::shadow::is_blockable_word(cand.freq_text()),
          });
@@ -7657,7 +7860,7 @@ index 4687140..63d08b7 100644
          drop(state);
  
          let op = |o: CandidateOp| MenuKind::Op(o);
-@@ -2394,13 +2525,25 @@ impl Coordinator {
+@@ -2394,13 +2527,25 @@ impl Coordinator {
                  None => (candidate_delete_menu(&cand, blocks_word).0, false),
              };
              let has_rule = has_rule && !emoji;
@@ -12539,10 +12742,10 @@ index 520b42c..5b6565c 100644
              8000..=8999 => MenuCmd::InputDiagToggleSection((id - 8000) as u8),
 diff --git a/wind_input/crates/wind-ui-types/src/sheet_panel.rs b/wind_input/crates/wind-ui-types/src/sheet_panel.rs
 new file mode 100644
-index 0000000..5f38464
+index 0000000..b6c1bdb
 --- /dev/null
 +++ b/wind_input/crates/wind-ui-types/src/sheet_panel.rs
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,122 @@
 +//! 自改版：「码表工具」面板的视图数据与动作（窗口在 wind-ui 的 `sheet_panel_window`）。
 +//!
 +//! 同词频排行窗：窗口不存状态，协调器每次整份推 [`SheetPanelView`]，点击只回报动作。
@@ -12563,6 +12766,33 @@ index 0000000..5f38464
 +    Off,
 +    Permanent,
 +    Temp,
++}
++
++/// 清零时间编辑框的单位。
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum SheetTimeUnit {
++    #[default]
++    Minute,
++    Day,
++    Year,
++}
++
++impl SheetTimeUnit {
++    pub fn name(self) -> &'static str {
++        match self {
++            SheetTimeUnit::Minute => "分",
++            SheetTimeUnit::Day => "天",
++            SheetTimeUnit::Year => "年",
++        }
++    }
++
++    /// 编辑框在这个单位下能填的最大值。
++    pub fn max(self) -> u32 {
++        match self {
++            SheetTimeUnit::Year => 9,
++            _ => 999,
++        }
++    }
 +}
 +
 +/// 需要点两次才执行的动作。
@@ -12588,9 +12818,9 @@ index 0000000..5f38464
 +    /// 清零时间固定项的文字与当前下标（等于固定项个数 = 选中编辑框）。
 +    pub reset_options: Vec<String>,
 +    pub reset: usize,
-+    /// 编辑框里的数（0 = 空）与单位是否为天。
++    /// 编辑框里的数（0 = 空）与单位。
 +    pub custom: u32,
-+    pub custom_days: bool,
++    pub custom_unit: SheetTimeUnit,
 +    /// 「清空临时调序」是否可点。
 +    pub can_clear_temp: bool,
 +    /// 「词组不超过单字」。
@@ -12616,8 +12846,8 @@ index 0000000..5f38464
 +    Lead(u8),
 +    /// 编辑框确认了一个数。
 +    CustomValue(u32),
-+    /// 下拉选了单位（`true` = 天）。
-+    CustomUnit(bool),
++    /// 下拉选了单位。
++    CustomUnit(SheetTimeUnit),
 +    ToggleSingleFirst,
 +    ToggleTempCount,
 +    Save,
@@ -12847,10 +13077,10 @@ index a9fd82b..29f109f 100644
          MenuCmd::OpenLogDir,
 diff --git a/wind_input/crates/wind-ui/src/sheet_panel_window.rs b/wind_input/crates/wind-ui/src/sheet_panel_window.rs
 new file mode 100644
-index 0000000..da0f07b
+index 0000000..b491fbd
 --- /dev/null
 +++ b/wind_input/crates/wind-ui/src/sheet_panel_window.rs
-@@ -0,0 +1,1042 @@
+@@ -0,0 +1,1062 @@
 +//! 自改版：「码表工具」面板（左侧分类、右侧内容），框架同 [`crate::word_freq_window`]。
 +//!
 +//! 版面由纯函数 [`layout`] 生成一份控件清单，画图和点击命中都用它，可单测。
@@ -12865,7 +13095,7 @@ index 0000000..da0f07b
 +use std::time::Instant;
 +use wind_ui_types::{
 +    SheetPanelAction as A, SheetPanelConfirm as C, SheetPanelTab as T, SheetPanelView,
-+    SheetSortMode as M,
++    SheetSortMode as M, SheetTimeUnit as U,
 +};
 +
 +/// 窗口尺寸与分区（逻辑像素）。
@@ -12887,6 +13117,8 @@ index 0000000..da0f07b
 +const BLUE: [u8; 4] = [47, 111, 237, 255];
 +const OFF: [u8; 4] = [190, 194, 200, 255];
 +const RED: [u8; 4] = [217, 80, 90, 255];
++const RED_HOVER: [u8; 4] = [190, 52, 64, 255];
++const RED_SHADOW: [u8; 4] = [238, 180, 185, 255];
 +const BTN_BG: [u8; 4] = [238, 240, 243, 255];
 +const WHITE: [u8; 4] = [255, 255, 255, 255];
 +const HOVER_BG: [u8; 4] = [218, 230, 253, 255];
@@ -12898,13 +13130,24 @@ index 0000000..da0f07b
 +#[cfg(windows)]
 +const FRAME_MS: u32 = 15;
 +const ANIM_TIMER: usize = 1;
-+/// 带动画的按钮（都在「码表」页，点了会关面板）。
-+const ANIMATED: [A; 4] = [
-+    A::OpenWordFreq,
-+    A::OpenMainSheet,
-+    A::OpenPendingWords,
-+    A::OpenSortTool,
-+];
++/// 带动画的按钮个数：「码表」页 4 个 + 「调序」页 5 个。
++const ANIMATED: usize = 9;
++
++/// 动画按钮的编号；确认前后是同一个按钮。
++fn slot(a: A) -> Option<usize> {
++    Some(match a {
++        A::OpenWordFreq => 0,
++        A::OpenMainSheet => 1,
++        A::OpenPendingWords => 2,
++        A::OpenSortTool => 3,
++        A::Save => 4,
++        A::ViewPending => 5,
++        A::Ask(C::Discard) | A::Confirm(C::Discard) => 6,
++        A::Ask(C::Restore) | A::Confirm(C::Restore) => 7,
++        A::Ask(C::ClearTemp) | A::Confirm(C::ClearTemp) => 8,
++        _ => return None,
++    })
++}
 +
 +/// 控件种类。
 +#[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12914,14 +13157,12 @@ index 0000000..da0f07b
 +    Tab,
 +    Radio,
 +    Switch,
-+    /// 按钮（`on` = 红色确认态）。
-+    Button,
-+    /// 带动画的蓝边按钮。
++    /// 带动画的蓝边按钮（`on` = 红色确认态）。
 +    Animated,
 +    Close,
 +    /// 清零时间的编辑框（`on` = 正在输入）。
 +    Input,
-+    /// 「分 / 天」下拉的收起态（`on` = 已展开）。
++    /// 「分 / 天 / 年」下拉的收起态（`on` = 已展开）。
 +    Drop,
 +    /// 下拉里的一项（`on` = 当前单位）。
 +    DropItem,
@@ -13125,6 +13366,8 @@ index 0000000..da0f07b
 +    }
 +    // 清零时间：固定项一行，编辑框 + 单位下拉一行
 +    label(out, y0 + 102.0, "清零时间（停打）", false);
++    // 框还空着时点了圆圈 / 输入框：先显示为勾选，没填数就离开则退回原项。
++    let checking = edit.is_some() && v.custom == 0;
 +    for (i, name) in v.reset_options.iter().enumerate() {
 +        out.push(item(
 +            Kind::Radio,
@@ -13133,7 +13376,7 @@ index 0000000..da0f07b
 +            64.0,
 +            BTN_H,
 +            name.clone(),
-+            v.reset == i,
++            v.reset == i && !checking,
 +            Some(A::Reset(i as u8)),
 +        ));
 +    }
@@ -13145,8 +13388,8 @@ index 0000000..da0f07b
 +        18.0,
 +        BTN_H,
 +        "",
-+        v.reset == custom,
-+        (v.custom > 0).then_some(A::Reset(custom as u8)),
++        v.reset == custom || checking,
++        Some(A::Reset(custom as u8)),
 +    ));
 +    let text = match edit {
 +        Some(t) => t.to_string(),
@@ -13169,7 +13412,7 @@ index 0000000..da0f07b
 +        y0 + 132.0,
 +        54.0,
 +        BTN_H,
-+        if v.custom_days { "天" } else { "分" },
++        v.custom_unit.name(),
 +        drop_open,
 +        None,
 +    ));
@@ -13179,7 +13422,7 @@ index 0000000..da0f07b
 +        ("清空临时调序", false, A::Ask(C::ClearTemp))
 +    };
 +    out.push(item(
-+        Kind::Button,
++        Kind::Animated,
 +        LEFT,
 +        y0 + 170.0,
 +        180.0,
@@ -13219,19 +13462,13 @@ index 0000000..da0f07b
 +    };
 +    let (discard, discard_red, discard_act) = two_click(C::Discard, "放弃", "确认放弃？");
 +    let row = [
-+        (LEFT, 96.0, "保存到码表".to_string(), false, A::Save),
-+        (
-+            LEFT + 104.0,
-+            72.0,
-+            "查看".to_string(),
-+            false,
-+            A::ViewPending,
-+        ),
++        (LEFT, 72.0, "查看".to_string(), false, A::ViewPending),
++        (LEFT + 80.0, 96.0, "保存到码表".to_string(), false, A::Save),
 +        (LEFT + 184.0, 96.0, discard, discard_red, discard_act),
 +    ];
 +    for (x, w, name, red, a) in row {
 +        out.push(item(
-+            Kind::Button,
++            Kind::Animated,
 +            x,
 +            y0 + 308.0,
 +            w,
@@ -13243,7 +13480,7 @@ index 0000000..da0f07b
 +    }
 +    let (restore, red, act) = two_click(C::Restore, "恢复开启前顺序", "确认恢复？");
 +    out.push(item(
-+        Kind::Button,
++        Kind::Animated,
 +        LEFT,
 +        y0 + 348.0,
 +        180.0,
@@ -13253,16 +13490,16 @@ index 0000000..da0f07b
 +        Some(act),
 +    ));
 +    if drop_open {
-+        for (i, (name, days)) in [("分", false), ("天", true)].into_iter().enumerate() {
++        for (i, unit) in [U::Minute, U::Day, U::Year].into_iter().enumerate() {
 +            out.push(item(
 +                Kind::DropItem,
 +                X + 86.0,
 +                y0 + 160.0 + i as f32 * BTN_H,
 +                54.0,
 +                BTN_H,
-+                name,
-+                v.custom_days == days,
-+                Some(A::CustomUnit(days)),
++                unit.name(),
++                v.custom_unit == unit,
++                Some(A::CustomUnit(unit)),
 +            ));
 +        }
 +    }
@@ -13378,7 +13615,7 @@ index 0000000..da0f07b
 +    /// 松手了、等动画走完再回报的按钮。
 +    pending: Option<(A, Instant)>,
 +    /// 每个动画按钮的 (悬停, 按下) 进度。
-+    anim: [(f32, f32); 4],
++    anim: [(f32, f32); ANIMATED],
 +    last_frame: Instant,
 +    timer_on: bool,
 +    dragging: bool,
@@ -13419,22 +13656,24 @@ index 0000000..da0f07b
 +            return;
 +        };
 +        if let Some(n) = e.value().filter(|_| force || e.dirty) {
++            let n = n.min(self.view.custom_unit.max());
 +            // 先在本地显示新值，协调器随后推正式的一帧。
 +            self.view.custom = n;
++            self.view.reset = self.view.reset_options.len();
 +            self.send(A::CustomValue(n));
 +        }
 +    }
 +
 +    fn targets(&self, i: usize) -> (f32, f32) {
-+        let a = ANIMATED[i];
-+        let pending = self.pending.is_some_and(|(p, _)| p == a);
-+        let hover = self.hover == Some(a) || pending;
-+        let press = self.pressed == Some(a) || pending;
++        let is = |a: Option<A>| a.and_then(slot) == Some(i);
++        let pending = is(self.pending.map(|(p, _)| p));
++        let hover = is(self.hover) || pending;
++        let press = is(self.pressed) || pending;
 +        (f32::from(u8::from(hover)), f32::from(u8::from(press)))
 +    }
 +
 +    fn animating(&self) -> bool {
-+        self.pending.is_some() || (0..ANIMATED.len()).any(|i| self.anim[i] != self.targets(i))
++        self.pending.is_some() || (0..ANIMATED).any(|i| self.anim[i] != self.targets(i))
 +    }
 +
 +    /// 有动画要走且定时器没开就开。
@@ -13455,7 +13694,7 @@ index 0000000..da0f07b
 +    fn frame(&mut self) {
 +        let dt = self.last_frame.elapsed().as_secs_f32();
 +        self.last_frame = Instant::now();
-+        for i in 0..ANIMATED.len() {
++        for i in 0..ANIMATED {
 +            let (h, p) = self.targets(i);
 +            self.anim[i] = (
 +                approach(self.anim[i].0, h, dt),
@@ -13502,7 +13741,10 @@ index 0000000..da0f07b
 +            self.view.confirm = None;
 +            self.send(A::CancelConfirm);
 +        }
-+        if hit != Some(Hit::Edit) {
++        // 框还空着时去选单位，不退出输入（勾选保持）。
++        let choosing_unit = matches!(hit, Some(Hit::DropToggle | Hit::Action(A::CustomUnit(_))))
++            && self.edit.as_ref().is_some_and(|e| e.value().is_none());
++        if hit != Some(Hit::Edit) && !choosing_unit {
 +            self.finish_edit(false);
 +        }
 +        let was_open = std::mem::take(&mut self.drop_open);
@@ -13513,10 +13755,17 @@ index 0000000..da0f07b
 +                }
 +            }
 +            Some(Hit::DropToggle) => self.drop_open = !was_open,
-+            Some(Hit::Action(a)) if ANIMATED.contains(&a) => self.pressed = Some(a),
++            Some(Hit::Action(a)) if slot(a).is_some() => self.pressed = Some(a),
++            // 框空时点圆圈：先勾选，光标进框。
++            Some(Hit::Action(A::Reset(i)))
++                if usize::from(i) == self.view.reset_options.len() && self.view.custom == 0 =>
++            {
++                self.edit = Some(Edit::new(0));
++            }
 +            Some(Hit::Action(a)) => {
-+                if let A::CustomUnit(days) = a {
-+                    self.view.custom_days = days;
++                if let A::CustomUnit(unit) = a {
++                    self.view.custom_unit = unit;
++                    self.view.custom = self.view.custom.min(unit.max());
 +                }
 +                self.send(a)
 +            }
@@ -13624,7 +13873,7 @@ index 0000000..da0f07b
 +                    return Some(LRESULT(0));
 +                }
 +                let hover = match self.at(lparam) {
-+                    Some(Hit::Action(a)) if ANIMATED.contains(&a) => Some(a),
++                    Some(Hit::Action(a)) if slot(a).is_some() => Some(a),
 +                    _ => None,
 +                };
 +                if hover != self.hover {
@@ -13768,7 +14017,7 @@ index 0000000..da0f07b
 +    bw: u32,
 +    bh: u32,
 +    items: &[Item],
-+    anim: &[(f32, f32); 4],
++    anim: &[(f32, f32); ANIMATED],
 +) {
 +    let r = |buf: &mut [u8], x: f32, y: f32, w: f32, h: f32, c: [u8; 4], rad: f32| {
 +        crate::view::fill_rounded(buf, bw, bh, x * s, y * s, w * s, h * s, c, rad * s);
@@ -13839,22 +14088,29 @@ index 0000000..da0f07b
 +                let kx = if i.on { sx + 18.0 } else { sx + 2.0 };
 +                r(buf, kx, sy + 2.0, 14.0, 14.0, WHITE, 7.0);
 +            }
++            Kind::Animated if !enabled => {
++                r(buf, i.x, i.y, i.w, i.h, BTN_BG, 6.0);
++                text(buf, i.x + i.w * 0.5, i.y, i.h, &i.text, DISABLED, true);
++            }
 +            Kind::Animated => {
-+                let (hover, press) = i
-+                    .action
-+                    .and_then(|a| ANIMATED.iter().position(|&x| x == a))
-+                    .map_or((0.0, 0.0), |n| anim[n]);
++                let (hover, press) = i.action.and_then(slot).map_or((0.0, 0.0), |n| anim[n]);
 +                let y = i.y + 2.0 * press;
 +                // 底边留一道浅影，按下时按钮沉下去盖住它。
-+                r(buf, i.x, i.y + 2.0, i.w, i.h, SHADOW, 6.0);
-+                r(buf, i.x, y, i.w, i.h, BLUE, 6.0);
++                // 确认态整块红底，悬停加深。
++                let (edge, from, to, shadow, fg) = if i.on {
++                    (RED, RED, RED_HOVER, RED_SHADOW, WHITE)
++                } else {
++                    (BLUE, WHITE, HOVER_BG, SHADOW, BLUE)
++                };
++                r(buf, i.x, i.y + 2.0, i.w, i.h, shadow, 6.0);
++                r(buf, i.x, y, i.w, i.h, edge, 6.0);
 +                let mix = |k: usize| {
-+                    (f32::from(WHITE[k]) + (f32::from(HOVER_BG[k]) - f32::from(WHITE[k])) * hover)
-+                        .round() as u8
++                    (f32::from(from[k]) + (f32::from(to[k]) - f32::from(from[k])) * hover).round()
++                        as u8
 +                };
 +                let bg = [mix(0), mix(1), mix(2), 255];
 +                r(buf, i.x + 1.5, y + 1.5, i.w - 3.0, i.h - 3.0, bg, 4.5);
-+                text(buf, i.x + i.w * 0.5, y, i.h, &i.text, BLUE, true);
++                text(buf, i.x + i.w * 0.5, y, i.h, &i.text, fg, true);
 +            }
 +            Kind::Input => {
 +                let edge = if i.on { BLUE } else { OFF };
@@ -13880,12 +14136,6 @@ index 0000000..da0f07b
 +                r(buf, i.x + 1.0, i.y + 1.0, i.w - 2.0, i.h - 2.0, bg, 0.0);
 +                text(buf, i.x + 10.0, i.y, i.h, &i.text, FG, false);
 +            }
-+            Kind::Button => {
-+                let bg = if i.on { RED } else { BTN_BG };
-+                r(buf, i.x, i.y, i.w, i.h, bg, 5.0);
-+                let c = if i.on { WHITE } else { fg };
-+                text(buf, i.x + i.w * 0.5, i.y, i.h, &i.text, c, true);
-+            }
 +        }
 +    }
 +}
@@ -13895,10 +14145,10 @@ index 0000000..da0f07b
 +mod tests;
 diff --git a/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs b/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs
 new file mode 100644
-index 0000000..fd518e3
+index 0000000..062b545
 --- /dev/null
 +++ b/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,164 @@
 +use super::*;
 +
 +fn view(tab: T) -> SheetPanelView {
@@ -13983,12 +14233,30 @@ index 0000000..fd518e3
 +        hit_test(&items, input.x + 5.0, input.y + 5.0),
 +        Some(Hit::Edit)
 +    );
-+    // 框空时单选点不了。
++    // 框空时单选也能点（先勾选再输入）。
 +    let radio = items
 +        .iter()
 +        .find(|i| i.kind == Kind::Radio && i.text.is_empty())
 +        .unwrap();
-+    assert_eq!(radio.action, None);
++    assert_eq!(radio.action, Some(A::Reset(4)));
++    // 正在给空框输入时显示为勾选，固定项不再勾。
++    let typing = layout_with(&v, Some(""), false);
++    let on: Vec<&str> = typing
++        .iter()
++        .filter(|i| {
++            i.kind == Kind::Radio
++                && i.on
++                && (i.text.is_empty() || v.reset_options.contains(&i.text))
++        })
++        .map(|i| i.text.as_str())
++        .collect();
++    assert_eq!(on, [""]);
++    let years = layout_with(&v, None, true);
++    assert!(
++        years
++            .iter()
++            .any(|i| i.kind == Kind::DropItem && i.text == "年")
++    );
 +    assert_eq!(click(&v, "分"), Some(Hit::DropToggle));
 +    v.custom = 45;
 +    let open = layout_with(&v, None, true);
@@ -13999,7 +14267,7 @@ index 0000000..fd518e3
 +    // 下拉项盖住下面的按钮。
 +    assert_eq!(
 +        hit_test(&open, day.x + 5.0, day.y + 5.0),
-+        Some(Hit::Action(A::CustomUnit(true)))
++        Some(Hit::Action(A::CustomUnit(U::Day)))
 +    );
 +}
 +
@@ -14019,6 +14287,22 @@ index 0000000..fd518e3
 +    assert_eq!(e.value(), None);
 +    e.key(0x30);
 +    assert_eq!(e.value(), None);
++}
++
++#[test]
++fn pending_row_order_and_sort_buttons_animate() {
++    let mut v = view(T::Sort);
++    v.waiting = 1;
++    let items = layout(&v);
++    let x = |t: &str| items.iter().find(|i| i.text == t).unwrap().x;
++    assert!(x("查看") < x("保存到码表") && x("保存到码表") < x("放弃"));
++    let slots: Vec<usize> = items
++        .iter()
++        .filter(|i| i.kind == Kind::Animated)
++        .filter_map(|i| i.action.and_then(slot))
++        .collect();
++    assert_eq!(slots, [5, 4, 6, 7], "清空在没有记录时灰掉");
++    assert_eq!(slot(A::Ask(C::Restore)), slot(A::Confirm(C::Restore)));
 +}
 +
 +#[test]
