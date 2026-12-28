@@ -1,4 +1,5 @@
-﻿# v44: 浏览器 / Electron 类软件的组合区占位字符改为零宽空格（只改用户层 compat.toml）
+﻿# v45: 浏览器 / Electron 类软件及 QQ跟打器（WebView2）的组合区占位字符改为零宽空格（只改用户层 compat.toml）
+# 段落标记沿用 underline-v44，重复运行能替换掉旧版写入的内容
 # 用法：underline.ps1 应用；underline.ps1 -Undo 还原
 param([switch]$Undo)
 $ErrorActionPreference = 'Stop'
@@ -12,7 +13,7 @@ New-Item -ItemType Directory $dir -Force | Out-Null
 $text = ''
 if (Test-Path $file) {
     $text = [IO.File]::ReadAllText($file, $utf8)
-    Copy-Item $file "$file.bak-v44" -Force
+    Copy-Item $file "$file.bak-v45" -Force
 }
 # 先去掉上次写入的段落（重复运行不叠加）
 $pattern = '(?s)\r?\n?' + [regex]::Escape($begin) + '.*?' + [regex]::Escape($end) + '\r?\n?'
@@ -27,6 +28,15 @@ if (-not $Undo) {
         ''
         '[[apps]]'
         'class = "MozillaWindowClass"'
+        'composition_placeholder = "zwsp"'
+        ''
+        # WebView2 嵌在宿主自己的窗口里，顶层类名对不上上面两条，按进程名认
+        '[[apps]]'
+        'process = "QQTypeFlow.exe"'
+        'composition_placeholder = "zwsp"'
+        ''
+        '[[apps]]'
+        'process = "msedgewebview2.exe"'
         'composition_placeholder = "zwsp"'
         $end
     ) -join "`r`n"

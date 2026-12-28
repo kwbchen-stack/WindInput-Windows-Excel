@@ -1,9 +1,28 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v44
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v45
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（v26 起另有 `patches/tsf-keyup-mirror.patch`，两个都要套）（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v45 变更（2026-12-28：QQ跟打器去下划线）
+
+### 需求
+QQ跟打器（`QQTypeFlow.exe`，内核 `msedgewebview2.exe`，原生 `<textarea>`）里编码未上屏时，光标处仍有短黑下划线；要去掉，候选框跟随与上屏不变。Chrome / Edge 已确认没有下划线。
+
+### 做法
+- 原因：v44 的两条规则按**顶层窗口类名**匹配；WebView2 嵌在宿主自己的窗口里，类名对不上，仍用默认空格占位。
+- `install/underline.ps1` 增加两条**按进程名**的规则：`QQTypeFlow.exe`、`msedgewebview2.exe`，`composition_placeholder = "zwsp"`。段落标记沿用 `underline-v44`，重跑即替换旧内容；备份名改为 `compat.toml.bak-v45`。
+- 没用 `TF_LS_NONE`：占位字符本来就没加下划线属性（`TextService.cpp`）。
+- 只改配置脚本，补丁（仍为 v44）、exe、DLL 不变，不需要重新构建。
+- 影响：所有 WebView2 软件都会用零宽空格，个别网页表格选中单元格后可能无法直接打字。
+
+### 验证
+- 用 PowerShell 7（Linux）实跑应用、重复应用、还原；用户层原有的同进程规则保留。
+- 用官方 v0.136.0 的解析器核对：两个进程名在任意窗口类名下都命中 `zwsp`。
+- **未实机**：需确认下划线是否消失、候选框跟随、上屏、跟打器计速与判错是否受零宽字符影响。
 
 ---
 
