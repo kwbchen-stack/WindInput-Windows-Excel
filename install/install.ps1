@@ -52,6 +52,17 @@ function Get-Ver ([string]$path) {
     return "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)"
 }
 
+# 下划线占位设置（underline.ps1）：跟着替换 / 还原一起做；失败只提示，不影响主流程。
+function Set-Underline ([switch]$Undo) {
+    $script = Join-Path (Split-Path -Parent $PSCommandPath) 'underline.ps1'
+    if (-not (Test-Path $script)) { Warn "本目录没有 underline.ps1，跳过下划线设置。"; return }
+    try {
+        & $script -ConfigDir $userDir -Undo:$Undo -Quiet
+    } catch {
+        Warn "下划线设置没能处理：$_"
+    }
+}
+
 function Test-InstallDir ([string]$d) {
     return ($d -and (Test-Path (Join-Path $d 'wind_input.exe')))
 }
@@ -238,8 +249,9 @@ if ($Restore) {
     if (Test-Path $s) {
         Remove-Item $s -Force
         Say "已删除 Excel 版五笔方案（原版程序读不了 .xlsx）。"
-        Restart-Service-Process
     }
+    Set-Underline -Undo
+    Restart-Service-Process
     Say "`n已还原为原版核心程序。"
     Read-Host "`n按回车键退出"
     exit 0
@@ -279,6 +291,7 @@ if ($want) {
         Say "已建立待加词文件：$pend"
     }
 }
+Set-Underline
 Restart-Service-Process
 Say "`n核心程序替换完成！"
 if ($want -and (Test-Path $want)) {

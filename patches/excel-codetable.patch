@@ -602,10 +602,23 @@ index 3861dc3..ce5337f 100644
  wind-webdata = { path = "../wind-webdata" }
  wind-config = { path = "../wind-config" }
 diff --git a/wind_input/crates/wind-coordinator/src/candidate_grid.rs b/wind_input/crates/wind-coordinator/src/candidate_grid.rs
-index 4831f78..df5fef1 100644
+index 4831f78..b772406 100644
 --- a/wind_input/crates/wind-coordinator/src/candidate_grid.rs
 +++ b/wind_input/crates/wind-coordinator/src/candidate_grid.rs
-@@ -752,7 +752,7 @@ impl Coordinator {
+@@ -28,7 +28,11 @@ use wind_ui_types::{GRID_TAB_TAG_BASE, GridTab};
+ /// 扩展、单字母重复上屏项（`refill_candidates` 插在首位）。读端 `apply_shadow` 看不到它们，
+ /// 调位写下标时不能把它们算进去。
+ pub(crate) fn inserted_after_shadow(c: &Candidate) -> bool {
+-    c.s2t_override.is_some() || c.is_emoji_suggestion || is_leading_repeat(c)
++    c.s2t_override.is_some()
++        || c.is_emoji_suggestion
++        || is_leading_repeat(c)
++        // 自改版：小说人名也是之后插进来的，码表词调位时不能把它算进去。
++        || crate::coordinator::novel::is_name(c)
+ }
+ 
+ /// 单字母引导的重复上屏项（`refill_candidates` 插在首位）。它不是这个码的候选，不给调位。
+@@ -752,7 +756,7 @@ impl Coordinator {
      }
  
      /// 调位口径下的完整列表：分类筛选中是 `grid_full`，否则就是 `candidates`。
@@ -643,10 +656,10 @@ index b93d3fe..e457495 100644
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
-index 42a03d6..f1eae1d 100644
+index 42a03d6..07f4026 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
-@@ -16,15 +16,27 @@ use crate::pipeline::{ModeKind, Rewind};
+@@ -16,15 +16,28 @@ use crate::pipeline::{ModeKind, Rewind};
  // 子模块（src/coordinator/ 目录）重度访问本模块私有项；归属判据即「是否需要碰私有态」，
  // 不需要的放平级模块。
  mod app_schema;
@@ -657,6 +670,7 @@ index 42a03d6..f1eae1d 100644
  pub(crate) mod fullscreen_watch;
  mod langbar_icon;
  mod message_handler;
++pub(crate) mod novel;
  mod push_config;
 +#[cfg(test)]
 +mod quote_context_tests;
@@ -674,7 +688,7 @@ index 42a03d6..f1eae1d 100644
  pub(crate) use window_ctx::{FocusWindow, ModeScope, entry_window_key, focus_crossed};
  // 单测不碰真实用户目录（`build_status` 每次都会走到它）。
  #[cfg(all(target_os = "linux", ext_presenter, not(test)))]
-@@ -1258,6 +1270,9 @@ pub struct Coordinator {
+@@ -1258,6 +1271,9 @@ pub struct Coordinator {
      pub(crate) storage_readonly: Option<String>,
      /// 标点转换器（引号左右状态）
      pub(crate) punct: Mutex<PunctuationConverter>,
@@ -684,7 +698,7 @@ index 42a03d6..f1eae1d 100644
      /// 智能符号模式待命态（同键连按删中文标点改英文）
      pub(crate) smart_symbol: Mutex<SmartSymbolArm>,
      /// 滑窗草稿的落屏文本流缓冲。独立于 `State` 的理由同 `auto_phrase`。
-@@ -1789,6 +1804,16 @@ pub struct Coordinator {
+@@ -1789,6 +1805,18 @@ pub struct Coordinator {
      pub(crate) candidate_font_sent: Mutex<String>,
      /// 输入统计采集器（内存聚合 + 后台 flush，与 store 共享 Arc）；None=无持久化/headless。
      pub(crate) stat_collector: Option<StatCollector>,
@@ -696,12 +710,14 @@ index 42a03d6..f1eae1d 100644
 +    pub(crate) word_freq_offset: std::sync::atomic::AtomicUsize,
 +    /// 自改版：「码表工具」面板状态。
 +    sheet_panel: sheet_panel::SheetPanel,
++    /// 自改版：小说人名模式。
++    pub(crate) novel: novel::Novel,
 +    /// 调序写回 Excel 与词频自动调序的后台线程（自改版）。
 +    pub(crate) sheet_order: sheet_order::SheetOrder,
      /// 本次按键是否已被具体上屏路径记录统计（AtomicBool，避免与 state 锁冲突致死锁）。
      pub(crate) stat_recorded: std::sync::atomic::AtomicBool,
      /// 本次按键命中了会话态动词 `commit_code`，出口处要把它当成一次回车重新分派。
-@@ -2267,6 +2292,9 @@ impl Coordinator {
+@@ -2267,6 +2295,9 @@ impl Coordinator {
          if let Some(sc) = self.stat_collector.as_ref() {
              sc.flush();
          }
@@ -711,7 +727,7 @@ index 42a03d6..f1eae1d 100644
          if let Some(s) = self.store.as_ref()
              && let Err(e) = s.flush_user_data()
          {
-@@ -2612,6 +2640,12 @@ impl Coordinator {
+@@ -2612,6 +2643,12 @@ impl Coordinator {
          let stat_collector = store
              .clone()
              .map(|s| StatCollector::new(s, config.stats.speed_factor));
@@ -724,7 +740,7 @@ index 42a03d6..f1eae1d 100644
          // 启动初始状态：remember_last_state=true 时从 state.toml 恢复上次三态，否则用配置默认。
          let d = &config.input.default;
          let (init_chinese, init_full, init_punct) = if d.remember_last_state {
-@@ -2743,6 +2777,7 @@ impl Coordinator {
+@@ -2743,6 +2780,7 @@ impl Coordinator {
              store,
              storage_readonly,
              punct: Mutex::new(punct_conv),
@@ -732,7 +748,7 @@ index 42a03d6..f1eae1d 100644
              capslock_hook: Mutex::new(None),
              capslock_press_tx,
              hook_caps: std::sync::atomic::AtomicBool::new(false),
-@@ -2896,6 +2931,12 @@ impl Coordinator {
+@@ -2896,6 +2934,13 @@ impl Coordinator {
              candidate_layout_sent: Mutex::new(candidate_orientation_init),
              candidate_font_sent: Mutex::new(String::new()),
              stat_collector,
@@ -741,11 +757,12 @@ index 42a03d6..f1eae1d 100644
 +            word_freq_confirm: std::sync::atomic::AtomicBool::new(false),
 +            word_freq_offset: std::sync::atomic::AtomicUsize::new(0),
 +            sheet_panel: Default::default(),
++            novel: Default::default(),
 +            sheet_order: Default::default(),
              stat_recorded: std::sync::atomic::AtomicBool::new(false),
              commit_code_pending: std::sync::atomic::AtomicBool::new(false),
              commit_code_forced: std::sync::atomic::AtomicBool::new(false),
-@@ -4747,6 +4788,7 @@ impl Coordinator {
+@@ -4747,6 +4792,7 @@ impl Coordinator {
              .lock()
              .unwrap_or_else(|e| e.into_inner())
              .clear();
@@ -753,7 +770,7 @@ index 42a03d6..f1eae1d 100644
      }
  
      /// 热重载用户配置：从磁盘重读 Config 并原子替换 bundle，方案相关项变了才重建引擎
-@@ -4796,6 +4838,7 @@ impl Coordinator {
+@@ -4796,6 +4842,7 @@ impl Coordinator {
                  // 注释词库跟随全局配置、不在 schema_dirty 分支内：`[[ui.comment_dicts]]` 的改动不会
                  // 把 schema 标脏。自身做变更检测，未变即空操作。
                  self.sync_comment_dicts();
@@ -761,7 +778,7 @@ index 42a03d6..f1eae1d 100644
                  // emoji 扩展表同理（按候选文本查表，本就不是方案属性）。自带变更检测。
                  self.sync_emoji_dict();
                  // 扩展段跟随全局配置；订阅方自己做变更检测。
-@@ -6524,6 +6567,7 @@ impl Coordinator {
+@@ -6524,6 +6571,7 @@ impl Coordinator {
              // 见 `main_freq_code`。
              let freq_code = self.main_freq_code(&state.input_buffer, &cand);
              self.record_selection_cand(&freq_code, &cand);
@@ -769,7 +786,7 @@ index 42a03d6..f1eae1d 100644
              out.push_str(&self.cand_convert_text(state, &cand));
          }
          state.input_buffer.clear();
-@@ -7066,19 +7110,28 @@ impl Coordinator {
+@@ -7066,19 +7114,28 @@ impl Coordinator {
      /// ① 用户 `ui.candidate.index_labels` 显式设了该槽位 → 用之；
      /// ② 否则当前主题 `views.index.labels` 有非空槽位 → 用之；
      /// ③ 否则回退默认 (i+1)，第 10 个写 `0`，与选它的物理键对应。
@@ -800,7 +817,7 @@ index 42a03d6..f1eae1d 100644
      }
  
      /// 展开态带序号的格子（平铺下标区间 `(起点, 个数)`）：从高亮行行首起，按
-@@ -7241,6 +7294,8 @@ impl Coordinator {
+@@ -7241,6 +7298,8 @@ impl Coordinator {
          // 展开态带序号的格子（平铺下标区间）：从高亮行行首起，按 `grid_index_fill` 往下顺延，
          // 与数字键的选择范围 `select_range` 同源。
          let grid_index = self.grid_index_of(state, grid_range);
@@ -809,7 +826,7 @@ index 42a03d6..f1eae1d 100644
          // 候选序号标签：数字透镜录表达式时选词改用字母标签 a/b/c（实例关了字母选词除外），其余正常
          // 序号。自由输入（Free 透镜）下没有键能按序号选，仍照常显示序号：外观一致，且快捷输入历史置
          // 首、候选一多时序号是辨认「第几条」的唯一参照。选词靠空格、方向键与
-@@ -7369,12 +7424,12 @@ impl Coordinator {
+@@ -7369,12 +7428,12 @@ impl Coordinator {
                          // 带序号的格子从高亮行行首起顺延编号；其余格子的序号渲染端画成透明，
                          // 这里照列号给一个，只为占住同样的宽度。
                          if (from..from + count).contains(&i) {
@@ -825,7 +842,7 @@ index 42a03d6..f1eae1d 100644
                      },
                      tooltip,
                      comment,
-@@ -7621,6 +7676,8 @@ impl Coordinator {
+@@ -7621,6 +7680,8 @@ impl Coordinator {
                  doc_fingerprint,
              } => self.show_tooltip_menu(x, y, candidate, hit, doc_fingerprint),
              UiEvent::RequestInputDiagMenu { x, y } => self.show_input_diag_menu(x, y),
@@ -834,7 +851,7 @@ index 42a03d6..f1eae1d 100644
              UiEvent::SystemThemeChanged => self.on_system_theme_changed(),
              UiEvent::CandidateFlipped(v) => self
                  .candidate_flipped
-@@ -8706,6 +8763,11 @@ impl Coordinator {
+@@ -8706,6 +8767,11 @@ impl Coordinator {
                  self.trigger_screenshot();
                  true
              }
@@ -846,7 +863,7 @@ index 42a03d6..f1eae1d 100644
              // macOS 桌面专属：Windows 上该动作由 ctfmon 原生处理，本进程收不到、也不该处理；
              // headless（无 desktop-ui）落 `_` 臂 debug 忽略。
              #[cfg(all(feature = "desktop-ui", target_os = "macos"))]
-@@ -8765,6 +8827,17 @@ impl Coordinator {
+@@ -8765,6 +8831,17 @@ impl Coordinator {
                  action: name.clone(),
              });
          }
@@ -864,7 +881,7 @@ index 42a03d6..f1eae1d 100644
          // macOS：activate_ime 也走本进程的 Carbon 全局热键。它不读 keys.global_hotkeys（那个列表是
          // 「哪些动作要额外提升为全局」），其语义本来只有全局一种；Windows 上由 ctfmon 从注册表接管，
          // macOS 无对应机制，故配了就注册，与 sync_direct_switch_hotkey 的 Windows 分支一致。
-@@ -9483,12 +9556,30 @@ impl Coordinator {
+@@ -9483,12 +9560,30 @@ impl Coordinator {
          self.convert_commit_newline(text)
      }
  
@@ -895,7 +912,7 @@ index 42a03d6..f1eae1d 100644
      ) -> String {
          let cased = |code: String| if upper { code.to_uppercase() } else { code };
          // 快捷加词预览还开着：切中英等于放弃它。不退的话 `hotkey_session` 恒为真，DLL 会把 Ctrl 组合键
-@@ -9616,7 +9707,8 @@ impl Coordinator {
+@@ -9616,7 +9711,8 @@ impl Coordinator {
              return text;
          }
          let has_pending = !state.input_buffer.is_empty() || !state.committed_text.is_empty();
@@ -905,7 +922,7 @@ index 42a03d6..f1eae1d 100644
          let text = if commit {
              // 切到英文且配置上屏：把「已转换前缀 + 剩余原码」一并上屏。
              let prefix = self.take_committed(state);
-@@ -9688,6 +9780,8 @@ impl Coordinator {
+@@ -9688,6 +9784,8 @@ impl Coordinator {
          {
              log.push((source, text.to_string()));
          }
@@ -914,7 +931,7 @@ index 42a03d6..f1eae1d 100644
          let collector = match self.stat_collector.as_ref() {
              Some(c) => c,
              None => return,
-@@ -10618,6 +10712,33 @@ mod exit_flush_tests {
+@@ -10618,6 +10716,33 @@ mod exit_flush_tests {
  #[path = "coordinator_syllable_separator_app_tests.rs"]
  mod syllable_separator_app_tests;
  
@@ -1141,6 +1158,1086 @@ index d5a0ff3..0590055 100644
      /// 热键进入的 overlay 模式（临拼 / 特殊 / 生僻字）该发什么组合区。
      ///
      /// # 为什么只在 `display` 为空时看开关
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
+new file mode 100644
+index 0000000..01ec51c
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
+@@ -0,0 +1,902 @@
++//! 自改版：小说人名模式。
++//!
++//! 主码表旁的「小说模式」文件夹里，一本书一个子文件夹：
++//! ```text
++//! 小说模式\
++//! ├─ A小说\  人名.txt（一行一个名字）、调序-<电脑名>.tsv
++//! └─ 设置-<电脑名>.toml（模式开关、勾选了哪几本）
++//! ```
++//! 人名**永远不写进码表和 Excel**：只在内存里，打满它的编码时叠加到候选列表。
++//! 模式关着、或一本都没勾时，不出现、不参与调序。
++//!
++//! 调序只记「人名排在第几位」（码表词之间的次序仍由码表决定），写在各书自己的调序文件里；
++//! 多台电脑各写各的，读取时同一条取时间最新的。
++
++use super::sheet_temp::{Span, TempOrder, clamp_hits, promote_words, span_of};
++use super::*;
++use std::collections::{HashMap, HashSet};
++use std::path::{Path, PathBuf};
++
++pub(crate) const DIR: &str = "小说模式";
++pub(crate) const NAMES_FILE: &str = "人名.txt";
++const ORDER_PREFIX: &str = "调序-";
++const ORDER_SUFFIX: &str = ".tsv";
++const SETTINGS_PREFIX: &str = "设置-";
++/// 人名候选的标记（写在 `meta.lexicon_name`，后接书名）。
++const MARK: &str = "小说人名:";
++/// 面板上最多列几本（按最近改动排）。
++pub(crate) const MAX_BOOKS: usize = 8;
++const DOT: char = '·';
++/// (编码, 名字)
++type Key = (String, String);
++
++pub(crate) fn is_name(c: &Candidate) -> bool {
++    c.meta.lexicon_name.starts_with(MARK)
++}
++
++fn book_of(c: &Candidate) -> Option<&str> {
++    c.meta.lexicon_name.strip_prefix(MARK)
++}
++
++/// 校验并整理一个人名：汉字 2–10 个，外文名中间可以带间隔号「·」（不参与取码）。
++pub(crate) fn clean_name(raw: &str) -> Result<String, String> {
++    let name: String = raw
++        .trim()
++        .trim_start_matches('\u{feff}')
++        .chars()
++        .map(|c| match c {
++            '•' | '・' | '‧' | '∙' => DOT,
++            other => other,
++        })
++        .collect();
++    if name.is_empty() {
++        return Err("名字是空的".to_string());
++    }
++    if name.starts_with(DOT) || name.ends_with(DOT) {
++        return Err("间隔号「·」只能在名字中间".to_string());
++    }
++    if !name
++        .chars()
++        .all(|c| c == DOT || wind_engine::encoder::is_han(c))
++    {
++        return Err("名字只能是汉字（外文名可带间隔号「·」）".to_string());
++    }
++    let n = name.chars().filter(|&c| c != DOT).count();
++    if !(2..=10).contains(&n) {
++        return Err("名字要 2–10 个汉字".to_string());
++    }
++    Ok(name)
++}
++
++/// 取码用的字串：去掉间隔号。
++pub(crate) fn code_text(name: &str) -> String {
++    name.chars().filter(|&c| c != DOT).collect()
++}
++
++fn now_ms() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_millis() as u64)
++        .unwrap_or_default()
++}
++
++/// 读文本文件（去 BOM；记事本存成 ANSI 的读不出来，当空处理并记日志）。
++fn read_text(path: &Path) -> String {
++    match std::fs::read(path) {
++        Ok(bytes) => match String::from_utf8(bytes) {
++            Ok(s) => s.trim_start_matches('\u{feff}').to_string(),
++            Err(e) => {
++                let b = e.into_bytes();
++                if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
++                    let u: Vec<u16> = rest
++                        .chunks_exact(2)
++                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
++                        .collect();
++                    String::from_utf16_lossy(&u)
++                } else {
++                    warn!("novel: {} 不是 UTF-8 编码，读不出来", path.display());
++                    String::new()
++                }
++            }
++        },
++        Err(_) => String::new(),
++    }
++}
++
++fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
++    let mut tmp = path.as_os_str().to_owned();
++    tmp.push(".tmp");
++    let tmp = PathBuf::from(tmp);
++    std::fs::write(&tmp, text)?;
++    std::fs::rename(&tmp, path)
++}
++
++/// 模式开关与勾选（按勾选先后排，最后一个是默认加词去处）。
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub(crate) struct Settings {
++    pub enabled: bool,
++    pub selected: Vec<String>,
++}
++
++impl Settings {
++    fn path(root: &Path, pc: &str) -> PathBuf {
++        root.join(format!("{SETTINGS_PREFIX}{pc}.toml"))
++    }
++
++    pub(crate) fn load(root: &Path, pc: &str) -> Self {
++        let Ok(t) = read_text(&Self::path(root, pc)).parse::<toml::Table>() else {
++            return Self::default();
++        };
++        Settings {
++            enabled: t.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
++            selected: t
++                .get("selected")
++                .and_then(|v| v.as_array())
++                .map(|a| {
++                    a.iter()
++                        .filter_map(|v| v.as_str().map(str::to_string))
++                        .collect()
++                })
++                .unwrap_or_default(),
++        }
++    }
++
++    pub(crate) fn save(&self, root: &Path, pc: &str) -> std::io::Result<()> {
++        std::fs::create_dir_all(root)?;
++        let mut t = toml::Table::new();
++        t.insert("enabled".into(), toml::Value::Boolean(self.enabled));
++        t.insert(
++            "selected".into(),
++            toml::Value::Array(
++                self.selected
++                    .iter()
++                    .map(|s| toml::Value::String(s.clone()))
++                    .collect(),
++            ),
++        );
++        write_atomic(&Self::path(root, pc), &t.to_string())
++    }
++}
++
++/// 全部书（子文件夹名），最近改过 人名.txt 的在前；没有 人名.txt 的顺手建一个空的。
++pub(crate) fn list_books(root: &Path) -> Vec<String> {
++    let Ok(rd) = std::fs::read_dir(root) else {
++        return Vec::new();
++    };
++    let mut books: Vec<(std::time::SystemTime, String)> = rd
++        .flatten()
++        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
++        .filter_map(|e| {
++            let name = e.file_name().into_string().ok()?;
++            if name.starts_with('.') {
++                return None;
++            }
++            let file = e.path().join(NAMES_FILE);
++            if !file.exists() {
++                let _ = std::fs::write(&file, "");
++            }
++            let t = file
++                .metadata()
++                .and_then(|m| m.modified())
++                .unwrap_or(std::time::UNIX_EPOCH);
++            Some((t, name))
++        })
++        .collect();
++    books.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
++    books.into_iter().map(|(_, n)| n).collect()
++}
++
++/// 一本书的名字与调序记录。
++#[derive(Debug, Default)]
++struct Book {
++    name: String,
++    /// (编码, 名字) → (名次，-1 = 已恢复默认；时间)
++    pos: HashMap<Key, (i64, u64)>,
++    /// 本机的使用次数（永久调序用）。
++    own: HashMap<Key, u64>,
++    /// 别的电脑的使用次数之和。
++    peer: HashMap<Key, u64>,
++}
++
++impl Book {
++    fn load(root: &Path, name: &str, pc: &str) -> Self {
++        let mut b = Book {
++            name: name.to_string(),
++            ..Default::default()
++        };
++        let own = format!("{ORDER_PREFIX}{pc}{ORDER_SUFFIX}");
++        let Ok(rd) = std::fs::read_dir(root.join(name)) else {
++            return b;
++        };
++        for e in rd.flatten() {
++            let Ok(file) = e.file_name().into_string() else {
++                continue;
++            };
++            let mine = file == own;
++            if !mine && !super::sheet_order::is_peer_of(&file, &own, ORDER_PREFIX) {
++                continue;
++            }
++            for line in read_text(&e.path()).lines() {
++                let f: Vec<&str> = line.split('\t').collect();
++                match f[..] {
++                    ["P", code, word, pos, ts] => {
++                        let (Ok(pos), Ok(ts)) = (pos.parse::<i64>(), ts.parse::<u64>()) else {
++                            continue;
++                        };
++                        let key = (code.to_string(), word.to_string());
++                        if b.pos.get(&key).is_none_or(|&(_, old)| ts > old) {
++                            b.pos.insert(key, (pos, ts));
++                        }
++                    }
++                    ["C", code, word, n] => {
++                        let Ok(n) = n.parse::<u64>() else { continue };
++                        let key = (code.to_string(), word.to_string());
++                        let map = if mine { &mut b.own } else { &mut b.peer };
++                        *map.entry(key).or_default() += n;
++                    }
++                    _ => {}
++                }
++            }
++        }
++        b
++    }
++
++    fn count(&self, key: &Key) -> u64 {
++        self.own.get(key).copied().unwrap_or(0) + self.peer.get(key).copied().unwrap_or(0)
++    }
++
++    fn save(&self, root: &Path, pc: &str) {
++        let mut lines: Vec<String> = self
++            .pos
++            .iter()
++            .map(|((c, w), (p, ts))| format!("P\t{c}\t{w}\t{p}\t{ts}"))
++            .chain(
++                self.own
++                    .iter()
++                    .map(|((c, w), n)| format!("C\t{c}\t{w}\t{n}")),
++            )
++            .collect();
++        lines.sort();
++        let path = root
++            .join(&self.name)
++            .join(format!("{ORDER_PREFIX}{pc}{ORDER_SUFFIX}"));
++        if let Err(e) = write_atomic(&path, &(lines.join("\r\n") + "\r\n")) {
++            warn!("novel: 保存人名调序失败: {e}");
++        }
++    }
++}
++
++/// 取码与查重由引擎提供（测试里换成假的）。
++pub(crate) trait Coder {
++    /// 与 `words` 等长；取不到码的给空串。
++    fn encode(&self, words: &[&str]) -> Vec<String>;
++    /// 码表（含待加词）里这个词是否已在这个编码下。
++    fn in_table(&self, word: &str, code: &str) -> bool;
++}
++
++/// 读进内存的当前状态。
++#[derive(Debug, Default)]
++pub(crate) struct Data {
++    root: PathBuf,
++    pc: String,
++    /// 人名按哪个方案取的码；别的方案下不显示。
++    pub schema: String,
++    pub settings: Settings,
++    /// 面板上列的书。
++    pub books: Vec<String>,
++    loaded: Vec<Book>,
++    /// 编码 → [(第几本, 名字)]。
++    index: HashMap<String, Vec<(usize, String)>>,
++    all: HashSet<String>,
++    /// 名字有问题、没能收进来的条数。
++    pub skipped: usize,
++}
++
++impl Data {
++    pub(crate) fn load(root: &Path, pc: &str, schema: &str, coder: &dyn Coder) -> Self {
++        let books = list_books(root);
++        let mut settings = Settings::load(root, pc);
++        settings.selected.retain(|s| books.contains(s));
++        let mut d = Data {
++            root: root.to_path_buf(),
++            pc: pc.to_string(),
++            schema: schema.to_string(),
++            settings,
++            books,
++            ..Default::default()
++        };
++        if !d.settings.enabled {
++            return d;
++        }
++        for book in d.settings.selected.clone() {
++            let mut names = Vec::new();
++            let mut seen = HashSet::new();
++            for line in read_text(&root.join(&book).join(NAMES_FILE)).lines() {
++                if line.trim().is_empty() {
++                    continue;
++                }
++                match clean_name(line) {
++                    Ok(n) if seen.insert(n.clone()) => names.push(n),
++                    Ok(_) => {}
++                    Err(_) => d.skipped += 1,
++                }
++            }
++            let texts: Vec<String> = names.iter().map(|n| code_text(n)).collect();
++            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
++            let codes = if refs.is_empty() {
++                Vec::new()
++            } else {
++                coder.encode(&refs)
++            };
++            let i = d.loaded.len();
++            for (name, code) in names.into_iter().zip(codes) {
++                if code.is_empty() {
++                    d.skipped += 1;
++                    continue;
++                }
++                // 码表里已有的不重复收（排在码表和待加词之后、重复跳过）。
++                if coder.in_table(&name, &code) {
++                    continue;
++                }
++                d.all.insert(name.clone());
++                let slot = d.index.entry(code).or_default();
++                if !slot.iter().any(|(_, n)| *n == name) {
++                    slot.push((i, name));
++                }
++            }
++            d.loaded.push(Book::load(root, &book, pc));
++        }
++        d
++    }
++
++    /// 这段文字是不是启用中的人名（词频、联想、自动造词据此跳过）。
++    pub(crate) fn is_active_name(&self, text: &str) -> bool {
++        self.all.contains(text)
++    }
++
++    pub(crate) fn has_code(&self, code: &str) -> bool {
++        self.index.contains_key(code)
++    }
++
++    fn book_index(&self, name: &str) -> Option<usize> {
++        self.loaded.iter().position(|b| b.name == name)
++    }
++
++    /// 把当前编码的人名叠加到候选列表：没调过序的排在最后，调过的插到记下的名次。
++    pub(crate) fn apply(&self, code: &str, list: &mut Vec<Candidate>) {
++        let Some(names) = self.index.get(code) else {
++            return;
++        };
++        let mut placed: Vec<(i64, Candidate)> = Vec::new();
++        for (book, name) in names {
++            if list.iter().any(|c| c.text == *name) {
++                continue;
++            }
++            let b = &self.loaded[*book];
++            let mut c = Candidate {
++                text: name.clone(),
++                code: code.to_string(),
++                source: CandidateSource::CodeTable,
++                ..Default::default()
++            };
++            c.meta.lexicon_name = format!("{MARK}{}", b.name);
++            match b.pos.get(&(code.to_string(), name.clone())) {
++                Some(&(p, _)) if p >= 0 => placed.push((p, c)),
++                _ => list.push(c),
++            }
++        }
++        placed.sort_by_key(|(p, _)| *p);
++        for (p, c) in placed {
++            let at = (p as usize).min(list.len());
++            list.insert(at, c);
++        }
++    }
++
++    /// 这个人名调过序没有（右键「恢复默认」是否可点）。
++    pub(crate) fn has_position(&self, cand: &Candidate, code: &str) -> bool {
++        book_of(cand)
++            .and_then(|b| self.book_index(b))
++            .and_then(|i| {
++                self.loaded[i]
++                    .pos
++                    .get(&(code.to_string(), cand.text.clone()))
++            })
++            .is_some_and(|&(p, _)| p >= 0)
++    }
++
++    /// 记下 `order` 里所有人名现在的名次。
++    fn remember(&mut self, code: &str, order: &[Candidate]) {
++        let now = now_ms();
++        let mut touched = HashSet::new();
++        for (at, c) in order.iter().enumerate() {
++            let Some(i) = book_of(c).and_then(|b| self.book_index(b)) else {
++                continue;
++            };
++            self.loaded[i]
++                .pos
++                .insert((code.to_string(), c.text.clone()), (at as i64, now));
++            touched.insert(i);
++        }
++        for i in touched {
++            self.loaded[i].save(&self.root, &self.pc);
++        }
++    }
++
++    /// 把 `list[idx]`（人名）挪到第 `to` 位。
++    pub(crate) fn move_to(&mut self, code: &str, list: &[Candidate], idx: usize, to: usize) {
++        if idx >= list.len() {
++            return;
++        }
++        let mut order = list.to_vec();
++        let c = order.remove(idx);
++        order.insert(to.min(order.len()), c);
++        self.remember(code, &order);
++    }
++
++    pub(crate) fn reset(&mut self, code: &str, cand: &Candidate) {
++        let Some(i) = book_of(cand).and_then(|b| self.book_index(b)) else {
++            return;
++        };
++        self.loaded[i]
++            .pos
++            .insert((code.to_string(), cand.text.clone()), (-1, now_ms()));
++        self.loaded[i].save(&self.root, &self.pc);
++    }
++
++    /// 从这本书的 人名.txt 里删掉。
++    pub(crate) fn remove_name(&self, cand: &Candidate) -> std::io::Result<()> {
++        let Some(book) = book_of(cand) else {
++            return Ok(());
++        };
++        let path = self.root.join(book).join(NAMES_FILE);
++        let kept: Vec<String> = read_text(&path)
++            .lines()
++            .filter(|l| clean_name(l).map_or(true, |n| n != cand.text))
++            .map(str::to_string)
++            .collect();
++        let mut text = kept.join("\r\n");
++        if !text.is_empty() {
++            text.push_str("\r\n");
++        }
++        write_atomic(&path, &text)
++    }
++
++    /// 永久调序：用过一个词之后。`list` 是这个编码当前的候选；只挪人名，码表词之间不动。
++    /// 用过的次数比前一名多出 `lead` 次，就和它换位（两者至少一个是人名）。
++    pub(crate) fn note_use(&mut self, code: &str, word: &str, list: &[Candidate], lead: u32) {
++        let Some(at) = list.iter().position(|c| c.text == word) else {
++            return;
++        };
++        if !list.iter().any(is_name) {
++            return;
++        }
++        // 次数记在：这个词自己那本；码表词记在第一本有本编码人名的书。
++        let homes: Vec<Option<usize>> = list
++            .iter()
++            .map(|c| book_of(c).and_then(|b| self.book_index(b)))
++            .collect();
++        let Some(fallback) = homes.iter().find_map(|h| *h) else {
++            return;
++        };
++        let used = homes[at].unwrap_or(fallback);
++        let key = (code.to_string(), word.to_string());
++        *self.loaded[used].own.entry(key.clone()).or_default() += 1;
++        if at > 0 && (is_name(&list[at]) || is_name(&list[at - 1])) {
++            let above = homes[at - 1].unwrap_or(fallback);
++            let above_key = (code.to_string(), list[at - 1].text.clone());
++            let lead = u64::from(lead.max(1));
++            if self.loaded[used].count(&key) >= self.loaded[above].count(&above_key) + lead {
++                let mut order = list.to_vec();
++                order.swap(at, at - 1);
++                self.remember(code, &order);
++            }
++        }
++        self.loaded[used].save(&self.root, &self.pc);
++    }
++
++    /// 往某本书加名字，返回 `false` = 已经有了。
++    pub(crate) fn add_name(root: &Path, book: &str, name: &str) -> std::io::Result<bool> {
++        let path = root.join(book).join(NAMES_FILE);
++        let mut text = read_text(&path);
++        if text.lines().any(|l| clean_name(l).is_ok_and(|n| n == name)) {
++            return Ok(false);
++        }
++        if !text.is_empty() && !text.ends_with('\n') {
++            text.push_str("\r\n");
++        }
++        text.push_str(name);
++        text.push_str("\r\n");
++        write_atomic(&path, &text)?;
++        Ok(true)
++    }
++}
++
++/// 文件夹里各文件的 (路径, 大小, 修改时间)：判断要不要重读。
++pub(crate) fn folder_stamp(root: &Path) -> Vec<(PathBuf, u64, Option<std::time::SystemTime>)> {
++    let mut out = Vec::new();
++    let mut dirs = vec![root.to_path_buf()];
++    while let Some(dir) = dirs.pop() {
++        let Ok(rd) = std::fs::read_dir(&dir) else {
++            continue;
++        };
++        for e in rd.flatten() {
++            let Ok(m) = e.metadata() else { continue };
++            let path = e.path();
++            if m.is_dir() {
++                if dir == root {
++                    dirs.push(path.clone());
++                }
++                out.push((path, 0, None));
++            } else if path.extension().is_none_or(|x| x != "tmp") {
++                out.push((path, m.len(), m.modified().ok()));
++            }
++        }
++    }
++    out.sort();
++    out
++}
++
++/// 协调器里挂的状态。
++#[derive(Default)]
++pub(crate) struct Novel {
++    data: std::sync::Mutex<Data>,
++    /// 临时调序（只在内存，不写进任何文件）。
++    temp: std::sync::Mutex<TempOrder>,
++    stamp: std::sync::Mutex<Vec<(PathBuf, u64, Option<std::time::SystemTime>)>>,
++}
++
++struct EngineCoder<'a> {
++    engine: &'a wind_engine::EngineManager,
++    schema: &'a str,
++}
++
++impl Coder for EngineCoder<'_> {
++    fn encode(&self, words: &[&str]) -> Vec<String> {
++        self.engine.prewarm_reverse_index(self.schema);
++        self.engine.encode_words(self.schema, words)
++    }
++
++    fn in_table(&self, word: &str, code: &str) -> bool {
++        self.engine
++            .word_codes_in(self.schema, word)
++            .is_some_and(|codes| codes.split('/').any(|c| c == code))
++    }
++}
++
++pub(crate) fn pc_name() -> String {
++    super::sheet_order::pc_file_name("")
++        .trim_end_matches(ORDER_SUFFIX)
++        .to_string()
++}
++
++impl Coordinator {
++    pub(crate) fn novel_data(&self) -> std::sync::MutexGuard<'_, Data> {
++        self.novel.data.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    fn novel_temp(&self) -> std::sync::MutexGuard<'_, TempOrder> {
++        self.novel.temp.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// 「小说模式」文件夹与它对应的方案：第一个表格词库旁边。
++    pub(crate) fn novel_root(&self) -> Option<(PathBuf, String)> {
++        self.engine_mgr
++            .sheet_dict_sources()
++            .into_iter()
++            .find(|(_, p)| wind_dict::sheet_source::is_sheet_path(p))
++            .and_then(|(id, p)| Some((p.parent()?.join(DIR), id)))
++    }
++
++    /// 重读小说模式文件夹。会阻塞（首次建索引为秒级），只在后台线程调用。
++    pub(crate) fn novel_reload(&self) {
++        // 串行：监视线程、面板、加词可能同时来。
++        static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
++        let _loading = LOADING.lock().unwrap_or_else(|e| e.into_inner());
++        let Some((root, schema)) = self.novel_root() else {
++            *self.novel_data() = Data::default();
++            return;
++        };
++        let coder = EngineCoder {
++            engine: &self.engine_mgr,
++            schema: &schema,
++        };
++        let data = Data::load(&root, &pc_name(), &schema, &coder);
++        *self.novel.stamp.lock().unwrap_or_else(|e| e.into_inner()) = folder_stamp(&root);
++        *self.novel_data() = data;
++        self.push_sheet_panel();
++    }
++
++    /// 文件通知到来时：文件夹内容变了才重读。
++    pub(crate) fn novel_reload_if_changed(&self) {
++        let Some((root, _)) = self.novel_root() else {
++            return;
++        };
++        let now = folder_stamp(&root);
++        if *self.novel.stamp.lock().unwrap_or_else(|e| e.into_inner()) != now {
++            self.novel_reload();
++        }
++    }
++
++    /// 后台重读。
++    pub(crate) fn novel_reload_async(&self) {
++        self.novel_spawn("novel-reload", |c| c.novel_reload());
++    }
++
++    pub(crate) fn novel_spawn(&self, name: &str, f: impl FnOnce(&Coordinator) + Send + 'static) {
++        let Some(weak) = self.self_weak.get().cloned() else {
++            return;
++        };
++        let spawned = std::thread::Builder::new()
++            .name(name.into())
++            .spawn(move || {
++                if let Some(c) = weak.upgrade() {
++                    f(&c);
++                }
++            });
++        if let Err(e) = spawned {
++            warn!("novel: 起线程失败: {e}");
++        }
++    }
++
++    /// 改模式开关 / 勾选：先存进设置文件，内存里立刻生效，名字在后台重读。
++    fn novel_change_settings(&self, change: impl FnOnce(&mut Settings, &[String])) {
++        let Some((root, _)) = self.novel_root() else {
++            self.toast_sheet_word("当前没有 Excel 码表，无法使用小说模式", ToastKind::Error);
++            return;
++        };
++        let pc = pc_name();
++        let books = list_books(&root);
++        let mut s = Settings::load(&root, &pc);
++        change(&mut s, &books);
++        if let Err(e) = s.save(&root, &pc) {
++            warn!("novel: 保存设置失败: {e}");
++            self.toast_sheet_word("小说模式设置没能保存", ToastKind::Error);
++            return;
++        }
++        {
++            let mut data = self.novel_data();
++            data.books = books;
++            data.settings = s;
++            if !data.settings.enabled {
++                data.index.clear();
++                data.all.clear();
++                data.loaded.clear();
++            }
++        }
++        self.novel_temp().clear();
++        self.novel_reload_async();
++    }
++
++    pub(crate) fn toggle_novel_mode(&self) {
++        self.novel_change_settings(|s, _| s.enabled = !s.enabled);
++    }
++
++    /// 面板上第 `i` 本书的开关。
++    pub(crate) fn toggle_novel_book(&self, i: usize) {
++        let Some(book) = self.novel_data().books.get(i).cloned() else {
++            return;
++        };
++        self.novel_change_settings(move |s, _| {
++            if let Some(at) = s.selected.iter().position(|b| *b == book) {
++                s.selected.remove(at);
++            } else {
++                s.selected.push(book);
++            }
++        });
++    }
++
++    pub(crate) fn open_novel_dir(&self) {
++        let Some((root, _)) = self.novel_root() else {
++            self.toast_sheet_word("当前方案没有 Excel 码表", ToastKind::Error);
++            return;
++        };
++        let opened = std::fs::create_dir_all(&root).and_then(|_| {
++            std::process::Command::new("explorer.exe")
++                .arg(root.to_string_lossy().replace('/', "\\"))
++                .spawn()
++        });
++        if let Err(e) = opened {
++            warn!("novel: 打开文件夹失败: {e}");
++            self.toast_sheet_word(&format!("打开小说模式文件夹失败：{e}"), ToastKind::Error);
++        }
++    }
++
++    /// 加词时能选的书（勾选顺序，最后一个是默认）；模式关着或没勾则为空。
++    pub(crate) fn novel_targets(&self) -> Vec<String> {
++        let data = self.novel_data();
++        if data.settings.enabled {
++            data.settings.selected.clone()
++        } else {
++            Vec::new()
++        }
++    }
++
++    /// 把一批名字加进某本书。会阻塞，只在后台线程调用。
++    pub(crate) fn add_novel_names(
++        &self,
++        book: &str,
++        words: &[String],
++    ) -> super::sheet_word::SheetBatch {
++        let mut batch = super::sheet_word::SheetBatch::default();
++        let Some((root, schema)) = self.novel_root() else {
++            batch.failed = words
++                .iter()
++                .map(|w| (w.clone(), "当前方案没有 Excel 码表".to_string()))
++                .collect();
++            return batch;
++        };
++        self.engine_mgr.prewarm_reverse_index(&schema);
++        for raw in words {
++            let checked = clean_name(raw).and_then(|name| {
++                let code = self
++                    .engine_mgr
++                    .encode_word(&schema, &code_text(&name))
++                    .map_err(|e| e.to_string())?;
++                Ok::<_, String>((name, code))
++            });
++            match checked {
++                Err(why) => batch.failed.push((raw.clone(), why)),
++                Ok((name, code)) => {
++                    let in_table = EngineCoder {
++                        engine: &self.engine_mgr,
++                        schema: &schema,
++                    }
++                    .in_table(&name, &code);
++                    if in_table {
++                        batch.exists.push((name, code));
++                        continue;
++                    }
++                    match Data::add_name(&root, book, &name) {
++                        Ok(true) => batch.added.push((name, code)),
++                        Ok(false) => batch.exists.push((name, code)),
++                        Err(e) => {
++                            warn!("novel: 写人名文件失败: {e}");
++                            batch.failed.push((name, format!("写人名文件失败：{e}")));
++                        }
++                    }
++                }
++            }
++        }
++        if !batch.added.is_empty() {
++            self.novel_reload();
++        }
++        batch
++    }
++
++    /// 这个编码下现在有没有人名可出。
++    fn novel_has(&self, schema: &str, code: &str) -> bool {
++        let data = self.novel_data();
++        data.schema == schema && data.has_code(code)
++    }
++
++    /// 出候选时叠加人名（主输入路、码表方案、模式开着）。
++    pub(crate) fn novel_apply(&self, code: &str, list: &mut Vec<Candidate>) {
++        let schema = self.engine_mgr.active_schema_id();
++        let code = code.to_ascii_lowercase();
++        if !self.novel_has(&schema, &code) {
++            return;
++        }
++        self.novel_data().apply(&code, list);
++        if self.sheet_temp_on() {
++            let (minutes, hits, single_first) = self.novel_temp_settings();
++            let key = (schema, code);
++            let hot = {
++                let mut temp = self.novel_temp();
++                temp.expire(chrono::Local::now(), minutes);
++                temp.hot(&key, hits)
++            };
++            promote_words(&key.1, list, &hot, single_first);
++        }
++    }
++
++    fn novel_temp_settings(&self) -> (u32, u32, bool) {
++        let rt = self.rt();
++        let keys = &rt.config.keys;
++        let minutes = match span_of(keys) {
++            Span::Minutes(m) => m,
++            Span::Days(d) => d.saturating_mul(24 * 60),
++        };
++        (
++            minutes,
++            clamp_hits(keys.sheet_temp_hits),
++            keys.sheet_single_first,
++        )
++    }
++
++    /// 清空临时调序时一并清掉人名的。
++    pub(crate) fn novel_clear_temp(&self) {
++        self.novel_temp().clear();
++    }
++
++    /// 一个词上屏之后。返回 `true` = 上屏的是启用中的人名，码表那边的调序不用再记。
++    pub(crate) fn novel_note_use(&self, code: &str, word: &str) -> bool {
++        let code = code.to_ascii_lowercase();
++        let schema = self.engine_mgr.active_schema_id();
++        let name = self.novel_data().is_active_name(word);
++        if !self.novel_has(&schema, &code) || self.learning_suspended() {
++            return name;
++        }
++        if self.rt().config.keys.sheet_auto_sort {
++            let mut list = self.novel_base_list(&code);
++            let lead = self.rt().config.keys.sheet_lead;
++            let mut data = self.novel_data();
++            data.apply(&code, &mut list);
++            data.note_use(&code, word, &list, lead);
++        } else if name && self.sheet_temp_on() {
++            let (minutes, _, _) = self.novel_temp_settings();
++            self.novel_temp()
++                .note((schema, code), word, chrono::Local::now(), minutes);
++        }
++        name
++    }
++
++    /// 码表本身在这个编码下的候选（不含人名）。
++    fn novel_base_list(&self, code: &str) -> Vec<Candidate> {
++        let mut list = self.engine_mgr.convert(code, 50).candidates;
++        list.retain(|c| c.code == code);
++        list
++    }
++
++    /// 人名上的右键 / 快捷键操作：只写这本书自己的文件。
++    pub(crate) fn novel_candidate_op(
++        &self,
++        state: &mut State,
++        op: wind_ui_types::CandidateOp,
++        idx: usize,
++    ) {
++        use wind_ui_types::CandidateOp as Op;
++        let Some(cand) = state.candidates.get(idx).cloned() else {
++            return;
++        };
++        let code = cand.code.clone();
++        let full = Self::reorder_full_list(state).to_vec();
++        let Some(at) = full.iter().position(|c| is_name(c) && c.text == cand.text) else {
++            return;
++        };
++        let to = match op {
++            Op::MoveTop => Some(0),
++            Op::MoveUp => Some(at.saturating_sub(1)),
++            Op::MoveDown => Some(at + 1),
++            Op::PinAt(n) => Some(usize::from(n).saturating_sub(1)),
++            _ => None,
++        };
++        if let Some(to) = to {
++            self.novel_data().move_to(&code, &full, at, to);
++        } else if matches!(op, Op::Reset) {
++            self.novel_data().reset(&code, &cand);
++        } else if matches!(op, Op::Delete | Op::HideHere) {
++            let removed = self.novel_data().remove_name(&cand);
++            match removed {
++                Ok(()) => {
++                    // 内存里先撤掉，文件通知到了再整体重读。
++                    let mut data = self.novel_data();
++                    if let Some(slot) = data.index.get_mut(&code) {
++                        slot.retain(|(_, n)| *n != cand.text);
++                        if slot.is_empty() {
++                            data.index.remove(&code);
++                        }
++                    }
++                    drop(data);
++                    self.novel_reload_async();
++                }
++                Err(e) => {
++                    warn!("novel: 删除人名失败: {e}");
++                    self.toast_sheet_word("删除失败：人名文件写不进去", ToastKind::Error);
++                }
++            }
++        }
++        // 手动调过的编码，临时次序作废，免得盖掉刚调的结果。
++        let schema = self.engine_mgr.active_schema_id();
++        self.novel_temp().forget(&(schema, code), 1);
++        let grid = Self::grid_snapshot(state);
++        self.update_candidates(state);
++        if let Some(snap) = grid {
++            self.grid_restore(state, snap);
++        }
++        self.notify_ui_update(state);
++    }
++}
++
++#[cfg(test)]
++#[path = "novel_tests.rs"]
++mod tests;
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs
+new file mode 100644
+index 0000000..36bb91d
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs
+@@ -0,0 +1,166 @@
++use super::*;
++
++/// 假的取码器：按字数给固定编码；`table` 里的词算「码表已有」。
++struct Fake(Vec<&'static str>);
++
++impl Coder for Fake {
++    fn encode(&self, words: &[&str]) -> Vec<String> {
++        words
++            .iter()
++            .map(|w| {
++                if w.starts_with('坏') {
++                    String::new()
++                } else {
++                    "abcd".to_string()
++                }
++            })
++            .collect()
++    }
++    fn in_table(&self, word: &str, _code: &str) -> bool {
++        self.0.contains(&word)
++    }
++}
++
++fn root(tag: &str, books: &[(&str, &str)], enabled: bool, selected: &[&str]) -> PathBuf {
++    let dir = std::env::temp_dir().join(format!("wind_novel_{tag}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&dir);
++    for (book, names) in books {
++        std::fs::create_dir_all(dir.join(book)).unwrap();
++        std::fs::write(dir.join(book).join(NAMES_FILE), names).unwrap();
++    }
++    Settings {
++        enabled,
++        selected: selected.iter().map(|s| s.to_string()).collect(),
++    }
++    .save(&dir, "PC1")
++    .unwrap();
++    dir
++}
++
++fn table(words: &[&str]) -> Vec<Candidate> {
++    words
++        .iter()
++        .map(|w| Candidate {
++            text: w.to_string(),
++            code: "abcd".into(),
++            source: CandidateSource::CodeTable,
++            ..Default::default()
++        })
++        .collect()
++}
++
++fn texts(list: &[Candidate]) -> Vec<&str> {
++    list.iter().map(|c| c.text.as_str()).collect()
++}
++
++fn shown(d: &Data, words: &[&str]) -> Vec<Candidate> {
++    let mut list = table(words);
++    d.apply("abcd", &mut list);
++    list
++}
++
++#[test]
++fn names_follow_the_table_and_only_when_on_and_checked() {
++    let dir = root(
++        "show",
++        &[
++            ("甲书", "张三丰\r\n阿尔·法\r\n常用\r\nabc\r\n坏名\r\n"),
++            ("乙书", "李四光\n张三丰\n"),
++        ],
++        true,
++        &["甲书"],
++    );
++    let d = Data::load(&dir, "PC1", "s", &Fake(vec!["常用"]));
++    assert_eq!(texts(&shown(&d, &["常词"])), ["常词", "张三丰", "阿尔·法"]);
++    assert_eq!(d.skipped, 2);
++    assert!(d.is_active_name("张三丰") && !d.is_active_name("常用"));
++    // 同名不重复出。
++    assert_eq!(texts(&shown(&d, &["张三丰"])), ["张三丰", "阿尔·法"]);
++
++    let both = root(
++        "both",
++        &[("甲书", "张三丰\n"), ("乙书", "李四光\n张三丰\n")],
++        true,
++        &["甲书", "乙书"],
++    );
++    let d = Data::load(&both, "PC1", "s", &Fake(vec![]));
++    assert_eq!(texts(&shown(&d, &[])), ["张三丰", "李四光"]);
++
++    for (tag, enabled, selected) in [("off", false, vec!["甲书"]), ("none", true, vec![])] {
++        let dir = root(tag, &[("甲书", "张三丰\n")], enabled, &selected);
++        let d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
++        assert_eq!(texts(&shown(&d, &["常词"])), ["常词"]);
++        assert!(!d.is_active_name("张三丰"));
++    }
++}
++
++#[test]
++fn manual_order_is_kept_per_book_and_merged_across_computers() {
++    let dir = root("order", &[("甲书", "张三丰\n")], true, &["甲书"]);
++    let mut d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
++    let list = shown(&d, &["一", "二"]);
++    d.move_to("abcd", &list, 2, 0);
++    assert_eq!(texts(&shown(&d, &["一", "二"])), ["张三丰", "一", "二"]);
++    assert!(dir.join("甲书").join("调序-PC1.tsv").is_file());
++    // 另一台电脑读到同一个次序。
++    let other = Data::load(&dir, "PC1", "s", &Fake(vec![]));
++    assert_eq!(texts(&shown(&other, &["一", "二"])), ["张三丰", "一", "二"]);
++    std::fs::rename(
++        dir.join("甲书").join("调序-PC1.tsv"),
++        dir.join("甲书").join("调序-PC2.tsv"),
++    )
++    .unwrap();
++    let mut d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
++    let list = shown(&d, &["一", "二"]);
++    assert_eq!(texts(&list), ["张三丰", "一", "二"]);
++    // 恢复默认以时间新的为准。
++    std::thread::sleep(std::time::Duration::from_millis(5));
++    d.reset("abcd", &list[0]);
++    let d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
++    assert_eq!(texts(&shown(&d, &["一", "二"])), ["一", "二", "张三丰"]);
++}
++
++#[test]
++fn permanent_order_moves_a_name_up_after_enough_uses() {
++    let dir = root("auto", &[("甲书", "张三丰\n")], true, &["甲书"]);
++    let mut d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
++    let list = shown(&d, &["一"]);
++    d.note_use("abcd", "张三丰", &list, 2);
++    assert_eq!(texts(&shown(&d, &["一"])), ["一", "张三丰"]);
++    d.note_use("abcd", "张三丰", &list, 2);
++    assert_eq!(texts(&shown(&d, &["一"])), ["张三丰", "一"]);
++}
++
++#[test]
++fn add_and_delete_touch_only_that_book() {
++    let dir = root(
++        "edit",
++        &[("甲书", "张三丰"), ("乙书", "张三丰\n")],
++        true,
++        &["甲书"],
++    );
++    assert!(Data::add_name(&dir, "甲书", "李四光").unwrap());
++    assert!(!Data::add_name(&dir, "甲书", "李四光").unwrap());
++    let d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
++    let list = shown(&d, &[]);
++    d.remove_name(&list[0]).unwrap();
++    assert_eq!(read_text(&dir.join("甲书").join(NAMES_FILE)), "李四光\r\n");
++    assert_eq!(read_text(&dir.join("乙书").join(NAMES_FILE)), "张三丰\n");
++}
++
++#[test]
++fn a_new_book_folder_gets_an_empty_name_file() {
++    let dir = root("new", &[], false, &[]);
++    std::fs::create_dir_all(dir.join("新书")).unwrap();
++    assert_eq!(list_books(&dir), ["新书"]);
++    assert!(dir.join("新书").join(NAMES_FILE).is_file());
++}
++
++#[test]
++fn name_rules() {
++    assert_eq!(clean_name(" 阿尔・法 ").unwrap(), "阿尔·法");
++    assert_eq!(code_text("阿尔·法"), "阿尔法");
++    for bad in ["张", "·张三", "Tom", "张 三", ""] {
++        assert!(clean_name(bad).is_err(), "{bad}");
++    }
++}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/push_config.rs b/wind_input/crates/wind-coordinator/src/coordinator/push_config.rs
 index 9e090ad..e731eac 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator/push_config.rs
@@ -1802,10 +2899,10 @@ index 0000000..14c3085
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
 new file mode 100644
-index 0000000..b1ac114
+index 0000000..a5859c8
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
-@@ -0,0 +1,1809 @@
+@@ -0,0 +1,1815 @@
 +//! 调序写回 Excel 码表 + 词频自动调序（自改版）。
 +//!
 +//! 按键线程只做一件事：把「刚调过 / 刚上屏了哪个词」发给后台线程（一次通道发送）。
@@ -3544,6 +4641,8 @@ index 0000000..b1ac114
 +        }
 +        let visible = Self::reorder_full_list(state)
 +            .iter()
++            // 小说人名永远不进码表。
++            .filter(|c| !super::novel::is_name(c))
 +            .take(VISIBLE_MAX)
 +            .map(|c| c.freq_text().to_string())
 +            .collect();
@@ -3567,6 +4666,10 @@ index 0000000..b1ac114
 +
 +    /// 一个词上屏之后。开关关着时只读一个布尔值就返回。
 +    pub(crate) fn sheet_order_note_use(&self, code: &str, word: &str) {
++        // 小说人名的次序记在它那本书里，不进码表这边。
++        if self.novel_note_use(code, word) {
++            return;
++        }
 +        let permanent = self.rt().config.keys.sheet_auto_sort;
 +        if !(permanent || self.sheet_temp_on()) || self.learning_suspended() {
 +            return;
@@ -3617,10 +4720,10 @@ index 0000000..b1ac114
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..564cca1
+index 0000000..4dee320
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,1137 @@
+@@ -0,0 +1,1246 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -3812,6 +4915,115 @@ index 0000000..564cca1
 +        }
 +        let st = c.state.lock().unwrap();
 +        st.candidates.iter().map(|c| c.text.clone()).collect()
++    }
++
++    #[test]
++    fn novel_names_are_typed_ordered_and_never_written_to_the_table() {
++        use wind_ui_types::CandidateOp;
++        let id = format!("zz_sheet_novel_{}", std::process::id());
++        let root = std::env::temp_dir().join(&id);
++        let _ = std::fs::remove_dir_all(&root);
++        let data = root.join("data");
++        let table = root.join(&id);
++        let book = table.join("小说模式").join("甲书");
++        std::fs::create_dir_all(data.join("schemas")).unwrap();
++        std::fs::create_dir_all(&book).unwrap();
++        let xlsx = table.join("码表.xlsx");
++        write_xlsx(
++            &xlsx,
++            &[
++                &["编码", "候选1"],
++                &["xtay", "张"],
++                &["dggg", "三"],
++                &["wfnn", "风"],
++                &["xtdg", "甲词"],
++            ],
++        );
++        std::fs::write(
++            data.join(format!("schemas/{id}.schema.toml")),
++            format!(
++                "[schema]\nid = \"{id}\"\nname = \"测\"\n[engine]\ntype = \"codetable\"\n\
++                 [engine.codetable]\nmax_code_length = 4\nbase_sort = \"weight\"\n\
++                 auto_commit_at_full = true\ntop_code_commit = true\n\
++                 [[dictionaries]]\nid = \"{id}_m\"\npath = '{}'\n\
++                 type = \"rime_codetable\"\ndefault = true\n\
++                 [encoder]\n[[encoder.rules]]\nlength_equal = 2\nformula = \"AaAbBaBb\"\n\
++                 [[encoder.rules]]\nlength_equal = 3\nformula = \"AaBaCaCb\"\n",
++                xlsx.display()
++            ),
++        )
++        .unwrap();
++        // 「张三」在码表词后面；「风三」的编码下码表没有词。
++        std::fs::write(book.join("人名.txt"), "张三\r\n风三\r\n").unwrap();
++        let pc = crate::coordinator::novel::pc_name();
++        std::fs::write(
++            table.join("小说模式").join(format!("设置-{pc}.toml")),
++            "enabled = true\nselected = [\"甲书\"]\n",
++        )
++        .unwrap();
++        let mut cfg = Config::default();
++        cfg.schema.available = vec![id.clone()];
++        cfg.schema.active = id.clone();
++        cfg.stats.word_freq = true;
++        let store = Arc::new(Store::open(root.join("user.redb")).unwrap());
++        let c = Coordinator::new_headless_with_store(cfg, Some(data.as_path()), store);
++        assert!(c.engine_mgr.prewarm_schema(&id));
++        let original = std::fs::read(&xlsx).unwrap();
++        c.novel_reload();
++
++        assert_eq!(type_code(&c, "xtdg"), ["甲词", "张三"]);
++        // 同码有人名时不自动上屏，只有人名时不被当空码清掉。
++        assert_eq!(c.state.lock().unwrap().input_buffer, "xtdg");
++        let only = type_code(&c, "wfdg");
++        assert!(only == ["风三"] || only.is_empty(), "{only:?}");
++
++        // 人名置顶：只写进这本书，码表和固定位置都不动。
++        type_code(&c, "xtdg");
++        {
++            c.candidate_op_at(CandidateOp::MoveTop, 1);
++        }
++        assert_eq!(type_code(&c, "xtdg"), ["张三", "甲词"]);
++        assert!(book.join(format!("调序-{pc}.tsv")).is_file());
++        let shadow = |code: &str| {
++            c.store
++                .as_ref()
++                .unwrap()
++                .get_shadow_rules(&id, code)
++                .unwrap()
++                .is_some_and(|r| !r.pinned.is_empty() || !r.deleted.is_empty())
++        };
++        assert!(!shadow("xtdg"));
++
++        // 顶码：打第 5 个键时首选人名上屏。
++        type_code(&c, "xtdg");
++        press(&c, u32::from(b'D'));
++        assert_eq!(c.state.lock().unwrap().input_buffer, "d");
++
++        // 关掉模式就看不见，码表次序原样。
++        c.toggle_novel_mode();
++        c.novel_reload();
++        // 同码只剩一个码表词，按「满码唯一自动上屏」直接上屏。
++        assert!(type_code(&c, "xtdg").is_empty());
++        assert_eq!(c.state.lock().unwrap().input_buffer, "");
++        c.toggle_novel_mode();
++        c.novel_reload();
++        assert_eq!(type_code(&c, "xtdg"), ["张三", "甲词"]);
++
++        // 删除只删这本书里的那一行。
++        {
++            c.candidate_op_at(CandidateOp::Delete, 0);
++        }
++        assert_eq!(
++            std::fs::read_to_string(book.join("人名.txt")).unwrap(),
++            "风三\r\n"
++        );
++        assert!(!shadow("xtdg"));
++        assert_eq!(std::fs::read(&xlsx).unwrap(), original, "人名不进表格");
++
++        let _ = std::fs::remove_dir_all(&root);
++        if let Some(cache) = Config::cache_dir() {
++            let _ = std::fs::remove_dir_all(cache.join(&id));
++        }
 +    }
 +
 +    #[test]
@@ -4760,10 +5972,10 @@ index 0000000..564cca1
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
 new file mode 100644
-index 0000000..c42e2f4
+index 0000000..f76bdb0
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,230 @@
 +//! 自改版：「码表工具」面板的数据与动作。窗口在 `wind_ui::sheet_panel_window`。
 +//!
 +//! 只做界面：开关和动作全部调用原菜单用的函数。面板开着时，配置、未保存个数、
@@ -4804,6 +6016,8 @@ index 0000000..c42e2f4
 +            let _ = self.ui_tx.send(UiCommand::HideSheetPanel);
 +        }
 +        *self.sheet_panel_open() = Some(Open::default());
++        // 文件夹里新建的书这时认出来。
++        self.novel_reload_async();
 +        // 启动调序后台线程，让「未保存个数」读到实际值。
 +        self.sheet_order_send(sheet_order::Msg::Retry);
 +        self.push_sheet_panel();
@@ -4821,6 +6035,16 @@ index 0000000..c42e2f4
 +        };
 +        let waiting = self.sheet_order.waiting.load(Relaxed);
 +        let has_temp = self.sheet_temp_has_records();
++        let (novel_on, novel_books) = {
++            let data = self.novel_data();
++            let books = data
++                .books
++                .iter()
++                .take(super::novel::MAX_BOOKS)
++                .map(|b| (b.clone(), data.settings.selected.contains(b)))
++                .collect();
++            (data.settings.enabled, books)
++        };
 +        let rt = self.rt();
 +        let cfg = &rt.config;
 +        let keys = &cfg.keys;
@@ -4878,6 +6102,8 @@ index 0000000..c42e2f4
 +            auto_chinese: cfg.input.auto_chinese_after_punct.enabled,
 +            quote_by_context: cfg.input.punct.quote_by_context,
 +            shift_keep_chinese: keys.shift_keep_chinese,
++            novel_on,
++            novel_books,
 +        }
 +    }
 +
@@ -4948,6 +6174,9 @@ index 0000000..c42e2f4
 +            A::ToggleQuoteByContext => self.toggle_quote_by_context(),
 +            A::ToggleShiftKeep => self.toggle_shift_keep_chinese(),
 +            A::OpenWordFreq => self.open_word_freq(),
++            A::ToggleNovelMode => self.toggle_novel_mode(),
++            A::ToggleNovelBook(i) => self.toggle_novel_book(usize::from(i)),
++            A::OpenNovelDir => self.open_novel_dir(),
 +            A::Close => {
 +                self.close_sheet_panel();
 +                return;
@@ -4956,7 +6185,11 @@ index 0000000..c42e2f4
 +        // 打开别的窗口后收起面板：面板置顶，会挡住刚打开的窗口。
 +        if matches!(
 +            a,
-+            A::OpenMainSheet | A::OpenPendingWords | A::OpenSortTool | A::OpenWordFreq
++            A::OpenMainSheet
++                | A::OpenPendingWords
++                | A::OpenSortTool
++                | A::OpenWordFreq
++                | A::OpenNovelDir
 +        ) {
 +            self.close_sheet_panel();
 +            return;
@@ -5124,10 +6357,10 @@ index 0000000..589c57a
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
 new file mode 100644
-index 0000000..adbf6ad
+index 0000000..bce4d34
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
-@@ -0,0 +1,659 @@
+@@ -0,0 +1,660 @@
 +//! 临时调序（自改版）：记下本时段的使用，出候选时叠加。
 +//! 按分钟 / 当天清零的记录只在内存（本文件）；按天清零的存盘（[`super::sheet_long`]）。
 +//!
@@ -5250,13 +6483,13 @@ index 0000000..adbf6ad
 +}
 +
 +impl TempOrder {
-+    fn expire(&mut self, now: DateTime<Local>, minutes: u32) {
++    pub(crate) fn expire(&mut self, now: DateTime<Local>, minutes: u32) {
 +        if self.last.is_some_and(|last| expired(last, now, minutes)) {
 +            self.clear();
 +        }
 +    }
 +
-+    fn note(&mut self, key: Key, word: &str, now: DateTime<Local>, minutes: u32) {
++    pub(crate) fn note(&mut self, key: Key, word: &str, now: DateTime<Local>, minutes: u32) {
 +        self.expire(now, minutes);
 +        self.last = Some(now);
 +        self.seq += 1;
@@ -5311,7 +6544,7 @@ index 0000000..adbf6ad
 +    }
 +
 +    /// 用满 `hits` 次的词，最近用的在前。
-+    fn hot(&self, key: &Key, hits: u32) -> Vec<String> {
++    pub(crate) fn hot(&self, key: &Key, hits: u32) -> Vec<String> {
 +        let Some(words) = self.used.get(key) else {
 +            return Vec::new();
 +        };
@@ -5338,7 +6571,7 @@ index 0000000..adbf6ad
 +    }
 +
 +    /// 丢掉一个编码的记录。返回它是否影响过次序。
-+    fn forget(&mut self, key: &Key, hits: u32) -> bool {
++    pub(crate) fn forget(&mut self, key: &Key, hits: u32) -> bool {
 +        self.used
 +            .remove(key)
 +            .is_some_and(|m| m.values().any(|u| u.count >= hits))
@@ -5536,6 +6769,7 @@ index 0000000..adbf6ad
 +    /// 「清空临时调序」：长短期记录、所有方案、所有电脑一起清。
 +    pub(crate) fn clear_sheet_temp(&self) {
 +        self.temp_order().clear();
++        self.novel_clear_temp();
 +        self.long_order().clear_all(now_ms());
 +        self.sheet_order_send(sheet_order::Msg::SaveTemp);
 +        self.push_sheet_panel();
@@ -5976,10 +7210,10 @@ index 0000000..78832ab
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
-index 0000000..05922d4
+index 0000000..aaf1e3b
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,544 @@
 +//! 快捷加词到 Excel 码表（自改版）：在任意程序里选中文字按 `Ctrl+Alt+I`（系统全局热键），词记进 Excel 旁边的「待加词.txt」。
 +//!
 +//! 为什么不直接改 Excel：码表文件很大，每次打开都很慢，而且 Excel 开着时文件被占用。
@@ -6406,12 +7640,43 @@ index 0000000..05922d4
 +            self.toast_sheet_word("没有取到文字（请先选中或复制要加的词）", ToastKind::Error);
 +            return;
 +        }
++        // 小说模式开着且勾了书：先弹窗选去处。
++        let books = self.novel_targets();
++        if !books.is_empty() {
++            self.choose_word_target(books, words);
++            return;
++        }
++        self.add_words_and_toast(None, &words);
++    }
++
++    /// 弹出「加到哪里」小窗（回车 = 默认书，Esc = 取消）。
++    fn choose_word_target(&self, books: Vec<String>, words: Vec<String>) {
++        #[cfg(windows)]
++        if let Some(weak) = self.self_weak.get().cloned() {
++            window::choose(weak, books, words);
++        }
++        #[cfg(not(windows))]
++        let _ = (books, words);
++    }
++
++    /// `book` = 加到那本书的人名；`None` = 通用词（待加词）。会阻塞，只在后台线程调用。
++    pub(crate) fn add_words_to(&self, book: Option<&str>, words: &[String]) -> SheetBatch {
++        match book {
++            Some(b) => self.add_novel_names(b, words),
++            None => self.add_sheet_words(words),
++        }
++    }
++
++    pub(crate) fn add_words_and_toast(&self, book: Option<&str>, words: &[String]) {
 +        let schema = self.engine_mgr.active_schema_id();
 +        if self.engine_mgr.reverse_index_if_ready(&schema).is_none() {
 +            self.toast_sheet_word("正在准备词库，稍候自动加入…", ToastKind::Info);
 +        }
-+        let batch = self.add_sheet_words(&words);
-+        let (msg, ok) = batch.toast_text();
++        let batch = self.add_words_to(book, words);
++        let (mut msg, ok) = batch.toast_text();
++        if let Some(b) = book {
++            msg = format!("《{b}》{msg}");
++        }
 +        let kind = if !ok {
 +            ToastKind::Error
 +        } else if batch.added.is_empty() {
@@ -6665,10 +7930,10 @@ index 0000000..86a9652
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs
 new file mode 100644
-index 0000000..e1984c8
+index 0000000..987798f
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,707 @@
 +//! 「快捷加词」窗口（自改版）：托盘菜单打开，多行编辑框里输入或粘贴一个或多个词，
 +//! 点「确认」或按 `Ctrl+Enter` 一次加入；窗口不关，只留下失败的词。
 +//!
@@ -6769,6 +8034,8 @@ index 0000000..e1984c8
 +    ) -> i32;
 +    fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, flags: u32) -> i32;
 +    fn LoadCursorW(instance: isize, name: *const u16) -> isize;
++    fn GetForegroundWindow() -> Hwnd;
++    fn GetFocus() -> Hwnd;
 +}
 +
 +#[link(name = "gdi32")]
@@ -6805,6 +8072,10 @@ index 0000000..e1984c8
 +const EM_SETREADONLY: u32 = 0x00CF;
 +const EM_SETLIMITTEXT: u32 = 0x00C5;
 +const BM_CLICK: u32 = 0x00F5;
++const CB_ADDSTRING: u32 = 0x0143;
++const CB_GETCURSEL: u32 = 0x0147;
++const CB_SETCURSEL: u32 = 0x014E;
++const CBS_DROPDOWNLIST: u32 = 0x0003;
 +/// 后台线程加完词后发给窗口；lparam 是 `Box<SheetBatch>` 的裸指针。
 +const WM_DONE: u32 = 0x8000 + 1;
 +
@@ -6841,6 +8112,9 @@ index 0000000..e1984c8
 +    input: Hwnd,
 +    result: Hwnd,
 +    ok: Hwnd,
++    /// 小说模式开着时的「加到」下拉框（否则 0），选项为 `books` 再加「通用词」。
++    target: Hwnd,
++    books: Vec<String>,
 +}
 +
 +fn wide(s: &str) -> Vec<u16> {
@@ -6974,13 +8248,38 @@ index 0000000..e1984c8
 +            0,
 +        );
 +        let multiline = WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL;
++        let books = coordinator
++            .upgrade()
++            .map(|c| c.novel_targets())
++            .unwrap_or_default();
++        // 有下拉框时编辑框矮一些，把位置让出来。
++        let input_height = if books.is_empty() { 140 } else { 108 };
 +        let input = child(
 +            "EDIT",
 +            "",
 +            multiline | ES_WANTRETURN | WS_TABSTOP,
-+            [12, 34, 336, 140],
++            [12, 34, 336, input_height],
 +            0,
 +        );
++        let mut target = 0;
++        if !books.is_empty() {
++            child("STATIC", "加到：", 0, [12, 152, 48, 20], 0);
++            target = child(
++                "COMBOBOX",
++                "",
++                CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
++                [62, 148, 286, 220],
++                0,
++            );
++            for name in books.iter().map(|b| format!("人名：{b}")) {
++                let w = wide(&name);
++                SendMessageW(target, CB_ADDSTRING, 0, w.as_ptr() as isize);
++            }
++            let common = wide("通用词");
++            SendMessageW(target, CB_ADDSTRING, 0, common.as_ptr() as isize);
++            // 默认最后勾选的那本。
++            SendMessageW(target, CB_SETCURSEL, books.len() - 1, 0);
++        }
 +        SendMessageW(input, EM_SETLIMITTEXT, 0, 0);
 +        let ok = child(
 +            "BUTTON",
@@ -7003,6 +8302,8 @@ index 0000000..e1984c8
 +            input,
 +            result,
 +            ok,
++            target,
++            books,
 +        });
 +        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut State as isize);
 +        CURRENT.store(hwnd, Ordering::Release);
@@ -7036,6 +8337,15 @@ index 0000000..e1984c8
 +        return;
 +    }
 +    set_text(state.result, "正在加入…");
++    let book = (state.target != 0)
++        .then(|| {
++            // SAFETY: 本线程自己的控件。
++            let at = unsafe { SendMessageW(state.target, CB_GETCURSEL, 0, 0) };
++            usize::try_from(at)
++                .ok()
++                .and_then(|i| state.books.get(i).cloned())
++        })
++        .flatten();
 +    // SAFETY: 本线程自己的控件。
 +    unsafe {
 +        SendMessageW(state.input, EM_SETREADONLY, 1, 0);
@@ -7048,7 +8358,7 @@ index 0000000..e1984c8
 +            let Some(c) = coordinator.upgrade() else {
 +                return;
 +            };
-+            let batch = Box::into_raw(Box::new(c.add_sheet_words(&words)));
++            let batch = Box::into_raw(Box::new(c.add_words_to(book.as_deref(), &words)));
 +            // SAFETY: 送达后由窗口过程收回所有权；送不到（窗口已关）就在这里收回。
 +            unsafe {
 +                if PostMessageW(hwnd, WM_DONE, 0, batch as isize) == 0 {
@@ -7096,6 +8406,225 @@ index 0000000..e1984c8
 +            // SAFETY: lparam 来自 `submit` 里的 Box::into_raw，只送达一次。
 +            let batch = unsafe { Box::from_raw(lparam as *mut SheetBatch) };
 +            finish(s, Some(*batch));
++            0
++        }
++        (WM_CLOSE, _) => {
++            // SAFETY: 同上。
++            unsafe { DestroyWindow(hwnd) };
++            0
++        }
++        (WM_DESTROY, _) => {
++            // SAFETY: 结束本线程的消息循环。
++            unsafe { PostQuitMessage(0) };
++            0
++        }
++        // SAFETY: 其余消息交给系统默认处理。
++        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
++    }
++}
++
++/// 「加到哪里」小窗是否开着。
++static CHOOSING: AtomicBool = AtomicBool::new(false);
++/// 书的按钮从这个编号起。
++const ID_BOOK_BASE: usize = 100;
++/// 「通用词」按钮。
++const ID_COMMON: usize = 99;
++
++/// 选中的结果：由窗口过程写入，消息循环结束后读取。
++struct Choice {
++    /// `Some(None)` = 通用词；`Some(Some(i))` = 第 i 本书。
++    picked: Option<Option<usize>>,
++    default: usize,
++}
++
++/// 快捷键加词时选去处。立即返回；选完在后台加词。已开着就忽略这次。
++pub(super) fn choose(coordinator: Weak<Coordinator>, books: Vec<String>, words: Vec<String>) {
++    if CHOOSING.swap(true, Ordering::AcqRel) {
++        return;
++    }
++    let spawned = std::thread::Builder::new()
++        .name("name-chooser".into())
++        .spawn(move || {
++            let picked = run_chooser(&books, &words);
++            CHOOSING.store(false, Ordering::Release);
++            if let (Some(picked), Some(c)) = (picked, coordinator.upgrade()) {
++                let book = picked.and_then(|i| books.get(i));
++                c.add_words_and_toast(book.map(String::as_str), &words);
++            }
++        });
++    if let Err(e) = spawned {
++        CHOOSING.store(false, Ordering::Release);
++        warn!("sheet-word: 起选择窗口线程失败: {e}");
++    }
++}
++
++fn run_chooser(books: &[String], words: &[String]) -> Option<Option<usize>> {
++    let class = wide("WindInputNameChooser");
++    let title = wide("加到哪里");
++    const WIDTH: i32 = 300;
++    // 书的按钮一行一个，外加「通用词」与提示行。
++    let height = 44 + 34 * (books.len() as i32 + 1) + 34;
++    // SAFETY: 同 `run`：字符串活到调用结束，`choice` 活到消息循环结束。
++    unsafe {
++        // 关窗后把焦点还给原来的程序。
++        let previous = GetForegroundWindow();
++        let instance = GetModuleHandleW(std::ptr::null());
++        let wc = WndClassW {
++            style: 0,
++            wnd_proc: Some(chooser_proc),
++            cls_extra: 0,
++            wnd_extra: 0,
++            instance,
++            icon: 0,
++            cursor: LoadCursorW(0, 32512 as *const u16), // IDC_ARROW
++            background: 16,                              // COLOR_BTNFACE + 1
++            menu_name: std::ptr::null(),
++            class_name: class.as_ptr(),
++        };
++        RegisterClassW(&wc);
++        let style = WS_CAPTION | WS_SYSMENU;
++        let hwnd = CreateWindowExW(
++            WS_EX_TOPMOST,
++            class.as_ptr(),
++            title.as_ptr(),
++            style,
++            0,
++            0,
++            WIDTH,
++            height,
++            0,
++            0,
++            instance,
++            std::ptr::null(),
++        );
++        if hwnd == 0 {
++            warn!("sheet-word: 建选择窗口失败");
++            return None;
++        }
++        let dpi = GetDpiForWindow(hwnd).max(96);
++        let px = |v: i32| v * dpi as i32 / 96;
++        let mut frame = Rect {
++            left: 0,
++            top: 0,
++            right: px(WIDTH),
++            bottom: px(height),
++        };
++        AdjustWindowRectExForDpi(&mut frame, style, 0, WS_EX_TOPMOST, dpi);
++        let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
++        let mut work = Rect::default();
++        SystemParametersInfoW(0x0030, 0, (&mut work as *mut Rect).cast(), 0); // SPI_GETWORKAREA
++        let x = (work.left + work.right - w) / 2;
++        let y = (work.top + work.bottom - h) / 2;
++        SetWindowPos(hwnd, -1, x, y, w, h, 0);
++
++        let face = wide("Microsoft YaHei UI");
++        let font = CreateFontW(-px(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
++        let child = |kind: &str, text: &str, style: u32, r: [i32; 4], id: usize| {
++            let (kind, text) = (wide(kind), wide(text));
++            let c = CreateWindowExW(
++                0,
++                kind.as_ptr(),
++                text.as_ptr(),
++                WS_CHILD | WS_VISIBLE | style,
++                px(r[0]),
++                px(r[1]),
++                px(r[2]),
++                px(r[3]),
++                hwnd,
++                id as isize,
++                instance,
++                std::ptr::null(),
++            );
++            SendMessageW(c, WM_SETFONT, font as usize, 1);
++            c
++        };
++        let preview = match words {
++            [one] => format!("「{one}」加到："),
++            [first, ..] => format!("「{first}」等 {} 个词加到：", words.len()),
++            [] => "加到：".to_string(),
++        };
++        child("STATIC", &preview, 0, [12, 10, WIDTH - 24, 22], 0);
++        let default = books.len().saturating_sub(1);
++        let mut focus = 0;
++        let mut y = 38;
++        for (i, book) in books.iter().enumerate() {
++            let kind = if i == default { BS_DEFPUSHBUTTON } else { 0 };
++            let button = child(
++                "BUTTON",
++                &format!("人名：{book}"),
++                kind | WS_TABSTOP,
++                [12, y, WIDTH - 24, 28],
++                ID_BOOK_BASE + i,
++            );
++            if i == default {
++                focus = button;
++            }
++            y += 34;
++        }
++        child(
++            "BUTTON",
++            "通用词",
++            WS_TABSTOP,
++            [12, y, WIDTH - 24, 28],
++            ID_COMMON,
++        );
++        child(
++            "STATIC",
++            "回车 = 默认，Tab 切换，Esc 取消",
++            0,
++            [12, y + 36, WIDTH - 24, 20],
++            0,
++        );
++
++        let mut choice = Box::new(Choice {
++            picked: None,
++            default,
++        });
++        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *choice as *mut Choice as isize);
++        ShowWindow(hwnd, 5); // SW_SHOW
++        SetForegroundWindow(hwnd);
++        SetFocus(focus);
++
++        let mut msg = Msg::default();
++        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
++            // 回车按当前焦点所在的按钮算。
++            if msg.message == WM_KEYDOWN && msg.wparam == 0x0D {
++                SendMessageW(GetFocus(), BM_CLICK, 0, 0);
++                continue;
++            }
++            if IsDialogMessageW(hwnd, &msg) == 0 {
++                TranslateMessage(&msg);
++                DispatchMessageW(&msg);
++            }
++        }
++        DeleteObject(font);
++        if previous != 0 {
++            SetForegroundWindow(previous);
++        }
++        choice.picked
++    }
++}
++
++unsafe extern "system" fn chooser_proc(
++    hwnd: Hwnd,
++    msg: u32,
++    wparam: usize,
++    lparam: isize,
++) -> isize {
++    // SAFETY: 该指针要么为 0，要么指向 `run_chooser` 里活到消息循环结束的 Choice。
++    let choice = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Choice).as_mut() };
++    let id = wparam & 0xFFFF;
++    match (msg, choice) {
++        (WM_COMMAND, Some(c)) => {
++            c.picked = match id {
++                ID_COMMON => Some(None),
++                ID_OK => Some(Some(c.default)),
++                ID_CANCEL => None,
++                i if i >= ID_BOOK_BASE => Some(Some(i - ID_BOOK_BASE)),
++                _ => return 0,
++            };
++            // SAFETY: 关闭本窗口。
++            unsafe { DestroyWindow(hwnd) };
 +            0
 +        }
 +        (WM_CLOSE, _) => {
@@ -7202,10 +8731,10 @@ index 0000000..4dc7ebb
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui.rs b/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui.rs
 new file mode 100644
-index 0000000..79b51f0
+index 0000000..e3d1991
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/word_freq_ui.rs
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,222 @@
 +//! 词频排行（自改版）：上屏记词、排行窗的数据与动作。
 +//!
 +//! 数据与规则在 `wind_store::word_freq`（只记全汉字 2–20 字的候选上屏，默认关闭，只存本机）；
@@ -7256,6 +8785,10 @@ index 0000000..79b51f0
 +            return;
 +        };
 +        if !self.rt().config.stats.word_freq || self.learning_suspended() {
++            return;
++        }
++        // 自改版：小说人名不计入词频排行。
++        if self.novel_data().is_active_name(text) {
 +            return;
 +        }
 +        wf.record(text);
@@ -7627,20 +9160,93 @@ index 0000000..332fbaf
 +    drop(c);
 +    let _ = std::fs::remove_dir_all(&user);
 +}
+diff --git a/wind_input/crates/wind-coordinator/src/handle_addword.rs b/wind_input/crates/wind-coordinator/src/handle_addword.rs
+index 138e8ba..e0118ff 100644
+--- a/wind_input/crates/wind-coordinator/src/handle_addword.rs
++++ b/wind_input/crates/wind-coordinator/src/handle_addword.rs
+@@ -464,6 +464,17 @@ impl Coordinator {
+         if self.learning_suspended() {
+             return None;
+         }
++        // 自改版：这次输入里有小说人名就不自动造词。
++        {
++            let novel = self.novel_data();
++            if state
++                .committed_segs
++                .iter()
++                .any(|s| novel.is_active_name(&s.text))
++            {
++                return None;
++            }
++        }
+         // 单段仅当它是整句解时放行；其余仍要求 ≥2 段。
+         if state.committed_segs.len() < 2
+             && !(state.committed_segs.len() == 1 && single_is_synthesized)
+diff --git a/wind_input/crates/wind-coordinator/src/handle_assoc.rs b/wind_input/crates/wind-coordinator/src/handle_assoc.rs
+index 9f4917a..4fbb291 100644
+--- a/wind_input/crates/wind-coordinator/src/handle_assoc.rs
++++ b/wind_input/crates/wind-coordinator/src/handle_assoc.rs
+@@ -382,6 +382,15 @@ impl Coordinator {
+             self.note_word_boundary();
+             return;
+         }
++        // 自改版：小说人名是临时的，不参与下一词学习。
++        {
++            let novel = self.novel_data();
++            if novel.is_active_name(word)
++                || prev.as_deref().is_some_and(|p| novel.is_active_name(p))
++            {
++                return;
++            }
++        }
+         self.restore_next_word_prev(Some(word.to_string()));
+         let (Some(prev), Some(store)) = (prev, &self.store) else {
+             return;
 diff --git a/wind_input/crates/wind-coordinator/src/handle_candidate.rs b/wind_input/crates/wind-coordinator/src/handle_candidate.rs
-index bc2ee96..9f1a5ad 100644
+index bc2ee96..d7aa2b9 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_candidate.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_candidate.rs
-@@ -1875,6 +1875,8 @@ impl Coordinator {
+@@ -689,6 +689,10 @@ impl Coordinator {
+         text: &str,
+         source: CandidateSource,
+     ) -> Option<FreqUndo> {
++        // 自改版：小说人名是临时的，不记词频。
++        if self.novel_data().is_active_name(text) {
++            return None;
++        }
+         // 暂停学习：一切选词记账（主路、临拼、快捷输入、特殊模式、英文头部候选）都汇到这里。
+         if text.is_empty() || self.learning_suspended() {
+             return None;
+@@ -1875,6 +1879,12 @@ impl Coordinator {
                  yield_level,
                  user_pinned,
              );
 +            // 自改版：临时调序叠在最后，只挪位置、不写任何记录。
++            // 自改版：小说人名（不在码表里，只在这里叠加；要排在临时调序之前）。
++            if state.active.is_none() {
++                self.novel_apply(&state.input_buffer, &mut candidates);
++            }
 +            self.sheet_temp_apply(&state.input_buffer, &mut candidates);
              // 记在让位之后：记的是用户实际看到的首条。`apply` 扫全部级别，链式让位不会擦掉自己的前提。
              short_code_yield::record_top(
                  &mut state.shortcode_tops,
-@@ -3745,6 +3747,10 @@ impl Coordinator {
+@@ -1981,7 +1991,14 @@ impl Coordinator {
+             .filter(|_| !self.phrase_vetoes_auto_commit(state, &state.input_buffer))
+             // 追加候选否决（`input.emoji.block_auto_commit`，默认关）：见 `emoji_vetoes_auto_commit`。
+             .filter(|_| !self.emoji_vetoes_auto_commit(&state.candidates))
+-        {
++            // 自改版：同码还有人名时不自动上屏，否则人名永远轮不到。
++            .filter(|_| {
++                state.candidates.len() < 2
++                    || !state
++                        .candidates
++                        .iter()
++                        .any(crate::coordinator::novel::is_name)
++            }) {
+             Some(_) => {
+                 // 自动上屏文本取实际显示的首候选，与空格/点选同源。仅当显示首选是码表来源时才上屏；
+                 // 被 shadow 置顶或过滤后首选成了拼音/英文时不上屏，留给用户继续选。
+@@ -3745,6 +3762,10 @@ impl Coordinator {
              wind_store::stats::CommitSource::Candidate,
          );
          let raw_code = Self::raw_consumed_code(&state.input_buffer, consumed, partial);
@@ -7651,7 +9257,7 @@ index bc2ee96..9f1a5ad 100644
          if partial {
              self.restore_next_word_prev(next_word_prev);
              state.committed_segs.push(CommittedSeg {
-@@ -4310,6 +4316,10 @@ impl Coordinator {
+@@ -4310,6 +4331,10 @@ impl Coordinator {
          draft_boundary: Option<u64>,
      ) -> KeyAction {
          if !top_text.is_empty() {
@@ -7662,7 +9268,7 @@ index bc2ee96..9f1a5ad 100644
              self.record_selection_shown_in(
                  None,
                  prefix,
-@@ -4398,6 +4408,7 @@ impl Coordinator {
+@@ -4398,6 +4423,7 @@ impl Coordinator {
          // 记账码见 `main_freq_code`（码表按输入码，拼音/英文按候选码，通配组码记全码）。
          let freq_code = self.main_freq_code(&state.input_buffer, &cand);
          self.record_selection_cand(&freq_code, &cand);
@@ -7670,16 +9276,22 @@ index bc2ee96..9f1a5ad 100644
          // 顶屏上屏的是一条来源候选（prefix 段已在选词时记过）。`saturating_sub` 只为不给纯展示量
          // 留下溢 panic。
          self.record_commit(
-@@ -4619,6 +4630,8 @@ impl Coordinator {
+@@ -4619,7 +4645,14 @@ impl Coordinator {
  
      /// 词条操作执行体，`idx` 为全量绝对下标（调用方已做边界检查）。
      fn candidate_op_in(&self, state: &mut State, op: CandidateOp, idx: usize) {
 +        // 自改版：右键调序按原次序算，先撤掉本编码的临时次序。
 +        let idx = self.sheet_temp_yield(state, op, idx);
          let cand = state.candidates[idx].clone();
++        // 自改版：人名的调序 / 删除只写那本书自己的文件。
++        if crate::coordinator::novel::is_name(&cand) && !matches!(op, CandidateOp::ToggleCommon) {
++            self.novel_candidate_op(state, op, idx);
++            return;
++        }
          let word = cand.text.clone();
  
-@@ -4778,6 +4791,10 @@ impl Coordinator {
+         // 常用/生僻标记落在全局字级覆盖表，不需要词库落点，故必须分派在作用域准入之前，否则
+@@ -4778,6 +4811,10 @@ impl Coordinator {
                  word
              );
          }
@@ -7691,7 +9303,7 @@ index bc2ee96..9f1a5ad 100644
      }
  
 diff --git a/wind_input/crates/wind-coordinator/src/handle_menu.rs b/wind_input/crates/wind-coordinator/src/handle_menu.rs
-index 4687140..ec54bca 100644
+index 4687140..ecbdfb6 100644
 --- a/wind_input/crates/wind-coordinator/src/handle_menu.rs
 +++ b/wind_input/crates/wind-coordinator/src/handle_menu.rs
 @@ -165,6 +165,72 @@ impl Drop for ProbeGate {
@@ -7855,16 +9467,38 @@ index 4687140..ec54bca 100644
              M::leaf("词库管理...", cmd(MenuCmd::OpenDictionary), true, false),
              M::leaf("设置...", cmd(MenuCmd::OpenSettings), true, false),
              M::separator(),
-@@ -2312,6 +2443,8 @@ impl Coordinator {
+@@ -2312,9 +2443,30 @@ impl Coordinator {
              Some(t) => self.delete_blocks_word(&sc.schema, t),
              None => wind_store::shadow::is_blockable_word(cand.freq_text()),
          });
 +        // 自改版：临时提到首位的词，「置顶」仍要可点（须在放锁前取）。
 +        let temp_promoted = self.sheet_temp_promoted(&state, &cand);
++        // 自改版：小说人名在列表里的位置与总数（须在放锁前取）。
++        let name_pos = crate::coordinator::novel::is_name(&cand).then(|| {
++            let full = Self::reorder_full_list(&state);
++            let at = full.iter().position(|c| c.text == cand.text).unwrap_or(0);
++            (at, full.len())
++        });
          drop(state);
  
          let op = |o: CandidateOp| MenuKind::Op(o);
-@@ -2394,13 +2527,25 @@ impl Coordinator {
++        // 自改版：小说人名只能在它那本书里排位置、删除。
++        if let Some((at, len)) = name_pos {
++            let placed = self.novel_data().has_position(&cand, &cand.code);
++            return Some(vec![
++                M::leaf("置顶", op(CandidateOp::MoveTop), at > 0, false),
++                M::leaf("前移", op(CandidateOp::MoveUp), at > 0, false),
++                M::leaf("后移", op(CandidateOp::MoveDown), at + 1 < len, false),
++                M::leaf("从本书人名删除", op(CandidateOp::Delete), true, false),
++                M::leaf("恢复默认", op(CandidateOp::Reset), placed, false),
++                M::separator(),
++                M::leaf("复制", MenuKind::Copy, true, false),
++            ]);
++        }
+         // 快捷输入历史候选：只给「删除此历史」与复制（排序按使用次数，不在任何词库里）。
+         // 写端见 `candidate_or_quick_format_op`。
+         if history {
+@@ -2394,13 +2546,25 @@ impl Coordinator {
                  None => (candidate_delete_menu(&cand, blocks_word).0, false),
              };
              let has_rule = has_rule && !emoji;
@@ -8065,10 +9699,10 @@ index 2aeb60a..c89194d 100644
  pub(crate) mod source_scan;
 diff --git a/wind_input/crates/wind-coordinator/src/sheet_reload_windows.rs b/wind_input/crates/wind-coordinator/src/sheet_reload_windows.rs
 new file mode 100644
-index 0000000..acbba42
+index 0000000..329ef95
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/sheet_reload_windows.rs
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,207 @@
 +//! 表格词库（.xlsx）保存后自动重载 —— Windows 文件变动通知，**不轮询**。
 +//!
 +//! 启动时把各表格所在的文件夹登记给系统（`FindFirstChangeNotificationW`），然后阻塞在
@@ -8174,8 +9808,16 @@ index 0000000..acbba42
 +    }
 +    dirs.extend(extra);
 +
++    // 小说模式文件夹：书是子文件夹，要连子文件夹一起盯。文件夹不存在就先建。
++    let novel_root = weak.upgrade().and_then(|c| c.novel_root()).map(|(r, _)| r);
++    if let Some(root) = &novel_root {
++        let _ = std::fs::create_dir_all(root);
++        dirs.push(root.clone());
++    }
++
 +    let mut handles = Vec::new();
 +    for dir in dirs {
++        let subtree = novel_root.as_ref() == Some(&dir);
 +        let wide: Vec<u16> = dir
 +            .as_os_str()
 +            .to_string_lossy()
@@ -8186,7 +9828,7 @@ index 0000000..acbba42
 +        let r = unsafe {
 +            FindFirstChangeNotificationW(
 +                PCWSTR(wide.as_ptr()),
-+                BOOL(0), // 不含子文件夹
++                BOOL(subtree.into()),
 +                FILE_NOTIFY_CHANGE_LAST_WRITE
 +                    | FILE_NOTIFY_CHANGE_FILE_NAME
 +                    | FILE_NOTIFY_CHANGE_SIZE,
@@ -8212,6 +9854,8 @@ index 0000000..acbba42
 +    // 上次没写完的调序（表格当时被占用）。
 +    if let Some(c) = weak.upgrade() {
 +        c.sheet_order_send(Msg::Retry);
++        // 读入小说人名。
++        c.novel_reload();
 +    }
 +
 +    loop {
@@ -8231,6 +9875,7 @@ index 0000000..acbba42
 +        // 文件夹有变动（如关闭了 Excel）：积压的调序可以再试一次。
 +        if let Some(c) = weak.upgrade() {
 +            c.sheet_order_send(Msg::Retry);
++            c.novel_reload_if_changed();
 +        }
 +        let changed = tracker.changed(&paths, stamp_of);
 +        if changed.is_empty() {
@@ -8261,6 +9906,8 @@ index 0000000..acbba42
 +        // 反查索引等派生数据随方案失效被清掉了，趁后台顺手建好，
 +        // 免得第一次悬停查编码时在按键线程上现建。
 +        c.prewarm_indexes();
++        // 码表变了：人名的取码与查重跟着重算。
++        c.novel_reload();
 +    }
 +}
 diff --git a/wind_input/crates/wind-dict/Cargo.toml b/wind_input/crates/wind-dict/Cargo.toml
@@ -12746,10 +14393,10 @@ index 520b42c..5b6565c 100644
              8000..=8999 => MenuCmd::InputDiagToggleSection((id - 8000) as u8),
 diff --git a/wind_input/crates/wind-ui-types/src/sheet_panel.rs b/wind_input/crates/wind-ui-types/src/sheet_panel.rs
 new file mode 100644
-index 0000000..b6c1bdb
+index 0000000..0fd4367
 --- /dev/null
 +++ b/wind_input/crates/wind-ui-types/src/sheet_panel.rs
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,132 @@
 +//! 自改版：「码表工具」面板的视图数据与动作（窗口在 wind-ui 的 `sheet_panel_window`）。
 +//!
 +//! 同词频排行窗：窗口不存状态，协调器每次整份推 [`SheetPanelView`]，点击只回报动作。
@@ -12760,6 +14407,8 @@ index 0000000..b6c1bdb
 +    #[default]
 +    Sort,
 +    Table,
++    /// 小说人名模式。
++    Names,
 +    Other,
 +}
 +
@@ -12838,6 +14487,10 @@ index 0000000..b6c1bdb
 +    pub auto_chinese: bool,
 +    pub quote_by_context: bool,
 +    pub shift_keep_chinese: bool,
++    /// 小说人名模式开关。
++    pub novel_on: bool,
++    /// (书名, 是否勾选)，最多 8 本，最近改过的在前。
++    pub novel_books: Vec<(String, bool)>,
 +}
 +
 +/// 面板上的用户动作（UI → 协调器）。下标对应视图里的可选值。
@@ -12870,6 +14523,10 @@ index 0000000..b6c1bdb
 +    ToggleQuoteByContext,
 +    ToggleShiftKeep,
 +    OpenWordFreq,
++    ToggleNovelMode,
++    /// `novel_books` 的下标。
++    ToggleNovelBook(u8),
++    OpenNovelDir,
 +    Close,
 +}
 diff --git a/wind_input/crates/wind-ui-types/src/word_freq.rs b/wind_input/crates/wind-ui-types/src/word_freq.rs
@@ -13081,10 +14738,10 @@ index a9fd82b..29f109f 100644
          MenuCmd::OpenLogDir,
 diff --git a/wind_input/crates/wind-ui/src/sheet_panel_window.rs b/wind_input/crates/wind-ui/src/sheet_panel_window.rs
 new file mode 100644
-index 0000000..e270161
+index 0000000..0d48b50
 --- /dev/null
 +++ b/wind_input/crates/wind-ui/src/sheet_panel_window.rs
-@@ -0,0 +1,1131 @@
+@@ -0,0 +1,1188 @@
 +//! 自改版：「码表工具」面板（左侧分类、右侧内容），框架同 [`crate::word_freq_window`]。
 +//!
 +//! 版面由纯函数 [`layout`] 生成一份控件清单，画图和点击命中都用它，可单测。
@@ -13138,8 +14795,8 @@ index 0000000..e270161
 +#[cfg(windows)]
 +const FRAME_MS: u32 = 15;
 +const ANIM_TIMER: usize = 1;
-+/// 带动画的按钮个数：「码表」页 4 个 + 「调序」页 5 个 + 标题栏 2 个。
-+const ANIMATED: usize = 11;
++/// 带动画的按钮个数：「码表」页 4 个 + 「调序」页 5 个 + 标题栏 2 个 + 「人名」页 1 个。
++const ANIMATED: usize = 12;
 +const FOLD_SLOT: usize = 9;
 +const CLOSE_SLOT: usize = 10;
 +
@@ -13156,6 +14813,7 @@ index 0000000..e270161
 +        A::Ask(C::Restore) | A::Confirm(C::Restore) => 7,
 +        A::Ask(C::ClearTemp) | A::Confirm(C::ClearTemp) => 8,
 +        A::Close => CLOSE_SLOT,
++        A::OpenNovelDir => 11,
 +        _ => return None,
 +    })
 +}
@@ -13253,9 +14911,14 @@ index 0000000..e270161
 +/// `edit` = 编辑框里正在输入的内容；`drop_open` = 下拉展开。
 +pub fn layout_with(v: &SheetPanelView, edit: Option<&str>, drop_open: bool) -> Vec<Item> {
 +    let mut out = title_buttons();
-+    for (i, (tab, name)) in [(T::Sort, "调序"), (T::Table, "码表"), (T::Other, "其他")]
-+        .into_iter()
-+        .enumerate()
++    for (i, (tab, name)) in [
++        (T::Sort, "调序"),
++        (T::Table, "码表"),
++        (T::Names, "人名"),
++        (T::Other, "其他"),
++    ]
++    .into_iter()
++    .enumerate()
 +    {
 +        let y = TITLE_H + 10.0 + i as f32 * 38.0;
 +        out.push(item(
@@ -13293,6 +14956,7 @@ index 0000000..e270161
 +                ));
 +            }
 +        }
++        T::Names => names_page(v, y0, &mut out),
 +        T::Other => {
 +            let bound = !v.hotkey.is_empty();
 +            let hotkey = if bound {
@@ -13326,6 +14990,56 @@ index 0000000..e270161
 +        }
 +    }
 +    out
++}
++
++/// 「人名」页：模式开关、勾选小说、打开文件夹。
++fn names_page(v: &SheetPanelView, y0: f32, out: &mut Vec<Item>) {
++    switch(
++        out,
++        y0,
++        "小说人名模式",
++        v.novel_on,
++        Some(A::ToggleNovelMode),
++    );
++    let hint = if v.novel_books.is_empty() {
++        "还没有小说：在文件夹里为每本书新建一个文件夹"
++    } else {
++        "勾选当前在写的小说（可多选）"
++    };
++    out.push(item(
++        Kind::Label,
++        LEFT,
++        y0 + 34.0,
++        RIGHT - LEFT,
++        BTN_H,
++        hint,
++        true,
++        None,
++    ));
++    for (i, (name, on)) in v.novel_books.iter().enumerate() {
++        let text = if name.chars().count() > 20 {
++            format!("{}…", name.chars().take(19).collect::<String>())
++        } else {
++            name.clone()
++        };
++        switch(
++            out,
++            y0 + 66.0 + i as f32 * 32.0,
++            text,
++            *on,
++            Some(A::ToggleNovelBook(i as u8)),
++        );
++    }
++    out.push(item(
++        Kind::Animated,
++        LEFT,
++        y0 + 340.0,
++        200.0,
++        BTN_H,
++        "打开小说模式文件夹",
++        false,
++        Some(A::OpenNovelDir),
++    ));
 +}
 +
 +/// 标题栏的「×」与「-」。收起后窗口里只有这两个。
@@ -14218,10 +15932,10 @@ index 0000000..e270161
 +mod tests;
 diff --git a/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs b/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs
 new file mode 100644
-index 0000000..384dfa4
+index 0000000..0d60de5
 --- /dev/null
 +++ b/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,197 @@
 +use super::*;
 +
 +fn view(tab: T) -> SheetPanelView {
@@ -14243,7 +15957,7 @@ index 0000000..384dfa4
 +
 +#[test]
 +fn every_control_is_inside_the_window_and_none_overlap() {
-+    for tab in [T::Sort, T::Table, T::Other] {
++    for tab in [T::Sort, T::Table, T::Names, T::Other] {
 +        let items = layout(&view(tab));
 +        for (n, a) in items.iter().enumerate() {
 +            assert!(a.x >= 0.0 && a.x + a.w <= WIN_W, "{}", a.text);
@@ -14398,6 +16112,26 @@ index 0000000..384dfa4
 +    assert_eq!(click(&view(T::Sort), "×"), Some(Hit::Action(A::Close)));
 +    assert_eq!(hit_slot(Hit::Fold), Some(FOLD_SLOT));
 +    assert_eq!(hit_slot(Hit::Action(A::Close)), Some(CLOSE_SLOT));
++}
++
++#[test]
++fn name_page_lists_books_and_fits_eight() {
++    let mut v = view(T::Names);
++    v.novel_books = (0..8)
++        .map(|i| (format!("很长很长很长很长很长很长很长很长的书名{i}"), i == 0))
++        .collect();
++    let items = layout(&v);
++    for (i, a) in items.iter().enumerate() {
++        assert!(a.x + a.w <= WIN_W && a.y + a.h <= WIN_H, "{a:?}");
++        for b in &items[i + 1..] {
++            let apart =
++                a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
++            assert!(apart, "{a:?} {b:?}");
++        }
++    }
++    let switches = items.iter().filter(|i| i.kind == Kind::Switch).count();
++    assert_eq!(switches, 9);
++    assert!(items.iter().any(|i| i.action == Some(A::OpenNovelDir)));
 +}
 diff --git a/wind_input/crates/wind-ui/src/toolbar.rs b/wind_input/crates/wind-ui/src/toolbar.rs
 index 281b9eb..9e1cc1a 100644

@@ -52,6 +52,8 @@ if ($Step -eq 'test') {
     # 「码表工具」面板：版面命中 / 协调器状态
     Run 'cargo test -p wind-ui --lib sheet_panel'
     Run 'cargo test -p wind-coordinator --lib sheet_panel'
+    # v48: 小说人名模式
+    Run 'cargo test -p wind-coordinator --lib novel'
     exit 0
 }
 
