@@ -14,6 +14,47 @@ index 5fb38a6..8c9b298 100644
  // 中文模式下产物就是原样半角 ASCII、DLL 该直接透传的标点集合（与上一个键方向相反）。
  // 吃下再原样吐回时，CUAS 桥接的宿主会把字符码当虚拟键码解释（如 `#`→VK_END），见
  // docs/architecture/smart-symbol-compat-notes.md「产物不变的标点要透传」。
+diff --git a/wind_tsf/include/DisplayAttributeInfo.h b/wind_tsf/include/DisplayAttributeInfo.h
+index 0456a15..acadd7c 100644
+--- a/wind_tsf/include/DisplayAttributeInfo.h
++++ b/wind_tsf/include/DisplayAttributeInfo.h
+@@ -7,7 +7,7 @@ class CDisplayAttributeInfoInput : public ITfDisplayAttributeInfo
+ {
+ public:
+     CDisplayAttributeInfoInput();
+-    ~CDisplayAttributeInfoInput();
++    virtual ~CDisplayAttributeInfoInput(); // 有派生类（Placeholder）
+ 
+     // IUnknown
+     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj);
+@@ -26,6 +26,15 @@ private:
+     TF_DISPLAYATTRIBUTE _displayAttribute;
+ };
+ 
++// 占位字符专用显示属性：显式声明无下划线。不设属性时部分软件（WPS 表格、微信）会给占位套自己的
++// 默认下划线，零宽占位下表现为光标脚下的小点。其余行为沿用 Input。
++class CDisplayAttributeInfoPlaceholder : public CDisplayAttributeInfoInput
++{
++public:
++    STDMETHODIMP GetGUID(GUID* pguid) override;
++    STDMETHODIMP GetAttributeInfo(TF_DISPLAYATTRIBUTE* pda) override;
++};
++
+ // Display Attribute Provider - enumerates available display attributes
+ class CDisplayAttributeProvider : public ITfDisplayAttributeProvider
+ {
+diff --git a/wind_tsf/include/Globals.h b/wind_tsf/include/Globals.h
+index 5282da2..15aafb4 100644
+--- a/wind_tsf/include/Globals.h
++++ b/wind_tsf/include/Globals.h
+@@ -161,6 +161,7 @@ extern const GUID c_guidLangBarItemButton;
+ 
+ // {99C2EE33-5C57-45A2-9C63-FB54B34FD90A}
+ extern const GUID c_guidDisplayAttributeInput;
++extern const GUID c_guidDisplayAttributePlaceholder; // 占位字符：无下划线
+ 
+ // {99C2EE34-5C57-45A2-9C63-FB54B34FD90A}
+ extern const GUID c_guidDisplayAttributeConverted;
 diff --git a/wind_tsf/include/IPCClient.h b/wind_tsf/include/IPCClient.h
 index 799ff0c..c52cbbf 100644
 --- a/wind_tsf/include/IPCClient.h
@@ -159,7 +200,7 @@ index 0000000..f2a8e0f
 +
 +} // namespace wind::keyupmirror
 diff --git a/wind_tsf/include/TextService.h b/wind_tsf/include/TextService.h
-index 1633c36..a3794f9 100644
+index 1633c36..3804d69 100644
 --- a/wind_tsf/include/TextService.h
 +++ b/wind_tsf/include/TextService.h
 @@ -306,6 +306,9 @@ public:
@@ -172,6 +213,121 @@ index 1633c36..a3794f9 100644
      // 诊断快照采集开关（core 经 CONFIG_KEY_DIAG_SNAPSHOT 推；默认关）。
      void SetDiagSnapshotEnabled(BOOL bEnabled) { _diagSnapshotEnabled = bEnabled; }
      // 窗口标题采集开关（core 经 CONFIG_KEY_COMPAT_TITLE_MATCH 推「本进程可能命中标题规则」；默认关）。
+@@ -716,6 +719,7 @@ private:
+ 
+     // Display Attribute
+     TfGuidAtom _gaDisplayAttributeInput;
++    TfGuidAtom _gaDisplayAttributePlaceholder;
+ 
+     // ITfTextLayoutSink registration
+     DWORD _dwLayoutSinkCookie;
+@@ -866,4 +870,5 @@ public:
+ 
+     // Get display attribute GUID atom for composition
+     TfGuidAtom GetDisplayAttributeInputAtom() { return _gaDisplayAttributeInput; }
++    TfGuidAtom GetDisplayAttributePlaceholderAtom() { return _gaDisplayAttributePlaceholder; }
+ };
+diff --git a/wind_tsf/src/DisplayAttributeInfo.cpp b/wind_tsf/src/DisplayAttributeInfo.cpp
+index c56be97..a1e2d5c 100644
+--- a/wind_tsf/src/DisplayAttributeInfo.cpp
++++ b/wind_tsf/src/DisplayAttributeInfo.cpp
+@@ -115,6 +115,27 @@ STDAPI CDisplayAttributeInfoInput::Reset()
+     return S_OK;
+ }
+ 
++// ============================================================================
++// CDisplayAttributeInfoPlaceholder
++// ============================================================================
++
++STDAPI CDisplayAttributeInfoPlaceholder::GetGUID(GUID* pguid)
++{
++    if (pguid == nullptr)
++        return E_INVALIDARG;
++
++    *pguid = c_guidDisplayAttributePlaceholder;
++    return S_OK;
++}
++
++STDAPI CDisplayAttributeInfoPlaceholder::GetAttributeInfo(TF_DISPLAYATTRIBUTE* pda)
++{
++    HRESULT hr = CDisplayAttributeInfoInput::GetAttributeInfo(pda);
++    if (SUCCEEDED(hr))
++        pda->lsStyle = TF_LS_NONE;
++    return hr;
++}
++
+ // ============================================================================
+ // CDisplayAttributeProvider
+ // ============================================================================
+@@ -181,6 +202,11 @@ STDAPI CDisplayAttributeProvider::GetDisplayAttributeInfo(REFGUID guid, ITfDispl
+         *ppInfo = new CDisplayAttributeInfoInput();
+         return (*ppInfo != nullptr) ? S_OK : E_OUTOFMEMORY;
+     }
++    if (IsEqualGUID(guid, c_guidDisplayAttributePlaceholder))
++    {
++        *ppInfo = new CDisplayAttributeInfoPlaceholder();
++        return (*ppInfo != nullptr) ? S_OK : E_OUTOFMEMORY;
++    }
+ 
+     return E_INVALIDARG;
+ }
+@@ -252,10 +278,13 @@ STDAPI CEnumDisplayAttributeInfo::Next(ULONG ulCount, ITfDisplayAttributeInfo**
+ 
+     ULONG fetched = 0;
+ 
+-    // We only have one display attribute (input)
+-    while (fetched < ulCount && _index < 1)
++    // 两个显示属性：0 = input，1 = placeholder
++    while (fetched < ulCount && _index < 2)
+     {
+-        rgInfo[fetched] = new CDisplayAttributeInfoInput();
++        if (_index == 0)
++            rgInfo[fetched] = new CDisplayAttributeInfoInput();
++        else
++            rgInfo[fetched] = new CDisplayAttributeInfoPlaceholder();
+         if (rgInfo[fetched] == nullptr)
+         {
+             // Clean up already allocated
+@@ -284,10 +313,10 @@ STDAPI CEnumDisplayAttributeInfo::Reset()
+ 
+ STDAPI CEnumDisplayAttributeInfo::Skip(ULONG ulCount)
+ {
+-    // We only have 1 item
+-    if (_index + ulCount > 1)
++    // We have 2 items
++    if (_index + ulCount > 2)
+     {
+-        _index = 1;
++        _index = 2;
+         return S_FALSE;
+     }
+     _index += ulCount;
+diff --git a/wind_tsf/src/Globals.cpp b/wind_tsf/src/Globals.cpp
+index ffb48b1..6266928 100644
+--- a/wind_tsf/src/Globals.cpp
++++ b/wind_tsf/src/Globals.cpp
+@@ -39,6 +39,10 @@ const GUID c_guidDisplayAttributeInput =
+ // {99C2DEB4-5C57-45A2-9C63-FB54B34FD90A}
+ const GUID c_guidDisplayAttributeConverted =
+     { 0x99c2deb4, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
++
++// {99C2DEB5-5C57-45A2-9C63-FB54B34FD90A} 占位字符专用：无下划线
++const GUID c_guidDisplayAttributePlaceholder =
++    { 0x99c2deb5, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+ #else
+ // Release GUIDs (EE3x series)
+ // {99C2EE30-5C57-45A2-9C63-FB54B34FD90A}
+@@ -60,6 +64,10 @@ const GUID c_guidDisplayAttributeInput =
+ // {99C2EE34-5C57-45A2-9C63-FB54B34FD90A}
+ const GUID c_guidDisplayAttributeConverted =
+     { 0x99c2ee34, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
++
++// {99C2EE35-5C57-45A2-9C63-FB54B34FD90A} 占位字符专用：无下划线
++const GUID c_guidDisplayAttributePlaceholder =
++    { 0x99c2ee35, 0x5c57, 0x45a2, { 0x9c, 0x63, 0xfb, 0x54, 0xb3, 0x4f, 0xd9, 0x0a } };
+ #endif
+ 
+ LONG DllAddRef()
 diff --git a/wind_tsf/src/IPCClient.cpp b/wind_tsf/src/IPCClient.cpp
 index 4a34de8..e27635e 100644
 --- a/wind_tsf/src/IPCClient.cpp
@@ -281,10 +437,57 @@ index f97cec3..d75faf8 100644
      {
          // 格式：enabled(u8)（对齐 Rust encode_ctrl_space_toggle_value）。
 diff --git a/wind_tsf/src/TextService.cpp b/wind_tsf/src/TextService.cpp
-index 0fa6012..383e5a1 100644
+index 0fa6012..6793a48 100644
 --- a/wind_tsf/src/TextService.cpp
 +++ b/wind_tsf/src/TextService.cpp
-@@ -4968,6 +4968,129 @@ BOOL CTextService::RefreshTextInputContext()
+@@ -852,10 +852,12 @@ public:
+             _pTextService->_lastCompositionWriteTick = GetTickCount64();
+ 
+             // 4. Apply display attribute to show underline
+-            // 占位不加下划线；服务端自己发来的占位（非嵌入模式的编码替身、联想态等）同样不加：有宽度的盲文空白
++            // 占位显式标记无下划线（不设属性时部分软件会套默认下划线）；服务端自己发来的占位（非嵌入模式的编码替身、联想态等）同样不加：有宽度的盲文空白
+             // （U+2800）加上下划线后在钉钉表格里会显示成一小段「_」。
+             if (!isPlaceholder && !wind::placeholder::IsPlaceholderText(_text))
+                 _SetDisplayAttribute(ec, pRange);
++            else
++                _SetPlaceholderAttribute(ec, pRange);
+ 
+             // 5. Position cursor within composition
+             ITfRange* pRangeForSel = nullptr;
+@@ -990,6 +992,24 @@ private:
+         pContextView->Release();
+     }
+ 
++    // 占位字符：整段打「无下划线」属性，覆盖上一帧编码留下的下划线。
++    void _SetPlaceholderAttribute(TfEditCookie ec, ITfRange* pRange)
++    {
++        TfGuidAtom atom = _pTextService->GetDisplayAttributePlaceholderAtom();
++        ITfProperty* pProp = nullptr;
++        if (atom == TF_INVALID_GUIDATOM || FAILED(_pContext->GetProperty(GUID_PROP_ATTRIBUTE, &pProp)))
++            return;
++
++        VARIANT var;
++        var.vt = VT_I4;
++        var.lVal = atom;
++        pProp->Clear(ec, pRange);
++        HRESULT hr = pProp->SetValue(ec, pRange, &var);
++        if (FAILED(hr))
++            WIND_LOG_DEBUG_FMT(L"Set placeholder attribute failed hr=0x%08X\n", hr);
++        pProp->Release();
++    }
++
+     void _SetDisplayAttribute(TfEditCookie ec, ITfRange* pRange)
+     {
+         // Get the display attribute atom from TextService
+@@ -1135,6 +1155,7 @@ CTextService::CTextService()
+     , _lastKnownCaretY(0)
+     , _lastKnownCaretHeight(DEFAULT_CARET_HEIGHT)
+     , _gaDisplayAttributeInput(TF_INVALID_GUIDATOM)
++    , _gaDisplayAttributePlaceholder(TF_INVALID_GUIDATOM)
+     , _dwLayoutSinkCookie(TF_INVALID_COOKIE)
+     , _pLayoutSinkContext(nullptr)
+     , _dwTextEditSinkCookie(TF_INVALID_COOKIE)
+@@ -4968,6 +4989,129 @@ BOOL CTextService::RefreshTextInputContext()
      return _hasTextInputContext;
  }
  
@@ -414,6 +617,40 @@ index 0fa6012..383e5a1 100644
  // 读取焦点文档的 TSF InputScope 集合，编码为 bitmask（bit N = 枚举值 N 存在）。
  // 失败/无 InputScope 时返回 0（视为 IS_DEFAULT/未知）。详见 CQueryInputScopeEditSession。
  UINT64 CTextService::_QueryInputScopeMask(ITfDocumentMgr* pDocMgr)
+@@ -7784,6 +7928,11 @@ STDAPI CTextService::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttributeIn
+         *ppInfo = new CDisplayAttributeInfoInput();
+         return (*ppInfo != nullptr) ? S_OK : E_OUTOFMEMORY;
+     }
++    if (IsEqualGUID(guid, c_guidDisplayAttributePlaceholder))
++    {
++        *ppInfo = new CDisplayAttributeInfoPlaceholder();
++        return (*ppInfo != nullptr) ? S_OK : E_OUTOFMEMORY;
++    }
+ 
+     return E_INVALIDARG;
+ }
+@@ -7815,6 +7964,13 @@ BOOL CTextService::_InitDisplayAttribute()
+ 
+     WIND_LOG_DEBUG_FMT(L"Display attribute registered, atom=%lu\n", (unsigned long)_gaDisplayAttributeInput);
+ 
++    // 占位属性注册失败不影响其它功能：_SetPlaceholderAttribute 遇无效 atom 直接跳过
++    if (FAILED(pCategoryMgr->RegisterGUID(c_guidDisplayAttributePlaceholder, &_gaDisplayAttributePlaceholder)))
++    {
++        WIND_LOG_WARN(L"Failed to register placeholder display attribute GUID\n");
++        _gaDisplayAttributePlaceholder = TF_INVALID_GUIDATOM;
++    }
++
+     pCategoryMgr->Release();
+     return TRUE;
+ }
+@@ -7823,6 +7979,7 @@ void CTextService::_UninitDisplayAttribute()
+ {
+     // Reset the GUID atom
+     _gaDisplayAttributeInput = TF_INVALID_GUIDATOM;
++    _gaDisplayAttributePlaceholder = TF_INVALID_GUIDATOM;
+ }
+ 
+ // ─── HoldComposition ─────────────────────────────────────────────────────────
 diff --git a/wind_tsf/tests/key_up_mirror_test.cpp b/wind_tsf/tests/key_up_mirror_test.cpp
 new file mode 100644
 index 0000000..3d54adf

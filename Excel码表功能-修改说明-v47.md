@@ -1,9 +1,26 @@
-# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v46
+# 清风输入法（WindInput）· Excel 码表读取功能 —— 修改说明 v47
 
 > **给 AI 的阅读提示**：本文档用于在清风输入法的**新版本源码**上重新实现同一功能。
 > 请先通读「1 需求」「3 设计」「6 移植步骤」，再动手。完整代码在同目录的
 > `patches/excel-codetable.patch`（v26 起另有 `patches/tsf-keyup-mirror.patch`，两个都要套）（标准 `git diff` 格式），能直接套用时优先套用；
 > 套不上时按第 6 节的步骤手工移植，**设计约束（第 3 节）不得改变**。
+
+---
+
+## v47 变更（2026-12-28：占位字符标记无下划线）
+
+### 需求
+v46 后 WPS 表格、微信里编码未上屏时，光标脚下仍有一个小黑点。
+
+### 做法
+- 推断原因（按代码与截图）：DLL 对占位字符不设任何显示属性，软件套自己的默认下划线，零宽占位下只剩一个点。
+- 改 DLL（并入 `tsf-keyup-mirror.patch`）：新增显示属性 `c_guidDisplayAttributePlaceholder`（`TF_LS_NONE`），写占位时 `_SetPlaceholderAttribute` 打在占位上；嵌入编码的下划线不变。涉及 `Globals.h/.cpp`、`DisplayAttributeInfo.h/.cpp`、`TextService.h/.cpp`。
+- 显示属性提供者类别按 CLSID 登记，新 GUID 不需要重新注册，换 DLL 即可。
+- 要同时换 `wind_input.exe` 与 `wind_tsf.dll`，并重启微信、WPS 等软件（或注销重登）。去下划线脚本不变（v46）。
+
+### 验证
+- 两个补丁在干净 v0.136.0 上能套用；DLL 本地无法编译，以云端构建为准。
+- **未实机**：小点是否消失（软件是否理会该属性）、嵌入编码下划线是否照旧。
 
 ---
 
