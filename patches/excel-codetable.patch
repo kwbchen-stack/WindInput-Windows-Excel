@@ -656,7 +656,7 @@ index b93d3fe..e457495 100644
          // 与预热一样只在桌面构造器里起——移动端走 headless 构造，不受影响（设计 §9 D3）。
          coordinator.spawn_idle_sweeper();
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator.rs b/wind_input/crates/wind-coordinator/src/coordinator.rs
-index 42a03d6..07f4026 100644
+index 42a03d6..78c0120 100644
 --- a/wind_input/crates/wind-coordinator/src/coordinator.rs
 +++ b/wind_input/crates/wind-coordinator/src/coordinator.rs
 @@ -16,15 +16,28 @@ use crate::pipeline::{ModeKind, Rewind};
@@ -842,16 +842,17 @@ index 42a03d6..07f4026 100644
                      },
                      tooltip,
                      comment,
-@@ -7621,6 +7680,8 @@ impl Coordinator {
+@@ -7621,6 +7680,9 @@ impl Coordinator {
                  doc_fingerprint,
              } => self.show_tooltip_menu(x, y, candidate, hit, doc_fingerprint),
              UiEvent::RequestInputDiagMenu { x, y } => self.show_input_diag_menu(x, y),
 +            UiEvent::WordFreqAction(a) => self.on_word_freq_action(a),
 +            UiEvent::SheetPanelAction(a) => self.on_sheet_panel_action(a),
++            UiEvent::SheetNameBox(rect) => self.on_sheet_name_box(rect),
              UiEvent::SystemThemeChanged => self.on_system_theme_changed(),
              UiEvent::CandidateFlipped(v) => self
                  .candidate_flipped
-@@ -8706,6 +8767,11 @@ impl Coordinator {
+@@ -8706,6 +8768,11 @@ impl Coordinator {
                  self.trigger_screenshot();
                  true
              }
@@ -863,7 +864,7 @@ index 42a03d6..07f4026 100644
              // macOS 桌面专属：Windows 上该动作由 ctfmon 原生处理，本进程收不到、也不该处理；
              // headless（无 desktop-ui）落 `_` 臂 debug 忽略。
              #[cfg(all(feature = "desktop-ui", target_os = "macos"))]
-@@ -8765,6 +8831,17 @@ impl Coordinator {
+@@ -8765,6 +8832,17 @@ impl Coordinator {
                  action: name.clone(),
              });
          }
@@ -881,7 +882,7 @@ index 42a03d6..07f4026 100644
          // macOS：activate_ime 也走本进程的 Carbon 全局热键。它不读 keys.global_hotkeys（那个列表是
          // 「哪些动作要额外提升为全局」），其语义本来只有全局一种；Windows 上由 ctfmon 从注册表接管，
          // macOS 无对应机制，故配了就注册，与 sync_direct_switch_hotkey 的 Windows 分支一致。
-@@ -9483,12 +9560,30 @@ impl Coordinator {
+@@ -9483,12 +9561,30 @@ impl Coordinator {
          self.convert_commit_newline(text)
      }
  
@@ -912,7 +913,7 @@ index 42a03d6..07f4026 100644
      ) -> String {
          let cased = |code: String| if upper { code.to_uppercase() } else { code };
          // 快捷加词预览还开着：切中英等于放弃它。不退的话 `hotkey_session` 恒为真，DLL 会把 Ctrl 组合键
-@@ -9616,7 +9711,8 @@ impl Coordinator {
+@@ -9616,7 +9712,8 @@ impl Coordinator {
              return text;
          }
          let has_pending = !state.input_buffer.is_empty() || !state.committed_text.is_empty();
@@ -922,7 +923,7 @@ index 42a03d6..07f4026 100644
          let text = if commit {
              // 切到英文且配置上屏：把「已转换前缀 + 剩余原码」一并上屏。
              let prefix = self.take_committed(state);
-@@ -9688,6 +9784,8 @@ impl Coordinator {
+@@ -9688,6 +9785,8 @@ impl Coordinator {
          {
              log.push((source, text.to_string()));
          }
@@ -931,7 +932,7 @@ index 42a03d6..07f4026 100644
          let collector = match self.stat_collector.as_ref() {
              Some(c) => c,
              None => return,
-@@ -10618,6 +10716,33 @@ mod exit_flush_tests {
+@@ -10618,6 +10717,33 @@ mod exit_flush_tests {
  #[path = "coordinator_syllable_separator_app_tests.rs"]
  mod syllable_separator_app_tests;
  
@@ -1160,18 +1161,20 @@ index d5a0ff3..0590055 100644
      /// # 为什么只在 `display` 为空时看开关
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
 new file mode 100644
-index 0000000..ea44f51
+index 0000000..6f254a9
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
-@@ -0,0 +1,1029 @@
+@@ -0,0 +1,1114 @@
 +//! 自改版：小说人名模式。
 +//!
-+//! 主码表旁的「小说模式」文件夹里，一本书一个子文件夹：
++//! 主码表旁的「小说模式」文件夹里，一本书一个文本文件：
 +//! ```text
 +//! 小说模式\
-+//! ├─ A小说\  人名.txt（一行一个名字）、调序-<电脑名>.tsv
-+//! └─ 设置-<电脑名>.toml（模式开关、勾选了哪几本）
++//! ├─ A小说.txt（一行一个名字）
++//! ├─ 设置-<电脑名>.toml（模式开关、勾选了哪几本）
++//! └─ 调序数据\A小说\调序-<电脑名>.tsv
 +//! ```
++//! 旧版的「书名\人名.txt」读取时自动转成「书名.txt」。
 +//! 人名**永远不写进码表和 Excel**：只在内存里，打满它的编码时叠加到候选列表。
 +//! 模式关着、或一本都没勾时，不出现、不参与调序。
 +//!
@@ -1184,7 +1187,9 @@ index 0000000..ea44f51
 +use std::path::{Path, PathBuf};
 +
 +pub(crate) const DIR: &str = "小说模式";
-+pub(crate) const NAMES_FILE: &str = "人名.txt";
++/// 旧版文件夹里的名单。
++const OLD_NAMES_FILE: &str = "人名.txt";
++const ORDER_DIR: &str = "调序数据";
 +const ORDER_PREFIX: &str = "调序-";
 +const ORDER_SUFFIX: &str = ".tsv";
 +const SETTINGS_PREFIX: &str = "设置-";
@@ -1357,7 +1362,33 @@ index 0000000..ea44f51
 +    Ok(name.to_string())
 +}
 +
-+/// 新建一本书。返回 (文件夹名, 是否本来就有)；不区分大小写（Windows 文件系统如此）。
++pub(crate) fn book_file(root: &Path, book: &str) -> PathBuf {
++    root.join(format!("{book}.txt"))
++}
++
++fn order_dir(root: &Path, book: &str) -> PathBuf {
++    root.join(ORDER_DIR).join(book)
++}
++
++/// 读名单。有内容却解不出来（如记事本存成 ANSI）时报错，免得改写时把它清空。
++fn read_names(path: &Path) -> std::io::Result<String> {
++    let size = match std::fs::metadata(path) {
++        Ok(m) => m.len(),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
++        Err(e) => return Err(e),
++    };
++    let text = read_text(path);
++    // 只有 BOM 的空文件算正常。
++    if text.is_empty() && size > 3 {
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::InvalidData,
++            "文件不是 UTF-8 编码",
++        ));
++    }
++    Ok(text)
++}
++
++/// 新建一本书。返回 (书名, 是否本来就有)；不区分大小写（Windows 文件系统如此）。
 +pub(crate) fn create_book(root: &Path, name: &str) -> std::io::Result<(String, bool)> {
 +    let lower = name.to_lowercase();
 +    if let Some(old) = list_books(root)
@@ -1366,20 +1397,71 @@ index 0000000..ea44f51
 +    {
 +        return Ok((old, true));
 +    }
-+    std::fs::create_dir_all(root.join(name))?;
-+    let file = root.join(name).join(NAMES_FILE);
-+    if !file.exists() {
-+        std::fs::write(file, "")?;
-+    }
++    std::fs::create_dir_all(root)?;
++    std::fs::write(book_file(root, name), "")?;
 +    Ok((name.to_string(), false))
 +}
 +
-+/// 加词时「加到哪里」列的书。
++/// 旧版「书名\人名.txt」转成「书名.txt」（已有则合并去重），调序文件挪到 调序数据。
++/// 读不出或写不进时原样保留；只删空了的文件夹。
++pub(crate) fn migrate_folders(root: &Path) {
++    let Ok(rd) = std::fs::read_dir(root) else {
++        return;
++    };
++    for e in rd.flatten() {
++        let dir = e.path();
++        let Ok(book) = e.file_name().into_string() else {
++            continue;
++        };
++        let old = dir.join(OLD_NAMES_FILE);
++        if book == ORDER_DIR || book.starts_with('.') || !old.is_file() {
++            continue;
++        }
++        if let Err(err) = migrate_one(root, &book, &dir, &old) {
++            warn!("novel: 旧版小说文件夹没能转换: {err}");
++        }
++    }
++}
++
++fn migrate_one(root: &Path, book: &str, dir: &Path, old: &Path) -> std::io::Result<()> {
++    let new = book_file(root, book);
++    let mut lines: Vec<String> = read_names(&new)?.lines().map(str::to_string).collect();
++    let mut seen: HashSet<String> = lines.iter().filter_map(|l| clean_name(l).ok()).collect();
++    for line in read_names(old)?.lines() {
++        if !line.trim().is_empty() && clean_name(line).map_or(true, |n| seen.insert(n)) {
++            lines.push(line.to_string());
++        }
++    }
++    lines.retain(|l| !l.trim().is_empty());
++    let mut text = lines.join("\r\n");
++    if !text.is_empty() {
++        text.push_str("\r\n");
++    }
++    write_atomic(&new, &text)?;
++    std::fs::remove_file(old)?;
++    for f in std::fs::read_dir(dir)?.flatten() {
++        let name = f.file_name();
++        if !name.to_string_lossy().starts_with(ORDER_PREFIX) {
++            continue;
++        }
++        let to = order_dir(root, book);
++        std::fs::create_dir_all(&to)?;
++        let to = to.join(&name);
++        if !to.exists() {
++            std::fs::rename(f.path(), to)?;
++        }
++    }
++    // 里面还有别的文件时删不掉，正好留着。
++    let _ = std::fs::remove_dir(dir);
++    Ok(())
++}
++
++/// 加词弹窗列的书。
 +#[derive(Debug, Clone, PartialEq, Eq)]
 +pub(crate) struct Chooser {
 +    /// 勾了书就列勾选的，没勾就列全部。
 +    pub books: Vec<String>,
-+    /// 默认项下标；等于 `books.len()` = 「新建小说」。
++    /// 默认项下标；等于 `books.len()` = 「通用词」（一本书都没有时）。
 +    pub default: usize,
 +}
 +
@@ -1398,24 +1480,28 @@ index 0000000..ea44f51
 +    }
 +}
 +
-+/// 全部书（子文件夹名），最近改过 人名.txt 的在前；没有 人名.txt 的顺手建一个空的。
++/// 全部书（TXT 文件名），最近改过的在前；同步盘的冲突副本不算。
 +pub(crate) fn list_books(root: &Path) -> Vec<String> {
 +    let Ok(rd) = std::fs::read_dir(root) else {
 +        return Vec::new();
 +    };
 +    let mut books: Vec<(std::time::SystemTime, String)> = rd
 +        .flatten()
-+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
++        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
 +        .filter_map(|e| {
-+            let name = e.file_name().into_string().ok()?;
-+            if name.starts_with('.') {
++            let path = e.path();
++            if !path
++                .extension()
++                .is_some_and(|x| x.eq_ignore_ascii_case("txt"))
++            {
 +                return None;
 +            }
-+            let file = e.path().join(NAMES_FILE);
-+            if !file.exists() {
-+                let _ = std::fs::write(&file, "");
++            let name = path.file_stem()?.to_str()?.to_string();
++            let conflict = name.contains("冲突") || name.to_ascii_lowercase().contains("conflict");
++            if name.starts_with('.') || conflict {
++                return None;
 +            }
-+            let t = file
++            let t = e
 +                .metadata()
 +                .and_then(|m| m.modified())
 +                .unwrap_or(std::time::UNIX_EPOCH);
@@ -1445,7 +1531,7 @@ index 0000000..ea44f51
 +            ..Default::default()
 +        };
 +        let own = format!("{ORDER_PREFIX}{pc}{ORDER_SUFFIX}");
-+        let Ok(rd) = std::fs::read_dir(root.join(name)) else {
++        let Ok(rd) = std::fs::read_dir(order_dir(root, name)) else {
 +            return b;
 +        };
 +        for e in rd.flatten() {
@@ -1497,10 +1583,11 @@ index 0000000..ea44f51
 +            )
 +            .collect();
 +        lines.sort();
-+        let path = root
-+            .join(&self.name)
-+            .join(format!("{ORDER_PREFIX}{pc}{ORDER_SUFFIX}"));
-+        if let Err(e) = write_atomic(&path, &(lines.join("\r\n") + "\r\n")) {
++        let dir = order_dir(root, &self.name);
++        let path = dir.join(format!("{ORDER_PREFIX}{pc}{ORDER_SUFFIX}"));
++        let saved = std::fs::create_dir_all(&dir)
++            .and_then(|_| write_atomic(&path, &(lines.join("\r\n") + "\r\n")));
++        if let Err(e) = saved {
 +            warn!("novel: 保存人名调序失败: {e}");
 +        }
 +    }
@@ -1534,6 +1621,7 @@ index 0000000..ea44f51
 +
 +impl Data {
 +    pub(crate) fn load(root: &Path, pc: &str, schema: &str, coder: &dyn Coder) -> Self {
++        migrate_folders(root);
 +        let books = list_books(root);
 +        let mut settings = Settings::load(root, pc);
 +        settings.selected.retain(|s| books.contains(s));
@@ -1551,7 +1639,7 @@ index 0000000..ea44f51
 +        for book in d.settings.selected.clone() {
 +            let mut names = Vec::new();
 +            let mut seen = HashSet::new();
-+            for line in read_text(&root.join(&book).join(NAMES_FILE)).lines() {
++            for line in read_text(&book_file(root, &book)).lines() {
 +                if line.trim().is_empty() {
 +                    continue;
 +                }
@@ -1688,8 +1776,8 @@ index 0000000..ea44f51
 +        let Some(book) = book_of(cand) else {
 +            return Ok(());
 +        };
-+        let path = self.root.join(book).join(NAMES_FILE);
-+        let kept: Vec<String> = read_text(&path)
++        let path = book_file(&self.root, book);
++        let kept: Vec<String> = read_names(&path)?
 +            .lines()
 +            .filter(|l| clean_name(l).map_or(true, |n| n != cand.text))
 +            .map(str::to_string)
@@ -1736,8 +1824,8 @@ index 0000000..ea44f51
 +
 +    /// 往某本书加名字，返回 `false` = 已经有了。
 +    pub(crate) fn add_name(root: &Path, book: &str, name: &str) -> std::io::Result<bool> {
-+        let path = root.join(book).join(NAMES_FILE);
-+        let mut text = read_text(&path);
++        let path = book_file(root, book);
++        let mut text = read_names(&path)?;
 +        if text.lines().any(|l| clean_name(l).is_ok_and(|n| n == name)) {
 +            return Ok(false);
 +        }
@@ -1763,9 +1851,7 @@ index 0000000..ea44f51
 +            let Ok(m) = e.metadata() else { continue };
 +            let path = e.path();
 +            if m.is_dir() {
-+                if dir == root {
-+                    dirs.push(path.clone());
-+                }
++                dirs.push(path.clone());
 +                out.push((path, 0, None));
 +            } else if path.extension().is_none_or(|x| x != "tmp") {
 +                out.push((path, m.len(), m.modified().ok()));
@@ -2193,12 +2279,993 @@ index 0000000..ea44f51
 +#[cfg(test)]
 +#[path = "novel_tests.rs"]
 +mod tests;
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel_name_box.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel_name_box.rs
+new file mode 100644
+index 0000000..e90cae7
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/novel_name_box.rs
+@@ -0,0 +1,46 @@
++//! 面板「新建小说」的书名框：[`win`] 负责窗口，这里接上建书。
++
++use std::sync::Weak;
++
++use wind_ui_types::ToastKind;
++
++use crate::coordinator::Coordinator;
++
++#[path = "novel_name_box_window.rs"]
++mod win;
++
++/// 面板的「新建」按钮：提交框里的内容。
++pub(super) fn submit() {
++    win::submit();
++}
++
++pub(super) fn place(coordinator: Weak<Coordinator>, rect: Option<[i32; 4]>) {
++    win::place(rect, move || {
++        Box::new(move |text: &str| {
++            let Some(c) = coordinator.upgrade() else {
++                return false;
++            };
++            if text.trim().is_empty() {
++                return false;
++            }
++            match c.novel_new_book(text, true) {
++                Ok((book, existed)) => {
++                    let mut msg = if existed {
++                        format!("《{book}》已经有了，已勾选")
++                    } else {
++                        format!("已新建《{book}》")
++                    };
++                    if c.novel_chooser().is_none() {
++                        msg.push_str("；打开「小说人名模式」后生效");
++                    }
++                    c.toast_sheet_word(&msg, ToastKind::Success);
++                    true
++                }
++                Err(why) => {
++                    c.toast_sheet_word(&why, ToastKind::Error);
++                    false
++                }
++            }
++        })
++    });
++}
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel_name_box_window.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel_name_box_window.rs
+new file mode 100644
+index 0000000..ccfc8bc
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/novel_name_box_window.rs
+@@ -0,0 +1,378 @@
++//! 「码表工具」面板里的书名框：面板是分层窗口装不了系统控件，所以另开一个无边框小窗
++//! 盖在面板画好的框上。窗口与编辑框在自己的线程里，位置由面板事件送来（不轮询）。
++//! 本文件只有 Win32，不依赖协调器。
++
++use std::ffi::c_void;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
++
++type Hwnd = isize;
++type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
++
++#[repr(C)]
++struct WndClassW {
++    style: u32,
++    wnd_proc: Option<WndProc>,
++    cls_extra: i32,
++    wnd_extra: i32,
++    instance: isize,
++    icon: isize,
++    cursor: isize,
++    background: isize,
++    menu_name: *const u16,
++    class_name: *const u16,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Msg {
++    hwnd: Hwnd,
++    message: u32,
++    wparam: usize,
++    lparam: isize,
++    time: u32,
++    x: i32,
++    y: i32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Rect {
++    left: i32,
++    top: i32,
++    right: i32,
++    bottom: i32,
++}
++
++#[repr(C)]
++struct PaintStruct {
++    hdc: isize,
++    erase: i32,
++    paint: Rect,
++    restore: i32,
++    inc_update: i32,
++    reserved: [u8; 32],
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++    fn RegisterClassW(class: *const WndClassW) -> u16;
++    fn CreateWindowExW(
++        ex_style: u32,
++        class: *const u16,
++        title: *const u16,
++        style: u32,
++        x: i32,
++        y: i32,
++        w: i32,
++        h: i32,
++        parent: Hwnd,
++        menu: isize,
++        instance: isize,
++        param: *const c_void,
++    ) -> Hwnd;
++    fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
++    fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
++    fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
++    fn TranslateMessage(msg: *const Msg) -> i32;
++    fn DispatchMessageW(msg: *const Msg) -> isize;
++    fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
++    fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
++    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
++    fn MoveWindow(hwnd: Hwnd, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
++    fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
++    fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
++    fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
++    fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
++    fn LoadCursorW(instance: isize, name: *const u16) -> isize;
++    fn GetFocus() -> Hwnd;
++    fn SetFocus(hwnd: Hwnd) -> Hwnd;
++    fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
++    fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> isize;
++    fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
++    fn FillRect(hdc: isize, rect: *const Rect, brush: isize) -> i32;
++}
++
++#[link(name = "gdi32")]
++unsafe extern "system" {
++    fn CreateFontW(
++        height: i32,
++        width: i32,
++        escapement: i32,
++        orientation: i32,
++        weight: i32,
++        italic: u32,
++        underline: u32,
++        strikeout: u32,
++        charset: u32,
++        out_precision: u32,
++        clip_precision: u32,
++        quality: u32,
++        pitch_and_family: u32,
++        face: *const u16,
++    ) -> isize;
++    fn CreateSolidBrush(color: u32) -> isize;
++    fn CreatePen(style: i32, width: i32, color: u32) -> isize;
++    fn SelectObject(hdc: isize, object: isize) -> isize;
++    fn DeleteObject(object: isize) -> i32;
++    fn RoundRect(hdc: isize, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> i32;
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetModuleHandleW(name: *const u16) -> isize;
++}
++
++const WM_PAINT: u32 = 0x000F;
++const WM_CLOSE: u32 = 0x0010;
++const WM_SETFONT: u32 = 0x0030;
++const WM_KEYDOWN: u32 = 0x0100;
++const WM_COMMAND: u32 = 0x0111;
++const WM_LBUTTONDOWN: u32 = 0x0201;
++const EM_SETLIMITTEXT: u32 = 0x00C5;
++/// 面板位置变了：按 [`PLACE`] 重新摆放。
++const WM_PLACE: u32 = 0x8000 + 2;
++/// 提交框里的内容。
++const WM_SUBMIT: u32 = 0x8000 + 3;
++
++const WS_POPUP: u32 = 0x8000_0000;
++const WS_CHILD: u32 = 0x4000_0000;
++const WS_VISIBLE: u32 = 0x1000_0000;
++const WS_EX_TOPMOST: u32 = 0x0000_0008;
++const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
++const ES_AUTOHSCROLL: u32 = 0x0080;
++
++/// 框的逻辑高度（与面板按钮同高），字号与内边距按实际像素高度折算。
++const LOGICAL_H: i32 = 28;
++
++static PLACE: Mutex<Option<[i32; 4]>> = Mutex::new(None);
++static HWND: AtomicIsize = AtomicIsize::new(0);
++static EDIT: AtomicIsize = AtomicIsize::new(0);
++static RUNNING: AtomicBool = AtomicBool::new(false);
++
++/// 收到一次提交；返回 `true` = 成功，清空框。
++type Submit = Box<dyn Fn(&str) -> bool + Send>;
++
++fn wide(s: &str) -> Vec<u16> {
++    s.encode_utf16().chain(Some(0)).collect()
++}
++
++fn place_now() -> Option<[i32; 4]> {
++    *PLACE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// 摆到 `rect`（屏幕像素 [x, y, 宽, 高]），`None` = 收起。立即返回。
++pub(super) fn place(rect: Option<[i32; 4]>, on_submit: impl FnOnce() -> Submit) {
++    *PLACE.lock().unwrap_or_else(|e| e.into_inner()) = rect;
++    if rect.is_some() && !RUNNING.swap(true, Ordering::AcqRel) {
++        let submit = on_submit();
++        let spawned = std::thread::Builder::new()
++            .name("novel-name-box".into())
++            .spawn(move || {
++                run(submit);
++                HWND.store(0, Ordering::Release);
++                RUNNING.store(false, Ordering::Release);
++            });
++        if spawned.is_err() {
++            RUNNING.store(false, Ordering::Release);
++        }
++        return;
++    }
++    post(WM_PLACE);
++}
++
++/// 提交框里的内容（面板的「新建」按钮）。
++pub(super) fn submit() {
++    post(WM_SUBMIT);
++}
++
++fn post(msg: u32) {
++    let hwnd = HWND.load(Ordering::Acquire);
++    if hwnd != 0 {
++        // SAFETY: 句柄失效时系统返回失败。
++        unsafe { PostMessageW(hwnd, msg, 0, 0) };
++    }
++}
++
++fn apply_place(hwnd: Hwnd) {
++    let edit = EDIT.load(Ordering::Acquire);
++    // SAFETY: 本线程自己的窗口与控件。
++    unsafe {
++        let Some([x, y, w, h]) = place_now() else {
++            ShowWindow(hwnd, 0); // SW_HIDE
++            SetWindowTextW(edit, wide("").as_ptr());
++            return;
++        };
++        let inset = h * 8 / LOGICAL_H;
++        let line = h * 19 / LOGICAL_H;
++        MoveWindow(edit, inset, (h - line) / 2, w - inset * 2, line, 1);
++        // 置顶并显示，不抢焦点：SWP_NOACTIVATE | SWP_SHOWWINDOW。
++        SetWindowPos(hwnd, -1, x, y, w, h, 0x0010 | 0x0040);
++        InvalidateRect(hwnd, std::ptr::null(), 0);
++    }
++}
++
++fn run(on_submit: Submit) {
++    let class = wide("WindInputNameBox");
++    let empty = wide("");
++    // SAFETY: 字符串以 0 结尾且活到调用结束。
++    unsafe {
++        let instance = GetModuleHandleW(std::ptr::null());
++        let wc = WndClassW {
++            style: 0,
++            wnd_proc: Some(wnd_proc),
++            cls_extra: 0,
++            wnd_extra: 0,
++            instance,
++            icon: 0,
++            cursor: LoadCursorW(0, 32512 as *const u16), // IDC_ARROW
++            background: 0,
++            menu_name: std::ptr::null(),
++            class_name: class.as_ptr(),
++        };
++        RegisterClassW(&wc);
++        let hwnd = CreateWindowExW(
++            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
++            class.as_ptr(),
++            empty.as_ptr(),
++            WS_POPUP,
++            0,
++            0,
++            10,
++            10,
++            0,
++            0,
++            instance,
++            std::ptr::null(),
++        );
++        if hwnd == 0 {
++            tracing::warn!("novel: 建书名框失败");
++            return;
++        }
++        let kind = wide("EDIT");
++        let edit = CreateWindowExW(
++            0,
++            kind.as_ptr(),
++            empty.as_ptr(),
++            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
++            0,
++            0,
++            10,
++            10,
++            hwnd,
++            1,
++            instance,
++            std::ptr::null(),
++        );
++        let h = place_now().map_or(LOGICAL_H, |r| r[3]);
++        let face = wide("Microsoft YaHei UI");
++        let font = CreateFontW(
++            -(h * 14 / LOGICAL_H),
++            0,
++            0,
++            0,
++            400,
++            0,
++            0,
++            0,
++            1,
++            0,
++            0,
++            5,
++            0,
++            face.as_ptr(),
++        );
++        SendMessageW(edit, WM_SETFONT, font as usize, 1);
++        SendMessageW(edit, EM_SETLIMITTEXT, 40, 0);
++        EDIT.store(edit, Ordering::Release);
++        HWND.store(hwnd, Ordering::Release);
++        apply_place(hwnd);
++
++        let mut msg = Msg::default();
++        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
++            // 回车提交，Esc 只清空（不关面板）。
++            if msg.hwnd == edit && msg.message == WM_KEYDOWN {
++                match msg.wparam {
++                    0x0D => {
++                        submit_text(edit, &on_submit);
++                        continue;
++                    }
++                    0x1B => {
++                        SetWindowTextW(edit, empty.as_ptr());
++                        continue;
++                    }
++                    _ => {}
++                }
++            }
++            if msg.hwnd == hwnd && msg.message == WM_SUBMIT {
++                submit_text(edit, &on_submit);
++                continue;
++            }
++            TranslateMessage(&msg);
++            DispatchMessageW(&msg);
++        }
++        DeleteObject(font);
++    }
++}
++
++fn submit_text(edit: Hwnd, on_submit: &Submit) {
++    // SAFETY: 缓冲区按系统报告的长度加结尾 0 分配。
++    let text = unsafe {
++        let len = GetWindowTextLengthW(edit).max(0);
++        let mut buf = vec![0u16; len as usize + 1];
++        let n = GetWindowTextW(edit, buf.as_mut_ptr(), len + 1).max(0);
++        String::from_utf16_lossy(&buf[..n as usize])
++    };
++    if on_submit(&text) {
++        // SAFETY: 本线程自己的控件。
++        unsafe { SetWindowTextW(edit, wide("").as_ptr()) };
++    }
++}
++
++unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
++    match msg {
++        WM_PLACE => {
++            apply_place(hwnd);
++            0
++        }
++        // 编辑框得失焦点（EN_SETFOCUS / EN_KILLFOCUS）：换边框色。
++        WM_COMMAND if matches!(wparam >> 16, 0x0100 | 0x0200) => {
++            // SAFETY: 整窗重画。
++            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
++            0
++        }
++        // 点到框的留白处也进编辑状态。
++        WM_LBUTTONDOWN => {
++            // SAFETY: 本线程自己的控件。
++            unsafe { SetFocus(EDIT.load(Ordering::Acquire)) };
++            0
++        }
++        WM_PAINT => {
++            // SAFETY: BeginPaint / EndPaint 成对；画笔画刷选出后删除。
++            unsafe {
++                let mut ps: PaintStruct = std::mem::zeroed();
++                let hdc = BeginPaint(hwnd, &mut ps);
++                let mut r = Rect::default();
++                GetClientRect(hwnd, &mut r);
++                let white = CreateSolidBrush(0x00FF_FFFF);
++                FillRect(hdc, &r, white);
++                let focused = GetFocus() == EDIT.load(Ordering::Acquire);
++                let pen = CreatePen(0, 1, if focused { 0x00EA_6B2F } else { 0x00D3_CDC9 });
++                let old_brush = SelectObject(hdc, white);
++                let old_pen = SelectObject(hdc, pen);
++                let corner = r.bottom * 12 / LOGICAL_H;
++                RoundRect(hdc, 0, 0, r.right, r.bottom, corner, corner);
++                SelectObject(hdc, old_brush);
++                SelectObject(hdc, old_pen);
++                DeleteObject(pen);
++                DeleteObject(white);
++                EndPaint(hwnd, &ps);
++            }
++            0
++        }
++        // Alt+F4 不销毁，免得面板还开着却没了框。
++        WM_CLOSE => 0,
++        // SAFETY: 交给系统默认处理。
++        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
++    }
++}
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel_popup.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel_popup.rs
+new file mode 100644
+index 0000000..f1bf20e
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/novel_popup.rs
+@@ -0,0 +1,44 @@
++//! 加词时选去处：弹 [`win`] 小列表，选完加词。
++
++use std::sync::Weak;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use tracing::warn;
++
++use crate::coordinator::Coordinator;
++use crate::coordinator::novel::Chooser;
++
++#[path = "novel_popup_window.rs"]
++mod win;
++
++static CHOOSING: AtomicBool = AtomicBool::new(false);
++
++/// 立即返回；选完在后台加词。已开着就忽略这次。
++pub(super) fn choose(coordinator: Weak<Coordinator>, chooser: Chooser, words: Vec<String>) {
++    if CHOOSING.swap(true, Ordering::AcqRel) {
++        return;
++    }
++    let spawned = std::thread::Builder::new()
++        .name("name-chooser".into())
++        .spawn(move || {
++            let label = match words.as_slice() {
++                [one] => one.clone(),
++                [first, ..] => format!("{first} 等 {} 个", words.len()),
++                [] => String::new(),
++            };
++            let (picked, previous) = win::run(&label, &chooser.books, chooser.default);
++            // 点到别处取消时前台已经换了人，不抢回来。
++            if picked.is_some() {
++                win::restore_foreground(previous);
++            }
++            CHOOSING.store(false, Ordering::Release);
++            if let (Some(i), Some(c)) = (picked, coordinator.upgrade()) {
++                let book = chooser.books.get(i);
++                c.add_words_and_toast(book.map(String::as_str), &words);
++            }
++        });
++    if let Err(e) = spawned {
++        CHOOSING.store(false, Ordering::Release);
++        warn!("sheet-word: 起弹窗线程失败: {e}");
++    }
++}
+diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel_popup_window.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel_popup_window.rs
+new file mode 100644
+index 0000000..b6561e2
+--- /dev/null
++++ b/wind_input/crates/wind-coordinator/src/coordinator/novel_popup_window.rs
+@@ -0,0 +1,489 @@
++//! 加词弹窗：无标题栏的圆角小列表，书名为主，最后一行「通用词」。
++//!
++//! 自绘（不用系统按钮），点一下或上下键 + 回车选中；Esc 或点窗口外取消。
++//! 本文件只有 Win32 与绘制，不依赖协调器。
++
++use std::ffi::c_void;
++
++pub(super) type Hwnd = isize;
++type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
++
++#[repr(C)]
++struct WndClassW {
++    style: u32,
++    wnd_proc: Option<WndProc>,
++    cls_extra: i32,
++    wnd_extra: i32,
++    instance: isize,
++    icon: isize,
++    cursor: isize,
++    background: isize,
++    menu_name: *const u16,
++    class_name: *const u16,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Msg {
++    hwnd: Hwnd,
++    message: u32,
++    wparam: usize,
++    lparam: isize,
++    time: u32,
++    x: i32,
++    y: i32,
++}
++
++#[repr(C)]
++#[derive(Default, Clone, Copy)]
++struct Rect {
++    left: i32,
++    top: i32,
++    right: i32,
++    bottom: i32,
++}
++
++#[repr(C)]
++struct PaintStruct {
++    hdc: isize,
++    erase: i32,
++    paint: Rect,
++    restore: i32,
++    inc_update: i32,
++    reserved: [u8; 32],
++}
++
++#[link(name = "user32")]
++unsafe extern "system" {
++    fn RegisterClassW(class: *const WndClassW) -> u16;
++    fn CreateWindowExW(
++        ex_style: u32,
++        class: *const u16,
++        title: *const u16,
++        style: u32,
++        x: i32,
++        y: i32,
++        w: i32,
++        h: i32,
++        parent: Hwnd,
++        menu: isize,
++        instance: isize,
++        param: *const c_void,
++    ) -> Hwnd;
++    fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
++    fn DestroyWindow(hwnd: Hwnd) -> i32;
++    fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
++    fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
++    fn SetForegroundWindow(hwnd: Hwnd) -> i32;
++    fn GetForegroundWindow() -> Hwnd;
++    fn SetFocus(hwnd: Hwnd) -> Hwnd;
++    fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
++    fn TranslateMessage(msg: *const Msg) -> i32;
++    fn DispatchMessageW(msg: *const Msg) -> isize;
++    fn PostQuitMessage(code: i32);
++    fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
++    fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
++    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
++    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
++    fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, flags: u32) -> i32;
++    fn LoadCursorW(instance: isize, name: *const u16) -> isize;
++    fn GetCursorPos(point: *mut [i32; 2]) -> i32;
++    fn GetKeyState(vk: i32) -> i16;
++    fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
++    fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> isize;
++    fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
++    fn FillRect(hdc: isize, rect: *const Rect, brush: isize) -> i32;
++    fn DrawTextW(hdc: isize, text: *const u16, len: i32, rect: *mut Rect, format: u32) -> i32;
++}
++
++#[link(name = "gdi32")]
++unsafe extern "system" {
++    fn CreateFontW(
++        height: i32,
++        width: i32,
++        escapement: i32,
++        orientation: i32,
++        weight: i32,
++        italic: u32,
++        underline: u32,
++        strikeout: u32,
++        charset: u32,
++        out_precision: u32,
++        clip_precision: u32,
++        quality: u32,
++        pitch_and_family: u32,
++        face: *const u16,
++    ) -> isize;
++    fn CreateSolidBrush(color: u32) -> isize;
++    fn CreatePen(style: i32, width: i32, color: u32) -> isize;
++    fn SelectObject(hdc: isize, object: isize) -> isize;
++    fn DeleteObject(object: isize) -> i32;
++    fn SetBkMode(hdc: isize, mode: i32) -> i32;
++    fn SetTextColor(hdc: isize, color: u32) -> u32;
++    fn RoundRect(hdc: isize, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> i32;
++}
++
++#[link(name = "dwmapi")]
++unsafe extern "system" {
++    fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, value: *const c_void, size: u32) -> i32;
++}
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetModuleHandleW(name: *const u16) -> isize;
++}
++
++const WM_DESTROY: u32 = 0x0002;
++const WM_ACTIVATE: u32 = 0x0006;
++const WM_PAINT: u32 = 0x000F;
++const WM_CLOSE: u32 = 0x0010;
++const WM_KEYDOWN: u32 = 0x0100;
++const WM_MOUSEMOVE: u32 = 0x0200;
++const WM_LBUTTONUP: u32 = 0x0202;
++const WS_POPUP: u32 = 0x8000_0000;
++const WS_EX_TOPMOST: u32 = 0x0000_0008;
++const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
++const CS_DROPSHADOW: u32 = 0x0002_0000;
++const GWLP_USERDATA: i32 = -21;
++
++// 颜色是 0x00BBGGRR。
++const WHITE: u32 = 0x00FF_FFFF;
++const BORDER: u32 = 0x00DD_D8D5;
++const LINE: u32 = 0x00EE_EBE9;
++const SEL_BG: u32 = 0x00FF_ECE3;
++const BLUE: u32 = 0x00EA_6B2F;
++const TEXT: u32 = 0x0029_231F;
++const GREY: u32 = 0x0099_908A;
++const COMMON: u32 = 0x0073_6A64;
++
++// 96 DPI 下的尺寸。文字左边线统一在 `PAD + INSET`。
++const WIDTH: i32 = 280;
++const PAD: i32 = 8;
++const INSET: i32 = 12;
++const HEAD: i32 = 34;
++const SEP: i32 = 9;
++const ROW: i32 = 40;
++const LAST: i32 = 36;
++
++/// 第 `i` 行（`books` = 书的数量，第 `books` 行是「通用词」）的上下边。
++fn row_span(i: usize, books: usize) -> (i32, i32) {
++    let top = PAD + HEAD + SEP;
++    if i < books {
++        let t = top + ROW * i as i32;
++        (t, t + ROW)
++    } else {
++        // 没有书时不画第二条分隔线。
++        let gap = if books == 0 { 0 } else { SEP };
++        let t = top + ROW * books as i32 + gap;
++        (t, t + LAST)
++    }
++}
++
++fn height(books: usize) -> i32 {
++    row_span(books, books).1 + PAD
++}
++
++struct State {
++    word: Vec<u16>,
++    books: Vec<Vec<u16>>,
++    selected: usize,
++    picked: Option<usize>,
++    dpi: i32,
++    /// 弹出时鼠标所在处：鼠标没动过就不抢默认项。
++    mouse_at: [i32; 2],
++    fonts: [isize; 3],
++}
++
++impl State {
++    fn px(&self, v: i32) -> i32 {
++        v * self.dpi / 96
++    }
++
++    fn row_at(&self, y: i32) -> Option<usize> {
++        let n = self.books.len();
++        (0..=n).find(|&i| {
++            let (t, b) = row_span(i, n);
++            (self.px(t)..self.px(b)).contains(&y)
++        })
++    }
++}
++
++fn wide(s: &str) -> Vec<u16> {
++    s.encode_utf16().chain(Some(0)).collect()
++}
++
++/// 弹出并阻塞到关闭。返回选中行（`books.len()` = 通用词）和弹窗前的前台窗口。
++pub(super) fn run(word: &str, books: &[String], default: usize) -> (Option<usize>, Hwnd) {
++    let class = wide("WindInputNamePopup");
++    let empty = wide("");
++    // SAFETY: 字符串以 0 结尾且活到调用结束；`state` 活到消息循环结束，只在本线程访问。
++    unsafe {
++        let previous = GetForegroundWindow();
++        let instance = GetModuleHandleW(std::ptr::null());
++        let wc = WndClassW {
++            style: CS_DROPSHADOW,
++            wnd_proc: Some(wnd_proc),
++            cls_extra: 0,
++            wnd_extra: 0,
++            instance,
++            icon: 0,
++            cursor: LoadCursorW(0, 32512 as *const u16), // IDC_ARROW
++            background: 0,
++            menu_name: std::ptr::null(),
++            class_name: class.as_ptr(),
++        };
++        // 第二次打开时类已注册，返回失败属正常。
++        RegisterClassW(&wc);
++        let hwnd = CreateWindowExW(
++            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
++            class.as_ptr(),
++            empty.as_ptr(),
++            WS_POPUP,
++            0,
++            0,
++            WIDTH,
++            height(books.len()),
++            0,
++            0,
++            instance,
++            std::ptr::null(),
++        );
++        if hwnd == 0 {
++            return (None, previous);
++        }
++        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
++        let face = wide("Microsoft YaHei UI");
++        let font = |size: i32| {
++            CreateFontW(
++                -(size * dpi / 96),
++                0,
++                0,
++                0,
++                400,
++                0,
++                0,
++                0,
++                1,
++                0,
++                0,
++                5,
++                0,
++                face.as_ptr(),
++            )
++        };
++        let mut mouse_at = [0, 0];
++        GetCursorPos(&mut mouse_at);
++        let mut state = Box::new(State {
++            word: wide(word),
++            books: books.iter().map(|b| wide(b)).collect(),
++            selected: default.min(books.len()),
++            picked: None,
++            dpi,
++            mouse_at,
++            fonts: [font(13), font(17), font(14)],
++        });
++        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut State as isize);
++
++        // Windows 11 圆角与边框色；旧系统返回失败即保持直角。
++        let round: u32 = 2;
++        DwmSetWindowAttribute(hwnd, 33, (&round as *const u32).cast(), 4);
++        DwmSetWindowAttribute(hwnd, 34, (&BORDER as *const u32).cast(), 4);
++
++        let (w, h) = (state.px(WIDTH), state.px(height(books.len())));
++        let mut work = Rect::default();
++        SystemParametersInfoW(0x0030, 0, (&mut work as *mut Rect).cast(), 0); // SPI_GETWORKAREA
++        let x = (work.left + work.right - w) / 2;
++        let y = (work.top + work.bottom - h) / 2;
++        SetWindowPos(hwnd, -1, x, y, w, h, 0);
++        ShowWindow(hwnd, 5); // SW_SHOW
++        SetForegroundWindow(hwnd);
++        SetFocus(hwnd);
++
++        let mut msg = Msg::default();
++        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
++            TranslateMessage(&msg);
++            DispatchMessageW(&msg);
++        }
++        for f in state.fonts {
++            DeleteObject(f);
++        }
++        (state.picked, previous)
++    }
++}
++
++/// # Safety
++/// `hdc` 必须是当前有效的绘图句柄。
++unsafe fn paint(hdc: isize, s: &State) {
++    let fill = |r: Rect, color: u32| {
++        // SAFETY: 画刷用完即删。
++        unsafe {
++            let brush = CreateSolidBrush(color);
++            FillRect(hdc, &r, brush);
++            DeleteObject(brush);
++        }
++    };
++    let rect = |t: i32, b: i32, l: i32, r: i32| Rect {
++        left: s.px(l),
++        top: s.px(t),
++        right: s.px(r),
++        bottom: s.px(b),
++    };
++    let n = s.books.len();
++    fill(rect(0, height(n), 0, WIDTH), WHITE);
++    let text = |t: &[u16], mut r: Rect, font: isize, color: u32| {
++        // SAFETY: `t` 以 0 结尾；DT_LEFT|VCENTER|SINGLELINE|NOPREFIX|END_ELLIPSIS。
++        unsafe {
++            SelectObject(hdc, font);
++            SetTextColor(hdc, color);
++            DrawTextW(hdc, t.as_ptr(), -1, &mut r, 0x4 | 0x20 | 0x800 | 0x8000);
++        }
++    };
++    // SAFETY: 透明背景画字。
++    unsafe { SetBkMode(hdc, 1) };
++    let (left, right) = (PAD + INSET, WIDTH - PAD - INSET);
++    text(
++        &s.word,
++        rect(PAD, PAD + HEAD, left, right),
++        s.fonts[0],
++        GREY,
++    );
++    let line = |y: i32| {
++        let mut r = rect(y, y, left, right);
++        r.bottom = r.top + 1;
++        fill(r, LINE);
++    };
++    line(PAD + HEAD + SEP / 2);
++    if n > 0 {
++        line(row_span(n - 1, n).1 + SEP / 2);
++    }
++    for i in 0..=n {
++        let (t, b) = row_span(i, n);
++        if i == s.selected {
++            // SAFETY: 画笔画刷选出后删除。
++            unsafe {
++                let brush = CreateSolidBrush(SEL_BG);
++                let pen = CreatePen(0, 1, SEL_BG);
++                let old_brush = SelectObject(hdc, brush);
++                let old_pen = SelectObject(hdc, pen);
++                let r = rect(t, b, PAD, WIDTH - PAD);
++                let corner = s.px(16);
++                RoundRect(hdc, r.left, r.top, r.right, r.bottom, corner, corner);
++                SelectObject(hdc, old_brush);
++                SelectObject(hdc, old_pen);
++                DeleteObject(brush);
++                DeleteObject(pen);
++            }
++        }
++        let on = i == s.selected;
++        match s.books.get(i) {
++            Some(book) => text(
++                book,
++                rect(t, b, left, right),
++                s.fonts[1],
++                if on { BLUE } else { TEXT },
++            ),
++            None => text(
++                &wide("通用词"),
++                rect(t, b, left, right),
++                s.fonts[2],
++                if on { BLUE } else { COMMON },
++            ),
++        }
++    }
++}
++
++unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
++    // SAFETY: 该指针要么为 0，要么指向 `run` 里活到消息循环结束的 State。
++    let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State).as_mut() };
++    let Some(s) = state else {
++        // SAFETY: 交给系统默认处理。
++        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
++    };
++    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
++    // 选中第 `i` 行并关窗。`DestroyWindow` 会同步回调本过程，之后不再碰 `s`。
++    let close = |s: &mut State, picked: Option<usize>| {
++        s.picked = picked;
++        // SAFETY: 关闭本窗口。
++        unsafe { DestroyWindow(hwnd) };
++    };
++    let repaint = || {
++        // SAFETY: 整窗重画。
++        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
++    };
++    match msg {
++        WM_PAINT => {
++            // SAFETY: BeginPaint / EndPaint 成对。
++            unsafe {
++                let mut ps: PaintStruct = std::mem::zeroed();
++                let hdc = BeginPaint(hwnd, &mut ps);
++                paint(hdc, s);
++                EndPaint(hwnd, &ps);
++            }
++            0
++        }
++        WM_MOUSEMOVE => {
++            let mut now = [0, 0];
++            // SAFETY: 读鼠标位置。
++            unsafe { GetCursorPos(&mut now) };
++            if now != s.mouse_at {
++                s.mouse_at = now;
++                if let Some(i) = s.row_at(y)
++                    && i != s.selected
++                {
++                    s.selected = i;
++                    repaint();
++                }
++            }
++            0
++        }
++        WM_LBUTTONUP => {
++            if let Some(i) = s.row_at(y) {
++                close(s, Some(i));
++            }
++            0
++        }
++        WM_KEYDOWN => {
++            let count = s.books.len() + 1;
++            // SAFETY: 读 Shift 状态。
++            let back = wparam == 0x26 || (wparam == 0x09 && unsafe { GetKeyState(0x10) } < 0);
++            match wparam {
++                0x0D => {
++                    let at = s.selected;
++                    close(s, Some(at));
++                }
++                0x1B => close(s, None),
++                0x26 | 0x28 | 0x09 => {
++                    s.selected = (s.selected + if back { count - 1 } else { 1 }) % count;
++                    repaint();
++                }
++                _ => {}
++            }
++            0
++        }
++        // 点到窗口外 = 取消（已选中时保留结果）。
++        WM_ACTIVATE if wparam & 0xFFFF == 0 => {
++            // SAFETY: 投递关闭，不在激活回调里直接销毁。
++            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
++            0
++        }
++        WM_CLOSE => {
++            // SAFETY: 关闭本窗口。
++            unsafe { DestroyWindow(hwnd) };
++            0
++        }
++        WM_DESTROY => {
++            // SAFETY: 结束本线程的消息循环。
++            unsafe { PostQuitMessage(0) };
++            0
++        }
++        // SAFETY: 交给系统默认处理。
++        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
++    }
++}
++
++pub(super) fn restore_foreground(previous: Hwnd) {
++    if previous != 0 {
++        // SAFETY: 只是请求置前，句柄失效时系统返回失败。
++        unsafe { SetForegroundWindow(previous) };
++    }
++}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs
 new file mode 100644
-index 0000000..84fdb24
+index 0000000..c828c71
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,217 @@
 +use super::*;
 +
 +/// 假的取码器：按字数给固定编码；`table` 里的词算「码表已有」。
@@ -2226,8 +3293,8 @@ index 0000000..84fdb24
 +    let dir = std::env::temp_dir().join(format!("wind_novel_{tag}-{}", std::process::id()));
 +    let _ = std::fs::remove_dir_all(&dir);
 +    for (book, names) in books {
-+        std::fs::create_dir_all(dir.join(book)).unwrap();
-+        std::fs::write(dir.join(book).join(NAMES_FILE), names).unwrap();
++        std::fs::create_dir_all(&dir).unwrap();
++        std::fs::write(book_file(&dir, book), names).unwrap();
 +    }
 +    Settings {
 +        enabled,
@@ -2302,13 +3369,13 @@ index 0000000..84fdb24
 +    let list = shown(&d, &["一", "二"]);
 +    d.move_to("abcd", &list, 2, 0);
 +    assert_eq!(texts(&shown(&d, &["一", "二"])), ["张三丰", "一", "二"]);
-+    assert!(dir.join("甲书").join("调序-PC1.tsv").is_file());
++    assert!(order_dir(&dir, "甲书").join("调序-PC1.tsv").is_file());
 +    // 另一台电脑读到同一个次序。
 +    let other = Data::load(&dir, "PC1", "s", &Fake(vec![]));
 +    assert_eq!(texts(&shown(&other, &["一", "二"])), ["张三丰", "一", "二"]);
 +    std::fs::rename(
-+        dir.join("甲书").join("调序-PC1.tsv"),
-+        dir.join("甲书").join("调序-PC2.tsv"),
++        order_dir(&dir, "甲书").join("调序-PC1.tsv"),
++        order_dir(&dir, "甲书").join("调序-PC2.tsv"),
 +    )
 +    .unwrap();
 +    let mut d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
@@ -2345,16 +3412,42 @@ index 0000000..84fdb24
 +    let d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
 +    let list = shown(&d, &[]);
 +    d.remove_name(&list[0]).unwrap();
-+    assert_eq!(read_text(&dir.join("甲书").join(NAMES_FILE)), "李四光\r\n");
-+    assert_eq!(read_text(&dir.join("乙书").join(NAMES_FILE)), "张三丰\n");
++    assert_eq!(read_text(&book_file(&dir, "甲书")), "李四光\r\n");
++    assert_eq!(read_text(&book_file(&dir, "乙书")), "张三丰\n");
 +}
 +
 +#[test]
-+fn a_new_book_folder_gets_an_empty_name_file() {
-+    let dir = root("new", &[], false, &[]);
-+    std::fs::create_dir_all(dir.join("新书")).unwrap();
-+    assert_eq!(list_books(&dir), ["新书"]);
-+    assert!(dir.join("新书").join(NAMES_FILE).is_file());
++fn every_text_file_is_a_book_and_old_folders_are_converted() {
++    let dir = root("convert", &[("甲书", "张三丰\n")], true, &["甲书"]);
++    std::fs::write(dir.join("甲书 (冲突).txt"), "").unwrap();
++    for (book, names) in [("甲书", "张三丰\r\n李四光\r\n"), ("乙书", "王五\r\n")] {
++        std::fs::create_dir_all(dir.join(book)).unwrap();
++        std::fs::write(dir.join(book).join("人名.txt"), names).unwrap();
++    }
++    std::fs::write(
++        dir.join("甲书").join("调序-PC1.tsv"),
++        "C\tabcd\t张三丰\t1\n",
++    )
++    .unwrap();
++    std::fs::write(dir.join("乙书").join("备注.doc"), "x").unwrap();
++    let d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
++    let mut books = d.books.clone();
++    books.sort();
++    assert_eq!(books, ["乙书", "甲书"]);
++    assert_eq!(read_text(&book_file(&dir, "甲书")), "张三丰\r\n李四光\r\n");
++    assert!(order_dir(&dir, "甲书").join("调序-PC1.tsv").is_file());
++    assert!(!dir.join("甲书").exists());
++    // 还有别的文件的旧文件夹留着。
++    assert!(dir.join("乙书").join("备注.doc").is_file());
++}
++
++#[test]
++fn a_file_in_another_encoding_is_never_overwritten() {
++    let dir = root("ansi", &[], false, &[]);
++    let gbk = [0xD5u8, 0xC5, 0xC8, 0xFD, 0x0D, 0x0A];
++    std::fs::write(book_file(&dir, "甲书"), gbk).unwrap();
++    assert!(Data::add_name(&dir, "甲书", "李四光").is_err());
++    assert_eq!(std::fs::read(book_file(&dir, "甲书")).unwrap(), gbk);
 +}
 +
 +#[test]
@@ -2371,7 +3464,7 @@ index 0000000..84fdb24
 +    let dir = root("create", &[], false, &[]);
 +    assert_eq!(create_book(&dir, "Abc").unwrap(), ("Abc".into(), false));
 +    assert_eq!(create_book(&dir, "abc").unwrap(), ("Abc".into(), true));
-+    assert!(dir.join("Abc").join(NAMES_FILE).is_file());
++    assert!(book_file(&dir, "Abc").is_file());
 +    assert_eq!(clean_book_name(" 第一部 ").unwrap(), "第一部");
 +    for bad in ["", "a/b", "甲?", ".甲", "甲.", "con", "COM1"] {
 +        assert!(clean_book_name(bad).is_err(), "{bad}");
@@ -2386,6 +3479,7 @@ index 0000000..84fdb24
 +    assert_eq!((c.books, c.default), (checked, 1));
 +    let c = Chooser::new(&[], &all);
 +    assert_eq!((c.books, c.default), (all, 0));
++    // 一本都没有：只剩「通用词」。
 +    let c = Chooser::new(&[], &[]);
 +    assert_eq!((c.books.len(), c.default), (0, 0));
 +}
@@ -4871,10 +5965,10 @@ index 0000000..a5859c8
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..1ec8f26
+index 0000000..d1fce7e
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,1261 @@
+@@ -0,0 +1,1266 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -5076,9 +6170,9 @@ index 0000000..1ec8f26
 +        let _ = std::fs::remove_dir_all(&root);
 +        let data = root.join("data");
 +        let table = root.join(&id);
-+        let book = table.join("小说模式").join("甲书");
++        let novel = table.join("小说模式");
 +        std::fs::create_dir_all(data.join("schemas")).unwrap();
-+        std::fs::create_dir_all(&book).unwrap();
++        std::fs::create_dir_all(&novel).unwrap();
 +        let xlsx = table.join("码表.xlsx");
 +        write_xlsx(
 +            &xlsx,
@@ -5105,7 +6199,7 @@ index 0000000..1ec8f26
 +        )
 +        .unwrap();
 +        // 「张三」在码表词后面；「风三」的编码下码表没有词。
-+        std::fs::write(book.join("人名.txt"), "张三\r\n风三\r\n").unwrap();
++        std::fs::write(novel.join("甲书.txt"), "张三\r\n风三\r\n").unwrap();
 +        let pc = crate::coordinator::novel::pc_name();
 +        std::fs::write(
 +            table.join("小说模式").join(format!("设置-{pc}.toml")),
@@ -5149,7 +6243,12 @@ index 0000000..1ec8f26
 +            c.candidate_op_at(CandidateOp::MoveTop, 1);
 +        }
 +        assert_eq!(type_code(&c, "xtdg"), ["张三", "甲词"]);
-+        assert!(book.join(format!("调序-{pc}.tsv")).is_file());
++        assert!(
++            novel
++                .join("调序数据/甲书")
++                .join(format!("调序-{pc}.tsv"))
++                .is_file()
++        );
 +        let shadow = |code: &str| {
 +            c.store
 +                .as_ref()
@@ -5180,7 +6279,7 @@ index 0000000..1ec8f26
 +            c.candidate_op_at(CandidateOp::Delete, 0);
 +        }
 +        assert_eq!(
-+            std::fs::read_to_string(book.join("人名.txt")).unwrap(),
++            std::fs::read_to_string(novel.join("甲书.txt")).unwrap(),
 +            "风三\r\n"
 +        );
 +        assert!(!shadow("xtdg"));
@@ -6138,10 +7237,10 @@ index 0000000..1ec8f26
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
 new file mode 100644
-index 0000000..ab6db51
+index 0000000..be09692
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,231 @@
 +//! 自改版：「码表工具」面板的数据与动作。窗口在 `wind_ui::sheet_panel_window`。
 +//!
 +//! 只做界面：开关和动作全部调用原菜单用的函数。面板开着时，配置、未保存个数、
@@ -6343,7 +7442,7 @@ index 0000000..ab6db51
 +            A::ToggleNovelMode => self.toggle_novel_mode(),
 +            A::ToggleNovelBook(i) => self.toggle_novel_book(usize::from(i)),
 +            A::OpenNovelDir => self.open_novel_dir(),
-+            A::NewNovelBook => self.ask_new_novel_book(),
++            A::NewNovelBook => self.submit_new_novel_book(),
 +            A::Close => {
 +                self.close_sheet_panel();
 +                return;
@@ -6357,7 +7456,6 @@ index 0000000..ab6db51
 +                | A::OpenSortTool
 +                | A::OpenWordFreq
 +                | A::OpenNovelDir
-+                | A::NewNovelBook
 +        ) {
 +            self.close_sheet_panel();
 +            return;
@@ -7378,10 +8476,10 @@ index 0000000..78832ab
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
-index 0000000..00ff7ac
+index 0000000..7e4d17c
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,569 @@
 +//! 快捷加词到 Excel 码表（自改版）：在任意程序里选中文字按 `Ctrl+Alt+I`（系统全局热键），词记进 Excel 旁边的「待加词.txt」。
 +//!
 +//! 为什么不直接改 Excel：码表文件很大，每次打开都很慢，而且 Excel 开着时文件被占用。
@@ -7399,6 +8497,12 @@ index 0000000..00ff7ac
 +use super::*;
 +use wind_dict::sheet_source::{PENDING_WORDS_FILE, is_pending_words_path, is_sheet_path};
 +
++#[cfg(windows)]
++#[path = "novel_name_box.rs"]
++mod name_box;
++#[cfg(windows)]
++#[path = "novel_popup.rs"]
++mod popup;
 +/// 「快捷加词」编辑框窗口（原生 Win32 控件）。
 +#[cfg(windows)]
 +#[path = "sheet_word_window.rs"]
@@ -7639,14 +8743,20 @@ index 0000000..00ff7ac
 +        batch
 +    }
 +
-+    /// 面板「新建小说」：弹框问书名，建好后只勾这一本。
-+    pub(crate) fn ask_new_novel_book(&self) {
++    /// 面板「新建」按钮：提交书名框里的内容。
++    pub(crate) fn submit_new_novel_book(&self) {
++        #[cfg(windows)]
++        name_box::submit();
++    }
++
++    /// 面板报来书名框的位置（`None` = 收起）：书名框是单独的系统编辑框，盖在面板上。
++    pub(crate) fn on_sheet_name_box(&self, rect: Option<[i32; 4]>) {
 +        #[cfg(windows)]
 +        if let Some(weak) = self.self_weak.get().cloned() {
-+            window::new_book(weak);
++            name_box::place(weak, rect);
 +        }
 +        #[cfg(not(windows))]
-+        self.toast_sheet_word("新建小说目前只支持 Windows", ToastKind::Error);
++        let _ = rect;
 +    }
 +
 +    /// 菜单「快捷加词」：打开编辑框窗口（已打开就切到前面）。
@@ -7830,7 +8940,7 @@ index 0000000..00ff7ac
 +    fn choose_word_target(&self, chooser: super::novel::Chooser, words: Vec<String>) {
 +        #[cfg(windows)]
 +        if let Some(weak) = self.self_weak.get().cloned() {
-+            window::choose(weak, chooser, words);
++            popup::choose(weak, chooser, words);
 +        }
 +        #[cfg(not(windows))]
 +        let _ = (chooser, words);
@@ -8111,10 +9221,10 @@ index 0000000..86a9652
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs
 new file mode 100644
-index 0000000..73d4576
+index 0000000..21e2be3
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs
-@@ -0,0 +1,1035 @@
+@@ -0,0 +1,517 @@
 +//! 「快捷加词」窗口（自改版）：托盘菜单打开，多行编辑框里输入或粘贴一个或多个词，
 +//! 点「确认」或按 `Ctrl+Enter` 一次加入；窗口不关，只留下失败的词。
 +//!
@@ -8130,8 +9240,6 @@ index 0000000..73d4576
 +
 +use super::{SheetBatch, split_words};
 +use crate::coordinator::Coordinator;
-+use crate::coordinator::novel::{Chooser, clean_book_name};
-+use wind_ui_types::ToastKind;
 +
 +type Hwnd = isize;
 +type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
@@ -8218,8 +9326,6 @@ index 0000000..73d4576
 +    ) -> i32;
 +    fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, flags: u32) -> i32;
 +    fn LoadCursorW(instance: isize, name: *const u16) -> isize;
-+    fn GetForegroundWindow() -> Hwnd;
-+    fn GetFocus() -> Hwnd;
 +}
 +
 +#[link(name = "gdi32")]
@@ -8261,7 +9367,7 @@ index 0000000..73d4576
 +const CB_SETCURSEL: u32 = 0x014E;
 +const CB_RESETCONTENT: u32 = 0x014B;
 +const CBS_DROPDOWNLIST: u32 = 0x0003;
-+/// 后台线程加完词后发给窗口；lparam 是 `Box<Done>` 的裸指针，0 = 用户取消。
++/// 后台线程加完词后发给窗口；lparam 是 `Box<Done>` 的裸指针。
 +const WM_DONE: u32 = 0x8000 + 1;
 +
 +const WS_CHILD: u32 = 0x4000_0000;
@@ -8274,7 +9380,6 @@ index 0000000..73d4576
 +const WS_EX_TOPMOST: u32 = 0x0000_0008;
 +const ES_MULTILINE: u32 = 0x0004;
 +const ES_AUTOVSCROLL: u32 = 0x0040;
-+const ES_AUTOHSCROLL: u32 = 0x0080;
 +const ES_READONLY: u32 = 0x0800;
 +const ES_WANTRETURN: u32 = 0x1000;
 +const BS_DEFPUSHBUTTON: u32 = 0x0001;
@@ -8298,7 +9403,7 @@ index 0000000..73d4576
 +    input: Hwnd,
 +    result: Hwnd,
 +    ok: Hwnd,
-+    /// 小说模式开着时的「加到」下拉框（否则 0），选项为各书、「新建小说…」、「通用词」。
++    /// 小说模式开着时的「加到」下拉框（否则 0），选项为各书再加「通用词」。
 +    target: Hwnd,
 +    books: RefCell<Vec<String>>,
 +}
@@ -8310,18 +9415,11 @@ index 0000000..73d4576
 +    book: Option<String>,
 +}
 +
-+/// 加词的去处。
-+enum Target {
-+    Common,
-+    Book(String),
-+    NewBook,
-+}
-+
 +fn fill_target(combo: Hwnd, books: &[String], selected: usize) {
 +    let items = books
 +        .iter()
 +        .map(|b| format!("人名：{b}"))
-+        .chain(["新建小说…".to_string(), "通用词".to_string()]);
++        .chain(["通用词".to_string()]);
 +    // SAFETY: 本线程自己的控件；每条字符串以 0 结尾且活到调用结束。
 +    unsafe {
 +        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
@@ -8545,19 +9643,15 @@ index 0000000..73d4576
 +        return;
 +    }
 +    set_text(state.result, "正在加入…");
-+    let mut target = Target::Common;
-+    if state.target != 0 {
-+        // SAFETY: 本线程自己的控件。
-+        let at = unsafe { SendMessageW(state.target, CB_GETCURSEL, 0, 0) };
-+        let books = state.books.borrow();
-+        if let Ok(i) = usize::try_from(at) {
-+            if let Some(b) = books.get(i) {
-+                target = Target::Book(b.clone());
-+            } else if i == books.len() {
-+                target = Target::NewBook;
-+            }
-+        }
-+    }
++    let book = (state.target != 0)
++        .then(|| {
++            // SAFETY: 本线程自己的控件。
++            let at = unsafe { SendMessageW(state.target, CB_GETCURSEL, 0, 0) };
++            usize::try_from(at)
++                .ok()
++                .and_then(|i| state.books.borrow().get(i).cloned())
++        })
++        .flatten();
 +    // SAFETY: 本线程自己的控件。
 +    unsafe {
 +        SendMessageW(state.input, EM_SETREADONLY, 1, 0);
@@ -8570,28 +9664,9 @@ index 0000000..73d4576
 +            let Some(c) = coordinator.upgrade() else {
 +                return;
 +            };
-+            let book = match target {
-+                Target::Common => Ok(None),
-+                Target::Book(b) => Ok(Some(b)),
-+                Target::NewBook => match ask_book_name(hwnd) {
-+                    Some(name) => c.novel_new_book(&name, false).map(|(b, _)| Some(b)),
-+                    None => {
-+                        // SAFETY: 窗口已关时只是投递失败。
-+                        unsafe { PostMessageW(hwnd, WM_DONE, 0, 0) };
-+                        return;
-+                    }
-+                },
-+            };
-+            let done = match book {
-+                Ok(book) => Done {
-+                    batch: c.add_words_to(book.as_deref(), &words),
-+                    book,
-+                },
-+                Err(why) => {
-+                    let mut batch = SheetBatch::default();
-+                    batch.failed = words.iter().map(|w| (w.clone(), why.clone())).collect();
-+                    Done { batch, book: None }
-+                }
++            let done = Done {
++                batch: c.add_words_to(book.as_deref(), &words),
++                book,
 +            };
 +            let done = Box::into_raw(Box::new(done));
 +            // SAFETY: 送达后由窗口过程收回所有权；送不到（窗口已关）就在这里收回。
@@ -8608,24 +9683,19 @@ index 0000000..73d4576
 +    }
 +}
 +
-+/// 解锁界面并显示结果；`None` = 在书名框里取消了。
-+fn finish(state: &State, done: Option<Done>) {
-+    match done {
-+        Some(d) => {
-+            set_text(state.input, &d.batch.remaining_text());
-+            set_text(state.result, &d.batch.report());
-+            let chooser = state.coordinator.upgrade().and_then(|c| c.novel_chooser());
-+            if let (Some(book), Some(mut chooser)) = (d.book, chooser) {
-+                if !chooser.books.contains(&book) {
-+                    chooser.books.push(book.clone());
-+                }
-+                if let Some(at) = chooser.books.iter().position(|b| *b == book) {
-+                    fill_target(state.target, &chooser.books, at);
-+                    *state.books.borrow_mut() = chooser.books;
-+                }
-+            }
++/// 解锁界面并显示结果。
++fn finish(state: &State, d: Done) {
++    set_text(state.input, &d.batch.remaining_text());
++    set_text(state.result, &d.batch.report());
++    let chooser = state.coordinator.upgrade().and_then(|c| c.novel_chooser());
++    if let (Some(book), Some(mut chooser)) = (d.book, chooser) {
++        if !chooser.books.contains(&book) {
++            chooser.books.push(book.clone());
 +        }
-+        None => set_text(state.result, "已取消，没有加词。"),
++        if let Some(at) = chooser.books.iter().position(|b| *b == book) {
++            fill_target(state.target, &chooser.books, at);
++            *state.books.borrow_mut() = chooser.books;
++        }
 +    }
 +    unlock(state);
 +}
@@ -8653,487 +9723,9 @@ index 0000000..73d4576
 +            0
 +        }
 +        (WM_DONE, Some(s)) => {
-+            // SAFETY: 非 0 的 lparam 来自 `submit` 里的 Box::into_raw，只送达一次。
-+            let done = (lparam != 0).then(|| *unsafe { Box::from_raw(lparam as *mut Done) });
-+            finish(s, done);
-+            0
-+        }
-+        (WM_CLOSE, _) => {
-+            // SAFETY: 同上。
-+            unsafe { DestroyWindow(hwnd) };
-+            0
-+        }
-+        (WM_DESTROY, _) => {
-+            // SAFETY: 结束本线程的消息循环。
-+            unsafe { PostQuitMessage(0) };
-+            0
-+        }
-+        // SAFETY: 其余消息交给系统默认处理。
-+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-+    }
-+}
-+
-+/// 「加到哪里」小窗是否开着。
-+static CHOOSING: AtomicBool = AtomicBool::new(false);
-+/// 书的按钮从这个编号起。
-+const ID_BOOK_BASE: usize = 100;
-+/// 「通用词」按钮。
-+const ID_COMMON: usize = 99;
-+/// 「新建小说…」按钮。
-+const ID_NEW: usize = 98;
-+
-+/// 选中的结果：由窗口过程写入，消息循环结束后读取。
-+struct Choice {
-+    picked: Option<Picked>,
-+    /// 回车的默认项；等于 `count` = 「新建小说」。
-+    default: usize,
-+    count: usize,
-+}
-+
-+#[derive(Clone, Copy)]
-+enum Picked {
-+    Common,
-+    Book(usize),
-+    NewBook,
-+}
-+
-+/// 快捷键加词时选去处。立即返回；选完在后台加词。已开着就忽略这次。
-+pub(super) fn choose(coordinator: Weak<Coordinator>, chooser: Chooser, words: Vec<String>) {
-+    if CHOOSING.swap(true, Ordering::AcqRel) {
-+        return;
-+    }
-+    let spawned = std::thread::Builder::new()
-+        .name("name-chooser".into())
-+        .spawn(move || {
-+            let (picked, previous) = run_chooser(&chooser, &words);
-+            // 书名框要接着拿焦点，这时还不能还给原来的程序。
-+            let name = match picked {
-+                Some(Picked::NewBook) => ask_book_name(previous),
-+                _ => None,
-+            };
-+            if !matches!(picked, Some(Picked::NewBook)) {
-+                restore_foreground(previous);
-+            }
-+            CHOOSING.store(false, Ordering::Release);
-+            let (Some(picked), Some(c)) = (picked, coordinator.upgrade()) else {
-+                return;
-+            };
-+            match picked {
-+                Picked::Common => c.add_words_and_toast(None, &words),
-+                Picked::Book(i) => {
-+                    let book = chooser.books.get(i);
-+                    c.add_words_and_toast(book.map(String::as_str), &words);
-+                }
-+                Picked::NewBook => match name.map(|n| c.novel_new_book(&n, false)) {
-+                    Some(Ok((book, _))) => c.add_words_and_toast(Some(&book), &words),
-+                    Some(Err(why)) => c.toast_sheet_word(&why, ToastKind::Error),
-+                    None => c.toast_sheet_word("已取消，没有加词", ToastKind::Info),
-+                },
-+            }
-+        });
-+    if let Err(e) = spawned {
-+        CHOOSING.store(false, Ordering::Release);
-+        warn!("sheet-word: 起选择窗口线程失败: {e}");
-+    }
-+}
-+
-+/// 返回选中项和弹窗前的前台窗口。
-+fn run_chooser(chooser: &Chooser, words: &[String]) -> (Option<Picked>, Hwnd) {
-+    let books = &chooser.books;
-+    let class = wide("WindInputNameChooser");
-+    let title = wide("加到哪里");
-+    const WIDTH: i32 = 300;
-+    // 书的按钮一行一个，外加「新建小说」「通用词」与提示行。
-+    let height = 44 + 34 * (books.len() as i32 + 2) + 34;
-+    // SAFETY: 同 `run`：字符串活到调用结束，`choice` 活到消息循环结束。
-+    unsafe {
-+        // 关窗后把焦点还给原来的程序。
-+        let previous = GetForegroundWindow();
-+        let instance = GetModuleHandleW(std::ptr::null());
-+        let wc = WndClassW {
-+            style: 0,
-+            wnd_proc: Some(chooser_proc),
-+            cls_extra: 0,
-+            wnd_extra: 0,
-+            instance,
-+            icon: 0,
-+            cursor: LoadCursorW(0, 32512 as *const u16), // IDC_ARROW
-+            background: 16,                              // COLOR_BTNFACE + 1
-+            menu_name: std::ptr::null(),
-+            class_name: class.as_ptr(),
-+        };
-+        RegisterClassW(&wc);
-+        let style = WS_CAPTION | WS_SYSMENU;
-+        let hwnd = CreateWindowExW(
-+            WS_EX_TOPMOST,
-+            class.as_ptr(),
-+            title.as_ptr(),
-+            style,
-+            0,
-+            0,
-+            WIDTH,
-+            height,
-+            0,
-+            0,
-+            instance,
-+            std::ptr::null(),
-+        );
-+        if hwnd == 0 {
-+            warn!("sheet-word: 建选择窗口失败");
-+            return (None, previous);
-+        }
-+        let dpi = GetDpiForWindow(hwnd).max(96);
-+        let px = |v: i32| v * dpi as i32 / 96;
-+        let mut frame = Rect {
-+            left: 0,
-+            top: 0,
-+            right: px(WIDTH),
-+            bottom: px(height),
-+        };
-+        AdjustWindowRectExForDpi(&mut frame, style, 0, WS_EX_TOPMOST, dpi);
-+        let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
-+        let mut work = Rect::default();
-+        SystemParametersInfoW(0x0030, 0, (&mut work as *mut Rect).cast(), 0); // SPI_GETWORKAREA
-+        let x = (work.left + work.right - w) / 2;
-+        let y = (work.top + work.bottom - h) / 2;
-+        SetWindowPos(hwnd, -1, x, y, w, h, 0);
-+
-+        let face = wide("Microsoft YaHei UI");
-+        let font = CreateFontW(-px(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-+        let child = |kind: &str, text: &str, style: u32, r: [i32; 4], id: usize| {
-+            let (kind, text) = (wide(kind), wide(text));
-+            let c = CreateWindowExW(
-+                0,
-+                kind.as_ptr(),
-+                text.as_ptr(),
-+                WS_CHILD | WS_VISIBLE | style,
-+                px(r[0]),
-+                px(r[1]),
-+                px(r[2]),
-+                px(r[3]),
-+                hwnd,
-+                id as isize,
-+                instance,
-+                std::ptr::null(),
-+            );
-+            SendMessageW(c, WM_SETFONT, font as usize, 1);
-+            c
-+        };
-+        let preview = match words {
-+            [one] => format!("「{one}」加到："),
-+            [first, ..] => format!("「{first}」等 {} 个词加到：", words.len()),
-+            [] => "加到：".to_string(),
-+        };
-+        child("STATIC", &preview, 0, [12, 10, WIDTH - 24, 22], 0);
-+        let default = chooser.default;
-+        let mut focus = 0;
-+        let mut y = 38;
-+        for (i, book) in books.iter().enumerate() {
-+            let kind = if i == default { BS_DEFPUSHBUTTON } else { 0 };
-+            let button = child(
-+                "BUTTON",
-+                &format!("人名：{book}"),
-+                kind | WS_TABSTOP,
-+                [12, y, WIDTH - 24, 28],
-+                ID_BOOK_BASE + i,
-+            );
-+            if i == default {
-+                focus = button;
-+            }
-+            y += 34;
-+        }
-+        let kind = if default == books.len() {
-+            BS_DEFPUSHBUTTON
-+        } else {
-+            0
-+        };
-+        let new_button = child(
-+            "BUTTON",
-+            "新建小说…",
-+            kind | WS_TABSTOP,
-+            [12, y, WIDTH - 24, 28],
-+            ID_NEW,
-+        );
-+        if default == books.len() {
-+            focus = new_button;
-+        }
-+        y += 34;
-+        child(
-+            "BUTTON",
-+            "通用词",
-+            WS_TABSTOP,
-+            [12, y, WIDTH - 24, 28],
-+            ID_COMMON,
-+        );
-+        child(
-+            "STATIC",
-+            "回车 = 默认，Tab 切换，Esc 取消",
-+            0,
-+            [12, y + 36, WIDTH - 24, 20],
-+            0,
-+        );
-+
-+        let mut choice = Box::new(Choice {
-+            picked: None,
-+            default,
-+            count: books.len(),
-+        });
-+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *choice as *mut Choice as isize);
-+        ShowWindow(hwnd, 5); // SW_SHOW
-+        SetForegroundWindow(hwnd);
-+        SetFocus(focus);
-+
-+        let mut msg = Msg::default();
-+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
-+            // 回车按当前焦点所在的按钮算。
-+            if msg.message == WM_KEYDOWN && msg.wparam == 0x0D {
-+                SendMessageW(GetFocus(), BM_CLICK, 0, 0);
-+                continue;
-+            }
-+            if IsDialogMessageW(hwnd, &msg) == 0 {
-+                TranslateMessage(&msg);
-+                DispatchMessageW(&msg);
-+            }
-+        }
-+        DeleteObject(font);
-+        (choice.picked, previous)
-+    }
-+}
-+
-+unsafe extern "system" fn chooser_proc(
-+    hwnd: Hwnd,
-+    msg: u32,
-+    wparam: usize,
-+    lparam: isize,
-+) -> isize {
-+    // SAFETY: 该指针要么为 0，要么指向 `run_chooser` 里活到消息循环结束的 Choice。
-+    let choice = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Choice).as_mut() };
-+    let id = wparam & 0xFFFF;
-+    match (msg, choice) {
-+        (WM_COMMAND, Some(c)) => {
-+            c.picked = match id {
-+                ID_COMMON => Some(Picked::Common),
-+                ID_NEW => Some(Picked::NewBook),
-+                ID_OK if c.default < c.count => Some(Picked::Book(c.default)),
-+                ID_OK => Some(Picked::NewBook),
-+                ID_CANCEL => None,
-+                i if i >= ID_BOOK_BASE => Some(Picked::Book(i - ID_BOOK_BASE)),
-+                _ => return 0,
-+            };
-+            // SAFETY: 关闭本窗口。
-+            unsafe { DestroyWindow(hwnd) };
-+            0
-+        }
-+        (WM_CLOSE, _) => {
-+            // SAFETY: 同上。
-+            unsafe { DestroyWindow(hwnd) };
-+            0
-+        }
-+        (WM_DESTROY, _) => {
-+            // SAFETY: 结束本线程的消息循环。
-+            unsafe { PostQuitMessage(0) };
-+            0
-+        }
-+        // SAFETY: 其余消息交给系统默认处理。
-+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-+    }
-+}
-+
-+fn restore_foreground(previous: Hwnd) {
-+    if previous != 0 {
-+        // SAFETY: 只是请求置前，句柄失效时系统返回失败。
-+        unsafe { SetForegroundWindow(previous) };
-+    }
-+}
-+
-+/// 书名输入框是否开着。
-+static NAMING: AtomicBool = AtomicBool::new(false);
-+
-+struct NameState {
-+    input: Hwnd,
-+    hint: Hwnd,
-+    name: Option<String>,
-+}
-+
-+/// 面板「新建小说」：问书名，建好后只勾这一本。立即返回。
-+pub(super) fn new_book(coordinator: Weak<Coordinator>) {
-+    let spawned = std::thread::Builder::new()
-+        .name("novel-new-book".into())
-+        .spawn(move || {
-+            // SAFETY: 读取当前前台窗口。
-+            let previous = unsafe { GetForegroundWindow() };
-+            let Some(name) = ask_book_name(previous) else {
-+                return;
-+            };
-+            let Some(c) = coordinator.upgrade() else {
-+                return;
-+            };
-+            match c.novel_new_book(&name, true) {
-+                Ok((book, existed)) => {
-+                    let mut msg = if existed {
-+                        format!("《{book}》已经有了，已勾选")
-+                    } else {
-+                        format!("已新建《{book}》并勾选")
-+                    };
-+                    if c.novel_chooser().is_none() {
-+                        msg.push_str("；打开「小说人名模式」后生效");
-+                    }
-+                    c.toast_sheet_word(&msg, ToastKind::Success);
-+                }
-+                Err(why) => c.toast_sheet_word(&why, ToastKind::Error),
-+            }
-+        });
-+    if let Err(e) = spawned {
-+        warn!("sheet-word: 起书名窗口线程失败: {e}");
-+    }
-+}
-+
-+/// 弹小框问书名，阻塞到关闭；取消返回 `None`。关闭后把焦点还给 `previous`。
-+fn ask_book_name(previous: Hwnd) -> Option<String> {
-+    if NAMING.swap(true, Ordering::AcqRel) {
-+        return None;
-+    }
-+    let name = run_name_dialog();
-+    NAMING.store(false, Ordering::Release);
-+    restore_foreground(previous);
-+    name
-+}
-+
-+fn run_name_dialog() -> Option<String> {
-+    let class = wide("WindInputBookName");
-+    let title = wide("新建小说");
-+    const WIDTH: i32 = 320;
-+    const HEIGHT: i32 = 140;
-+    // SAFETY: 同 `run`：字符串活到调用结束，`state` 活到消息循环结束。
-+    unsafe {
-+        let instance = GetModuleHandleW(std::ptr::null());
-+        let wc = WndClassW {
-+            style: 0,
-+            wnd_proc: Some(name_proc),
-+            cls_extra: 0,
-+            wnd_extra: 0,
-+            instance,
-+            icon: 0,
-+            cursor: LoadCursorW(0, 32512 as *const u16), // IDC_ARROW
-+            background: 16,                              // COLOR_BTNFACE + 1
-+            menu_name: std::ptr::null(),
-+            class_name: class.as_ptr(),
-+        };
-+        RegisterClassW(&wc);
-+        let style = WS_CAPTION | WS_SYSMENU;
-+        let hwnd = CreateWindowExW(
-+            WS_EX_TOPMOST,
-+            class.as_ptr(),
-+            title.as_ptr(),
-+            style,
-+            0,
-+            0,
-+            WIDTH,
-+            HEIGHT,
-+            0,
-+            0,
-+            instance,
-+            std::ptr::null(),
-+        );
-+        if hwnd == 0 {
-+            warn!("sheet-word: 建书名窗口失败");
-+            return None;
-+        }
-+        let dpi = GetDpiForWindow(hwnd).max(96);
-+        let px = |v: i32| v * dpi as i32 / 96;
-+        let mut frame = Rect {
-+            left: 0,
-+            top: 0,
-+            right: px(WIDTH),
-+            bottom: px(HEIGHT),
-+        };
-+        AdjustWindowRectExForDpi(&mut frame, style, 0, WS_EX_TOPMOST, dpi);
-+        let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
-+        let mut work = Rect::default();
-+        SystemParametersInfoW(0x0030, 0, (&mut work as *mut Rect).cast(), 0); // SPI_GETWORKAREA
-+        let x = (work.left + work.right - w) / 2;
-+        let y = (work.top + work.bottom - h) / 2;
-+        SetWindowPos(hwnd, -1, x, y, w, h, 0);
-+
-+        let face = wide("Microsoft YaHei UI");
-+        let font = CreateFontW(-px(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-+        let child = |kind: &str, text: &str, style: u32, r: [i32; 4], id: usize| {
-+            let (kind, text) = (wide(kind), wide(text));
-+            let c = CreateWindowExW(
-+                0,
-+                kind.as_ptr(),
-+                text.as_ptr(),
-+                WS_CHILD | WS_VISIBLE | style,
-+                px(r[0]),
-+                px(r[1]),
-+                px(r[2]),
-+                px(r[3]),
-+                hwnd,
-+                id as isize,
-+                instance,
-+                std::ptr::null(),
-+            );
-+            SendMessageW(c, WM_SETFONT, font as usize, 1);
-+            c
-+        };
-+        child("STATIC", "书名（可打字或粘贴）：", 0, [12, 10, 296, 20], 0);
-+        let input = child(
-+            "EDIT",
-+            "",
-+            WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
-+            [12, 34, 296, 26],
-+            0,
-+        );
-+        let hint = child("STATIC", "", 0, [12, 66, 296, 20], 0);
-+        child(
-+            "BUTTON",
-+            "确定",
-+            BS_DEFPUSHBUTTON | WS_TABSTOP,
-+            [122, 96, 88, 28],
-+            ID_OK,
-+        );
-+        child("BUTTON", "取消", WS_TABSTOP, [220, 96, 88, 28], ID_CANCEL);
-+
-+        let mut state = Box::new(NameState {
-+            input,
-+            hint,
-+            name: None,
-+        });
-+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut NameState as isize);
-+        ShowWindow(hwnd, 5); // SW_SHOW
-+        SetForegroundWindow(hwnd);
-+        SetFocus(input);
-+
-+        let mut msg = Msg::default();
-+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
-+            if IsDialogMessageW(hwnd, &msg) == 0 {
-+                TranslateMessage(&msg);
-+                DispatchMessageW(&msg);
-+            }
-+        }
-+        DeleteObject(font);
-+        state.name
-+    }
-+}
-+
-+unsafe extern "system" fn name_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
-+    // SAFETY: 该指针要么为 0，要么指向 `run_name_dialog` 里活到消息循环结束的 NameState。
-+    let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NameState).as_mut() };
-+    match (msg, state) {
-+        (WM_COMMAND, Some(s)) if wparam & 0xFFFF == ID_OK => {
-+            match clean_book_name(&get_text(s.input)) {
-+                Ok(name) => {
-+                    s.name = Some(name);
-+                    // SAFETY: 关闭本窗口。
-+                    unsafe { DestroyWindow(hwnd) };
-+                }
-+                Err(why) => set_text(s.hint, &why),
-+            }
-+            0
-+        }
-+        (WM_COMMAND, _) if wparam & 0xFFFF == ID_CANCEL => {
-+            // SAFETY: 同上。
-+            unsafe { DestroyWindow(hwnd) };
++            // SAFETY: lparam 来自 `submit` 里的 Box::into_raw，只送达一次。
++            let done = unsafe { Box::from_raw(lparam as *mut Done) };
++            finish(s, *done);
 +            0
 +        }
 +        (WM_CLOSE, _) => {
@@ -14740,10 +15332,10 @@ index 9b9ff82..0855189 100644
      UpdateToolbar(ToolbarState),
      /// 隐藏工具栏
 diff --git a/wind_input/crates/wind-ui-types/src/event.rs b/wind_input/crates/wind-ui-types/src/event.rs
-index 63edefc..f173b09 100644
+index 63edefc..eb4850a 100644
 --- a/wind_input/crates/wind-ui-types/src/event.rs
 +++ b/wind_input/crates/wind-ui-types/src/event.rs
-@@ -91,6 +91,10 @@ pub enum UiEvent {
+@@ -91,6 +91,12 @@ pub enum UiEvent {
      },
      /// 输入诊断 HUD 上右键：请求其上下文菜单（复制 / 显示分类 / 停止刷新 / 置顶）。
      RequestInputDiagMenu { x: i32, y: i32 },
@@ -14751,6 +15343,8 @@ index 63edefc..f173b09 100644
 +    WordFreqAction(crate::word_freq::WordFreqAction),
 +    /// 「码表工具」面板上的点击 / Esc。
 +    SheetPanelAction(crate::sheet_panel::SheetPanelAction),
++    /// 「码表工具」面板里书名框的屏幕矩形 [x, y, 宽, 高]（`None` = 该收起）。
++    SheetNameBox(Option<[i32; 4]>),
      /// 系统「浅色/深色模式」已切换（Win32 `WM_SETTINGCHANGE`/`ImmersiveColorSet`）。
      /// 协调器仅在 `ui.theme.style = "system"` 时据此重解析主题，其余明暗为用户显式指定。
      SystemThemeChanged,
@@ -15248,10 +15842,10 @@ index a9fd82b..29f109f 100644
          MenuCmd::OpenLogDir,
 diff --git a/wind_input/crates/wind-ui/src/sheet_panel_window.rs b/wind_input/crates/wind-ui/src/sheet_panel_window.rs
 new file mode 100644
-index 0000000..f6c7c8d
+index 0000000..c600024
 --- /dev/null
 +++ b/wind_input/crates/wind-ui/src/sheet_panel_window.rs
-@@ -0,0 +1,1199 @@
+@@ -0,0 +1,1256 @@
 +//! 自改版：「码表工具」面板（左侧分类、右侧内容），框架同 [`crate::word_freq_window`]。
 +//!
 +//! 版面由纯函数 [`layout`] 生成一份控件清单，画图和点击命中都用它，可单测。
@@ -15353,6 +15947,8 @@ index 0000000..f6c7c8d
 +    Fold,
 +    /// 清零时间的编辑框（`on` = 正在输入）。
 +    Input,
++    /// 书名框的占位。
++    NameBox,
 +    /// 「分 / 天 / 年」下拉的收起态（`on` = 已展开）。
 +    Drop,
 +    /// 下拉里的一项（`on` = 当前单位）。
@@ -15513,7 +16109,7 @@ index 0000000..f6c7c8d
 +        Some(A::ToggleNovelMode),
 +    );
 +    let hint = if v.novel_books.is_empty() {
-+        "还没有小说：点下面「新建小说」"
++        "还没有小说：在下面输入书名，回车新建"
 +    } else {
 +        "勾选当前在写的小说（可多选）"
 +    };
@@ -15541,23 +16137,34 @@ index 0000000..f6c7c8d
 +            Some(A::ToggleNovelBook(i as u8)),
 +        );
 +    }
++    // 书名框另有系统编辑框盖在上面（分层窗口装不了控件），这里只占位。
 +    out.push(item(
-+        Kind::Animated,
++        Kind::NameBox,
 +        LEFT,
 +        y0 + 340.0,
-+        100.0,
++        200.0,
 +        BTN_H,
-+        "新建小说",
++        "",
++        false,
++        None,
++    ));
++    out.push(item(
++        Kind::Animated,
++        LEFT + 208.0,
++        y0 + 340.0,
++        64.0,
++        BTN_H,
++        "新建",
 +        false,
 +        Some(A::NewNovelBook),
 +    ));
 +    out.push(item(
 +        Kind::Animated,
-+        LEFT + 108.0,
++        LEFT + 280.0,
 +        y0 + 340.0,
-+        180.0,
++        120.0,
 +        BTN_H,
-+        "打开小说模式文件夹",
++        "打开文件夹",
 +        false,
 +        Some(A::OpenNovelDir),
 +    ));
@@ -15884,6 +16491,10 @@ index 0000000..f6c7c8d
 +    dragging: bool,
 +    grab_dx: i32,
 +    grab_dy: i32,
++    /// 面板是否显示着。
++    shown: bool,
++    /// 上次报给协调器的书名框位置。
++    name_box: Option<[i32; 4]>,
 +    events: std::sync::mpsc::Sender<crate::manager::UiEvent>,
 +}
 +
@@ -15892,6 +16503,26 @@ index 0000000..f6c7c8d
 +        let _ = self
 +            .events
 +            .send(crate::manager::UiEvent::SheetPanelAction(a));
++    }
++
++    /// 把书名框的屏幕位置报出去；`raise` = 位置没变也报（让它回到面板上层）。
++    fn report_name_box(&mut self, raise: bool) {
++        let rect = self
++            .items
++            .iter()
++            .find(|i| i.kind == Kind::NameBox)
++            .filter(|_| self.shown)
++            .map(|i| {
++                let (wx, wy) = crate::input_diag_hud::window_origin(self.hwnd);
++                let px = |v: f32| (v * self.scale).round() as i32;
++                [wx + px(i.x), wy + px(i.y), px(i.w), px(i.h)]
++            });
++        if rect != self.name_box || (raise && rect.is_some()) {
++            self.name_box = rect;
++            let _ = self
++                .events
++                .send(crate::manager::UiEvent::SheetNameBox(rect));
++        }
 +    }
 +
 +    fn redraw(&mut self) {
@@ -15916,6 +16547,8 @@ index 0000000..f6c7c8d
 +        if let Err(e) = window.update() {
 +            tracing::warn!("SheetPanelWindow update failed: {}", e);
 +        }
++        drop(surface);
++        self.report_name_box(false);
 +    }
 +
 +    /// 结束输入；`force`（回车）或内容改过才提交。
@@ -16054,6 +16687,8 @@ index 0000000..f6c7c8d
 +            None => {}
 +        }
 +        self.redraw();
++        // 点击会把面板提到最上层，书名框要跟着回来。
++        self.report_name_box(true);
 +        self.start_timer();
 +    }
 +
@@ -16142,6 +16777,7 @@ index 0000000..f6c7c8d
 +                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
 +                        );
 +                    }
++                    self.report_name_box(false);
 +                    return Some(LRESULT(0));
 +                }
 +                let hover = self.at(lparam).filter(|&h| hit_slot(h).is_some());
@@ -16233,6 +16869,8 @@ index 0000000..f6c7c8d
 +            dragging: false,
 +            grab_dx: 0,
 +            grab_dy: 0,
++            shown: false,
++            name_box: None,
 +            events,
 +        }));
 +        surface.borrow().window.register_mouse(state.clone());
@@ -16273,12 +16911,21 @@ index 0000000..f6c7c8d
 +                .show_z(x, y, crate::window::ShowZOrder::Topmost);
 +            surface.window.focus();
 +            self.visible = true;
++            drop(surface);
++            let mut st = self.state.borrow_mut();
++            st.shown = true;
++            st.report_name_box(true);
 +        }
 +    }
 +
 +    pub fn hide(&mut self) {
 +        // 先放掉借用：隐藏窗口会同步回调 WM_KILLFOCUS。
-+        self.state.borrow_mut().reset();
++        {
++            let mut st = self.state.borrow_mut();
++            st.reset();
++            st.shown = false;
++            st.report_name_box(false);
++        }
 +        self.visible = false;
 +        self.surface.borrow().window.hide();
 +    }
@@ -16420,6 +17067,10 @@ index 0000000..f6c7c8d
 +                r(buf, i.x + 1.5, y + 1.5, i.w - 3.0, i.h - 3.0, bg, 4.5);
 +                text(buf, i.x + i.w * 0.5, y, i.h, &i.text, fg, true);
 +            }
++            Kind::NameBox => {
++                r(buf, i.x, i.y, i.w, i.h, BORDER, 6.0);
++                r(buf, i.x + 1.0, i.y + 1.0, i.w - 2.0, i.h - 2.0, WHITE, 5.0);
++            }
 +            Kind::Input => {
 +                let edge = if i.on { BLUE } else { OFF };
 +                r(buf, i.x, i.y + 2.0, i.w, i.h - 4.0, edge, 4.0);
@@ -16453,10 +17104,10 @@ index 0000000..f6c7c8d
 +mod tests;
 diff --git a/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs b/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs
 new file mode 100644
-index 0000000..15a3359
+index 0000000..d990019
 --- /dev/null
 +++ b/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,199 @@
 +use super::*;
 +
 +fn view(tab: T) -> SheetPanelView {
@@ -16654,6 +17305,7 @@ index 0000000..15a3359
 +    assert_eq!(switches, 9);
 +    assert!(items.iter().any(|i| i.action == Some(A::OpenNovelDir)));
 +    assert!(items.iter().any(|i| i.action == Some(A::NewNovelBook)));
++    assert!(items.iter().any(|i| i.kind == Kind::NameBox));
 +}
 diff --git a/wind_input/crates/wind-ui/src/toolbar.rs b/wind_input/crates/wind-ui/src/toolbar.rs
 index 281b9eb..9e1cc1a 100644
