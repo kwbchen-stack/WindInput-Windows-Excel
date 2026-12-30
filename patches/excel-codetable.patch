@@ -1160,10 +1160,10 @@ index d5a0ff3..0590055 100644
      /// # 为什么只在 `display` 为空时看开关
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
 new file mode 100644
-index 0000000..01ec51c
+index 0000000..03bb2fe
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
-@@ -0,0 +1,902 @@
+@@ -0,0 +1,1013 @@
 +//! 自改版：小说人名模式。
 +//!
 +//! 主码表旁的「小说模式」文件夹里，一本书一个子文件夹：
@@ -1321,6 +1321,80 @@ index 0000000..01ec51c
 +            ),
 +        );
 +        write_atomic(&Self::path(root, pc), &t.to_string())
++    }
++}
++
++/// 校验书名（要拿来当文件夹名）。
++pub(crate) fn clean_book_name(raw: &str) -> Result<String, String> {
++    const BAD: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
++    let name = raw.trim().trim_start_matches('\u{feff}');
++    if name.is_empty() {
++        return Err("书名是空的".to_string());
++    }
++    if name.chars().any(|c| c.is_control() || BAD.contains(&c)) {
++        return Err("书名不能含 \\ / : * ? \" < > |".to_string());
++    }
++    // 点开头的文件夹不列出；结尾的点会被 Windows 去掉。
++    if name.starts_with('.') || name.ends_with('.') {
++        return Err("书名开头和结尾不能是「.」".to_string());
++    }
++    let stem = name
++        .split('.')
++        .next()
++        .unwrap_or("")
++        .trim()
++        .to_ascii_uppercase();
++    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
++        || (stem.len() == 4
++            && (stem.starts_with("COM") || stem.starts_with("LPT"))
++            && stem.ends_with(|c: char| c.is_ascii_digit()));
++    if device {
++        return Err("这个名字被系统占用，请换一个".to_string());
++    }
++    if name.chars().count() > 40 {
++        return Err("书名最多 40 个字".to_string());
++    }
++    Ok(name.to_string())
++}
++
++/// 新建一本书。返回 (文件夹名, 是否本来就有)；不区分大小写（Windows 文件系统如此）。
++pub(crate) fn create_book(root: &Path, name: &str) -> std::io::Result<(String, bool)> {
++    let lower = name.to_lowercase();
++    if let Some(old) = list_books(root)
++        .into_iter()
++        .find(|b| b.to_lowercase() == lower)
++    {
++        return Ok((old, true));
++    }
++    std::fs::create_dir_all(root.join(name))?;
++    let file = root.join(name).join(NAMES_FILE);
++    if !file.exists() {
++        std::fs::write(file, "")?;
++    }
++    Ok((name.to_string(), false))
++}
++
++/// 加词时「加到哪里」列的书。
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct Chooser {
++    /// 勾了书就列勾选的，没勾就列全部。
++    pub books: Vec<String>,
++    /// 默认项下标；等于 `books.len()` = 「新建小说」。
++    pub default: usize,
++}
++
++impl Chooser {
++    /// `selected` 按勾选顺序，默认最后勾的；`books` 按最近改动排，默认第一本。
++    pub(crate) fn new(selected: &[String], books: &[String]) -> Self {
++        if selected.is_empty() {
++            let books: Vec<String> = books.iter().take(MAX_BOOKS).cloned().collect();
++            Chooser { books, default: 0 }
++        } else {
++            Chooser {
++                books: selected.to_vec(),
++                default: selected.len() - 1,
++            }
++        }
 +    }
 +}
 +
@@ -1867,14 +1941,51 @@ index 0000000..01ec51c
 +        }
 +    }
 +
-+    /// 加词时能选的书（勾选顺序，最后一个是默认）；模式关着或没勾则为空。
-+    pub(crate) fn novel_targets(&self) -> Vec<String> {
++    /// 加词时的去处列表；模式关着则为 `None`（直接进待加词）。
++    pub(crate) fn novel_chooser(&self) -> Option<Chooser> {
 +        let data = self.novel_data();
-+        if data.settings.enabled {
-+            data.settings.selected.clone()
-+        } else {
-+            Vec::new()
++        data.settings
++            .enabled
++            .then(|| Chooser::new(&data.settings.selected, &data.books))
++    }
++
++    /// 勾上这本书（已勾则不动）。
++    pub(crate) fn novel_select_book(&self, book: &str) {
++        if self
++            .novel_data()
++            .settings
++            .selected
++            .iter()
++            .any(|b| b == book)
++        {
++            return;
 +        }
++        let book = book.to_string();
++        self.novel_change_settings(move |s, _| {
++            if !s.selected.contains(&book) {
++                s.selected.push(book);
++            }
++        });
++    }
++
++    /// 新建（或认出同名的）一本书并勾上；`only` = 取消其他勾选。
++    pub(crate) fn novel_new_book(&self, raw: &str, only: bool) -> Result<(String, bool), String> {
++        let name = clean_book_name(raw)?;
++        let (root, _) = self.novel_root().ok_or("当前没有 Excel 码表")?;
++        let (book, existed) = create_book(&root, &name).map_err(|e| {
++            warn!("novel: 新建小说失败: {e}");
++            format!("新建小说失败：{e}")
++        })?;
++        let chosen = book.clone();
++        self.novel_change_settings(move |s, _| {
++            if only {
++                s.selected.clear();
++            }
++            if !s.selected.contains(&chosen) {
++                s.selected.push(chosen);
++            }
++        });
++        Ok((book, existed))
 +    }
 +
 +    /// 把一批名字加进某本书。会阻塞，只在后台线程调用。
@@ -2068,10 +2179,10 @@ index 0000000..01ec51c
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs
 new file mode 100644
-index 0000000..36bb91d
+index 0000000..84fdb24
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,190 @@
 +use super::*;
 +
 +/// 假的取码器：按字数给固定编码；`table` 里的词算「码表已有」。
@@ -2237,6 +2348,30 @@ index 0000000..36bb91d
 +    for bad in ["张", "·张三", "Tom", "张 三", ""] {
 +        assert!(clean_name(bad).is_err(), "{bad}");
 +    }
++}
++
++#[test]
++fn a_new_book_is_created_once_and_bad_titles_are_refused() {
++    let dir = root("create", &[], false, &[]);
++    assert_eq!(create_book(&dir, "Abc").unwrap(), ("Abc".into(), false));
++    assert_eq!(create_book(&dir, "abc").unwrap(), ("Abc".into(), true));
++    assert!(dir.join("Abc").join(NAMES_FILE).is_file());
++    assert_eq!(clean_book_name(" 第一部 ").unwrap(), "第一部");
++    for bad in ["", "a/b", "甲?", ".甲", "甲.", "con", "COM1"] {
++        assert!(clean_book_name(bad).is_err(), "{bad}");
++    }
++}
++
++#[test]
++fn chooser_lists_checked_books_or_all_of_them() {
++    let all: Vec<String> = ["新", "中", "旧"].map(String::from).to_vec();
++    let checked: Vec<String> = ["旧", "中"].map(String::from).to_vec();
++    let c = Chooser::new(&checked, &all);
++    assert_eq!((c.books, c.default), (checked, 1));
++    let c = Chooser::new(&[], &all);
++    assert_eq!((c.books, c.default), (all, 0));
++    let c = Chooser::new(&[], &[]);
++    assert_eq!((c.books.len(), c.default), (0, 0));
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/push_config.rs b/wind_input/crates/wind-coordinator/src/coordinator/push_config.rs
 index 9e090ad..e731eac 100644
@@ -4720,10 +4855,10 @@ index 0000000..a5859c8
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..4dee320
+index 0000000..1ec8f26
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,1246 @@
+@@ -0,0 +1,1261 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -4969,6 +5104,21 @@ index 0000000..4dee320
 +        let c = Coordinator::new_headless_with_store(cfg, Some(data.as_path()), store);
 +        assert!(c.engine_mgr.prewarm_schema(&id));
 +        let original = std::fs::read(&xlsx).unwrap();
++        c.novel_reload();
++
++        // 新建小说后加词进那本书；取消勾选后照样弹窗列全部书。
++        let (made, existed) = c.novel_new_book("乙书", false).unwrap();
++        assert!(!existed && c.novel_chooser().unwrap().books == ["甲书", "乙书"]);
++        let batch = c.add_words_to(Some(&made), &["三风".to_string()]);
++        assert_eq!(batch.added.len(), 1);
++        // 下标先取出来：参数里拿着 novel_data 的锁去调开关会死锁。
++        for name in [made.as_str(), "甲书"] {
++            let at = c.novel_data().books.iter().position(|b| b == name);
++            c.toggle_novel_book(at.unwrap());
++        }
++        assert_eq!(c.novel_chooser().unwrap().books.len(), 2);
++        c.add_words_to(Some("甲书"), &["张三".to_string()]);
++        assert_eq!(c.novel_chooser().unwrap().books, ["甲书"]);
 +        c.novel_reload();
 +
 +        assert_eq!(type_code(&c, "xtdg"), ["甲词", "张三"]);
@@ -5972,10 +6122,10 @@ index 0000000..4dee320
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
 new file mode 100644
-index 0000000..f76bdb0
+index 0000000..ab6db51
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_panel.rs
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,232 @@
 +//! 自改版：「码表工具」面板的数据与动作。窗口在 `wind_ui::sheet_panel_window`。
 +//!
 +//! 只做界面：开关和动作全部调用原菜单用的函数。面板开着时，配置、未保存个数、
@@ -6177,6 +6327,7 @@ index 0000000..f76bdb0
 +            A::ToggleNovelMode => self.toggle_novel_mode(),
 +            A::ToggleNovelBook(i) => self.toggle_novel_book(usize::from(i)),
 +            A::OpenNovelDir => self.open_novel_dir(),
++            A::NewNovelBook => self.ask_new_novel_book(),
 +            A::Close => {
 +                self.close_sheet_panel();
 +                return;
@@ -6190,6 +6341,7 @@ index 0000000..f76bdb0
 +                | A::OpenSortTool
 +                | A::OpenWordFreq
 +                | A::OpenNovelDir
++                | A::NewNovelBook
 +        ) {
 +            self.close_sheet_panel();
 +            return;
@@ -7210,10 +7362,10 @@ index 0000000..78832ab
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
-index 0000000..aaf1e3b
+index 0000000..00ff7ac
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
-@@ -0,0 +1,544 @@
+@@ -0,0 +1,557 @@
 +//! 快捷加词到 Excel 码表（自改版）：在任意程序里选中文字按 `Ctrl+Alt+I`（系统全局热键），词记进 Excel 旁边的「待加词.txt」。
 +//!
 +//! 为什么不直接改 Excel：码表文件很大，每次打开都很慢，而且 Excel 开着时文件被占用。
@@ -7471,6 +7623,16 @@ index 0000000..aaf1e3b
 +        batch
 +    }
 +
++    /// 面板「新建小说」：弹框问书名，建好后只勾这一本。
++    pub(crate) fn ask_new_novel_book(&self) {
++        #[cfg(windows)]
++        if let Some(weak) = self.self_weak.get().cloned() {
++            window::new_book(weak);
++        }
++        #[cfg(not(windows))]
++        self.toast_sheet_word("新建小说目前只支持 Windows", ToastKind::Error);
++    }
++
 +    /// 菜单「快捷加词」：打开编辑框窗口（已打开就切到前面）。
 +    pub(crate) fn open_sheet_word_window(&self) {
 +        #[cfg(windows)]
@@ -7640,29 +7802,32 @@ index 0000000..aaf1e3b
 +            self.toast_sheet_word("没有取到文字（请先选中或复制要加的词）", ToastKind::Error);
 +            return;
 +        }
-+        // 小说模式开着且勾了书：先弹窗选去处。
-+        let books = self.novel_targets();
-+        if !books.is_empty() {
-+            self.choose_word_target(books, words);
++        // 小说模式开着：先弹窗选去处。
++        if let Some(chooser) = self.novel_chooser() {
++            self.choose_word_target(chooser, words);
 +            return;
 +        }
 +        self.add_words_and_toast(None, &words);
 +    }
 +
 +    /// 弹出「加到哪里」小窗（回车 = 默认书，Esc = 取消）。
-+    fn choose_word_target(&self, books: Vec<String>, words: Vec<String>) {
++    fn choose_word_target(&self, chooser: super::novel::Chooser, words: Vec<String>) {
 +        #[cfg(windows)]
 +        if let Some(weak) = self.self_weak.get().cloned() {
-+            window::choose(weak, books, words);
++            window::choose(weak, chooser, words);
 +        }
 +        #[cfg(not(windows))]
-+        let _ = (books, words);
++        let _ = (chooser, words);
 +    }
 +
 +    /// `book` = 加到那本书的人名；`None` = 通用词（待加词）。会阻塞，只在后台线程调用。
 +    pub(crate) fn add_words_to(&self, book: Option<&str>, words: &[String]) -> SheetBatch {
 +        match book {
-+            Some(b) => self.add_novel_names(b, words),
++            Some(b) => {
++                let batch = self.add_novel_names(b, words);
++                self.novel_select_book(b);
++                batch
++            }
 +            None => self.add_sheet_words(words),
 +        }
 +    }
@@ -7930,16 +8095,17 @@ index 0000000..86a9652
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs
 new file mode 100644
-index 0000000..987798f
+index 0000000..73d4576
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word_window.rs
-@@ -0,0 +1,707 @@
+@@ -0,0 +1,1035 @@
 +//! 「快捷加词」窗口（自改版）：托盘菜单打开，多行编辑框里输入或粘贴一个或多个词，
 +//! 点「确认」或按 `Ctrl+Enter` 一次加入；窗口不关，只留下失败的词。
 +//!
 +//! 用系统原生控件（EDIT / BUTTON），在自己的线程里跑消息循环；加词在另一个线程做，
 +//! 做完用 [`WM_DONE`] 把结果送回窗口。Win32 接口在本文件内直接声明。
 +
++use std::cell::RefCell;
 +use std::ffi::c_void;
 +use std::sync::Weak;
 +use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -7948,6 +8114,8 @@ index 0000000..987798f
 +
 +use super::{SheetBatch, split_words};
 +use crate::coordinator::Coordinator;
++use crate::coordinator::novel::{Chooser, clean_book_name};
++use wind_ui_types::ToastKind;
 +
 +type Hwnd = isize;
 +type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
@@ -8075,8 +8243,9 @@ index 0000000..987798f
 +const CB_ADDSTRING: u32 = 0x0143;
 +const CB_GETCURSEL: u32 = 0x0147;
 +const CB_SETCURSEL: u32 = 0x014E;
++const CB_RESETCONTENT: u32 = 0x014B;
 +const CBS_DROPDOWNLIST: u32 = 0x0003;
-+/// 后台线程加完词后发给窗口；lparam 是 `Box<SheetBatch>` 的裸指针。
++/// 后台线程加完词后发给窗口；lparam 是 `Box<Done>` 的裸指针，0 = 用户取消。
 +const WM_DONE: u32 = 0x8000 + 1;
 +
 +const WS_CHILD: u32 = 0x4000_0000;
@@ -8089,6 +8258,7 @@ index 0000000..987798f
 +const WS_EX_TOPMOST: u32 = 0x0000_0008;
 +const ES_MULTILINE: u32 = 0x0004;
 +const ES_AUTOVSCROLL: u32 = 0x0040;
++const ES_AUTOHSCROLL: u32 = 0x0080;
 +const ES_READONLY: u32 = 0x0800;
 +const ES_WANTRETURN: u32 = 0x1000;
 +const BS_DEFPUSHBUTTON: u32 = 0x0001;
@@ -8112,9 +8282,39 @@ index 0000000..987798f
 +    input: Hwnd,
 +    result: Hwnd,
 +    ok: Hwnd,
-+    /// 小说模式开着时的「加到」下拉框（否则 0），选项为 `books` 再加「通用词」。
++    /// 小说模式开着时的「加到」下拉框（否则 0），选项为各书、「新建小说…」、「通用词」。
 +    target: Hwnd,
-+    books: Vec<String>,
++    books: RefCell<Vec<String>>,
++}
++
++/// 后台线程交回的结果。
++struct Done {
++    batch: SheetBatch,
++    /// 加到了哪本书（下拉框据此刷新）。
++    book: Option<String>,
++}
++
++/// 加词的去处。
++enum Target {
++    Common,
++    Book(String),
++    NewBook,
++}
++
++fn fill_target(combo: Hwnd, books: &[String], selected: usize) {
++    let items = books
++        .iter()
++        .map(|b| format!("人名：{b}"))
++        .chain(["新建小说…".to_string(), "通用词".to_string()]);
++    // SAFETY: 本线程自己的控件；每条字符串以 0 结尾且活到调用结束。
++    unsafe {
++        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
++        for name in items {
++            let w = wide(&name);
++            SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as isize);
++        }
++        SendMessageW(combo, CB_SETCURSEL, selected, 0);
++    }
 +}
 +
 +fn wide(s: &str) -> Vec<u16> {
@@ -8248,12 +8448,9 @@ index 0000000..987798f
 +            0,
 +        );
 +        let multiline = WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL;
-+        let books = coordinator
-+            .upgrade()
-+            .map(|c| c.novel_targets())
-+            .unwrap_or_default();
++        let chooser = coordinator.upgrade().and_then(|c| c.novel_chooser());
 +        // 有下拉框时编辑框矮一些，把位置让出来。
-+        let input_height = if books.is_empty() { 140 } else { 108 };
++        let input_height = if chooser.is_none() { 140 } else { 108 };
 +        let input = child(
 +            "EDIT",
 +            "",
@@ -8262,7 +8459,8 @@ index 0000000..987798f
 +            0,
 +        );
 +        let mut target = 0;
-+        if !books.is_empty() {
++        let mut books = Vec::new();
++        if let Some(chooser) = chooser {
 +            child("STATIC", "加到：", 0, [12, 152, 48, 20], 0);
 +            target = child(
 +                "COMBOBOX",
@@ -8271,14 +8469,8 @@ index 0000000..987798f
 +                [62, 148, 286, 220],
 +                0,
 +            );
-+            for name in books.iter().map(|b| format!("人名：{b}")) {
-+                let w = wide(&name);
-+                SendMessageW(target, CB_ADDSTRING, 0, w.as_ptr() as isize);
-+            }
-+            let common = wide("通用词");
-+            SendMessageW(target, CB_ADDSTRING, 0, common.as_ptr() as isize);
-+            // 默认最后勾选的那本。
-+            SendMessageW(target, CB_SETCURSEL, books.len() - 1, 0);
++            fill_target(target, &chooser.books, chooser.default);
++            books = chooser.books;
 +        }
 +        SendMessageW(input, EM_SETLIMITTEXT, 0, 0);
 +        let ok = child(
@@ -8303,7 +8495,7 @@ index 0000000..987798f
 +            result,
 +            ok,
 +            target,
-+            books,
++            books: RefCell::new(books),
 +        });
 +        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut State as isize);
 +        CURRENT.store(hwnd, Ordering::Release);
@@ -8337,15 +8529,19 @@ index 0000000..987798f
 +        return;
 +    }
 +    set_text(state.result, "正在加入…");
-+    let book = (state.target != 0)
-+        .then(|| {
-+            // SAFETY: 本线程自己的控件。
-+            let at = unsafe { SendMessageW(state.target, CB_GETCURSEL, 0, 0) };
-+            usize::try_from(at)
-+                .ok()
-+                .and_then(|i| state.books.get(i).cloned())
-+        })
-+        .flatten();
++    let mut target = Target::Common;
++    if state.target != 0 {
++        // SAFETY: 本线程自己的控件。
++        let at = unsafe { SendMessageW(state.target, CB_GETCURSEL, 0, 0) };
++        let books = state.books.borrow();
++        if let Ok(i) = usize::try_from(at) {
++            if let Some(b) = books.get(i) {
++                target = Target::Book(b.clone());
++            } else if i == books.len() {
++                target = Target::NewBook;
++            }
++        }
++    }
 +    // SAFETY: 本线程自己的控件。
 +    unsafe {
 +        SendMessageW(state.input, EM_SETREADONLY, 1, 0);
@@ -8358,29 +8554,67 @@ index 0000000..987798f
 +            let Some(c) = coordinator.upgrade() else {
 +                return;
 +            };
-+            let batch = Box::into_raw(Box::new(c.add_words_to(book.as_deref(), &words)));
++            let book = match target {
++                Target::Common => Ok(None),
++                Target::Book(b) => Ok(Some(b)),
++                Target::NewBook => match ask_book_name(hwnd) {
++                    Some(name) => c.novel_new_book(&name, false).map(|(b, _)| Some(b)),
++                    None => {
++                        // SAFETY: 窗口已关时只是投递失败。
++                        unsafe { PostMessageW(hwnd, WM_DONE, 0, 0) };
++                        return;
++                    }
++                },
++            };
++            let done = match book {
++                Ok(book) => Done {
++                    batch: c.add_words_to(book.as_deref(), &words),
++                    book,
++                },
++                Err(why) => {
++                    let mut batch = SheetBatch::default();
++                    batch.failed = words.iter().map(|w| (w.clone(), why.clone())).collect();
++                    Done { batch, book: None }
++                }
++            };
++            let done = Box::into_raw(Box::new(done));
 +            // SAFETY: 送达后由窗口过程收回所有权；送不到（窗口已关）就在这里收回。
 +            unsafe {
-+                if PostMessageW(hwnd, WM_DONE, 0, batch as isize) == 0 {
-+                    drop(Box::from_raw(batch));
++                if PostMessageW(hwnd, WM_DONE, 0, done as isize) == 0 {
++                    drop(Box::from_raw(done));
 +                }
 +            }
 +        });
 +    if let Err(e) = spawned {
 +        warn!("sheet-word: 起加词线程失败: {e}");
-+        finish(state, None);
++        set_text(state.result, "加词失败，请重试。");
++        unlock(state);
 +    }
 +}
 +
-+/// 解锁界面并显示结果；`None` = 没能开始。
-+fn finish(state: &State, batch: Option<SheetBatch>) {
-+    match batch {
-+        Some(b) => {
-+            set_text(state.input, &b.remaining_text());
-+            set_text(state.result, &b.report());
++/// 解锁界面并显示结果；`None` = 在书名框里取消了。
++fn finish(state: &State, done: Option<Done>) {
++    match done {
++        Some(d) => {
++            set_text(state.input, &d.batch.remaining_text());
++            set_text(state.result, &d.batch.report());
++            let chooser = state.coordinator.upgrade().and_then(|c| c.novel_chooser());
++            if let (Some(book), Some(mut chooser)) = (d.book, chooser) {
++                if !chooser.books.contains(&book) {
++                    chooser.books.push(book.clone());
++                }
++                if let Some(at) = chooser.books.iter().position(|b| *b == book) {
++                    fill_target(state.target, &chooser.books, at);
++                    *state.books.borrow_mut() = chooser.books;
++                }
++            }
 +        }
-+        None => set_text(state.result, "加词失败，请重试。"),
++        None => set_text(state.result, "已取消，没有加词。"),
 +    }
++    unlock(state);
++}
++
++fn unlock(state: &State) {
 +    // SAFETY: 本线程自己的控件。
 +    unsafe {
 +        SendMessageW(state.input, EM_SETREADONLY, 0, 0);
@@ -8403,9 +8637,9 @@ index 0000000..987798f
 +            0
 +        }
 +        (WM_DONE, Some(s)) => {
-+            // SAFETY: lparam 来自 `submit` 里的 Box::into_raw，只送达一次。
-+            let batch = unsafe { Box::from_raw(lparam as *mut SheetBatch) };
-+            finish(s, Some(*batch));
++            // SAFETY: 非 0 的 lparam 来自 `submit` 里的 Box::into_raw，只送达一次。
++            let done = (lparam != 0).then(|| *unsafe { Box::from_raw(lparam as *mut Done) });
++            finish(s, done);
 +            0
 +        }
 +        (WM_CLOSE, _) => {
@@ -8429,27 +8663,56 @@ index 0000000..987798f
 +const ID_BOOK_BASE: usize = 100;
 +/// 「通用词」按钮。
 +const ID_COMMON: usize = 99;
++/// 「新建小说…」按钮。
++const ID_NEW: usize = 98;
 +
 +/// 选中的结果：由窗口过程写入，消息循环结束后读取。
 +struct Choice {
-+    /// `Some(None)` = 通用词；`Some(Some(i))` = 第 i 本书。
-+    picked: Option<Option<usize>>,
++    picked: Option<Picked>,
++    /// 回车的默认项；等于 `count` = 「新建小说」。
 +    default: usize,
++    count: usize,
++}
++
++#[derive(Clone, Copy)]
++enum Picked {
++    Common,
++    Book(usize),
++    NewBook,
 +}
 +
 +/// 快捷键加词时选去处。立即返回；选完在后台加词。已开着就忽略这次。
-+pub(super) fn choose(coordinator: Weak<Coordinator>, books: Vec<String>, words: Vec<String>) {
++pub(super) fn choose(coordinator: Weak<Coordinator>, chooser: Chooser, words: Vec<String>) {
 +    if CHOOSING.swap(true, Ordering::AcqRel) {
 +        return;
 +    }
 +    let spawned = std::thread::Builder::new()
 +        .name("name-chooser".into())
 +        .spawn(move || {
-+            let picked = run_chooser(&books, &words);
++            let (picked, previous) = run_chooser(&chooser, &words);
++            // 书名框要接着拿焦点，这时还不能还给原来的程序。
++            let name = match picked {
++                Some(Picked::NewBook) => ask_book_name(previous),
++                _ => None,
++            };
++            if !matches!(picked, Some(Picked::NewBook)) {
++                restore_foreground(previous);
++            }
 +            CHOOSING.store(false, Ordering::Release);
-+            if let (Some(picked), Some(c)) = (picked, coordinator.upgrade()) {
-+                let book = picked.and_then(|i| books.get(i));
-+                c.add_words_and_toast(book.map(String::as_str), &words);
++            let (Some(picked), Some(c)) = (picked, coordinator.upgrade()) else {
++                return;
++            };
++            match picked {
++                Picked::Common => c.add_words_and_toast(None, &words),
++                Picked::Book(i) => {
++                    let book = chooser.books.get(i);
++                    c.add_words_and_toast(book.map(String::as_str), &words);
++                }
++                Picked::NewBook => match name.map(|n| c.novel_new_book(&n, false)) {
++                    Some(Ok((book, _))) => c.add_words_and_toast(Some(&book), &words),
++                    Some(Err(why)) => c.toast_sheet_word(&why, ToastKind::Error),
++                    None => c.toast_sheet_word("已取消，没有加词", ToastKind::Info),
++                },
 +            }
 +        });
 +    if let Err(e) = spawned {
@@ -8458,12 +8721,14 @@ index 0000000..987798f
 +    }
 +}
 +
-+fn run_chooser(books: &[String], words: &[String]) -> Option<Option<usize>> {
++/// 返回选中项和弹窗前的前台窗口。
++fn run_chooser(chooser: &Chooser, words: &[String]) -> (Option<Picked>, Hwnd) {
++    let books = &chooser.books;
 +    let class = wide("WindInputNameChooser");
 +    let title = wide("加到哪里");
 +    const WIDTH: i32 = 300;
-+    // 书的按钮一行一个，外加「通用词」与提示行。
-+    let height = 44 + 34 * (books.len() as i32 + 1) + 34;
++    // 书的按钮一行一个，外加「新建小说」「通用词」与提示行。
++    let height = 44 + 34 * (books.len() as i32 + 2) + 34;
 +    // SAFETY: 同 `run`：字符串活到调用结束，`choice` 活到消息循环结束。
 +    unsafe {
 +        // 关窗后把焦点还给原来的程序。
@@ -8499,7 +8764,7 @@ index 0000000..987798f
 +        );
 +        if hwnd == 0 {
 +            warn!("sheet-word: 建选择窗口失败");
-+            return None;
++            return (None, previous);
 +        }
 +        let dpi = GetDpiForWindow(hwnd).max(96);
 +        let px = |v: i32| v * dpi as i32 / 96;
@@ -8544,7 +8809,7 @@ index 0000000..987798f
 +            [] => "加到：".to_string(),
 +        };
 +        child("STATIC", &preview, 0, [12, 10, WIDTH - 24, 22], 0);
-+        let default = books.len().saturating_sub(1);
++        let default = chooser.default;
 +        let mut focus = 0;
 +        let mut y = 38;
 +        for (i, book) in books.iter().enumerate() {
@@ -8561,6 +8826,22 @@ index 0000000..987798f
 +            }
 +            y += 34;
 +        }
++        let kind = if default == books.len() {
++            BS_DEFPUSHBUTTON
++        } else {
++            0
++        };
++        let new_button = child(
++            "BUTTON",
++            "新建小说…",
++            kind | WS_TABSTOP,
++            [12, y, WIDTH - 24, 28],
++            ID_NEW,
++        );
++        if default == books.len() {
++            focus = new_button;
++        }
++        y += 34;
 +        child(
 +            "BUTTON",
 +            "通用词",
@@ -8579,6 +8860,7 @@ index 0000000..987798f
 +        let mut choice = Box::new(Choice {
 +            picked: None,
 +            default,
++            count: books.len(),
 +        });
 +        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *choice as *mut Choice as isize);
 +        ShowWindow(hwnd, 5); // SW_SHOW
@@ -8598,10 +8880,7 @@ index 0000000..987798f
 +            }
 +        }
 +        DeleteObject(font);
-+        if previous != 0 {
-+            SetForegroundWindow(previous);
-+        }
-+        choice.picked
++        (choice.picked, previous)
 +    }
 +}
 +
@@ -8617,13 +8896,227 @@ index 0000000..987798f
 +    match (msg, choice) {
 +        (WM_COMMAND, Some(c)) => {
 +            c.picked = match id {
-+                ID_COMMON => Some(None),
-+                ID_OK => Some(Some(c.default)),
++                ID_COMMON => Some(Picked::Common),
++                ID_NEW => Some(Picked::NewBook),
++                ID_OK if c.default < c.count => Some(Picked::Book(c.default)),
++                ID_OK => Some(Picked::NewBook),
 +                ID_CANCEL => None,
-+                i if i >= ID_BOOK_BASE => Some(Some(i - ID_BOOK_BASE)),
++                i if i >= ID_BOOK_BASE => Some(Picked::Book(i - ID_BOOK_BASE)),
 +                _ => return 0,
 +            };
 +            // SAFETY: 关闭本窗口。
++            unsafe { DestroyWindow(hwnd) };
++            0
++        }
++        (WM_CLOSE, _) => {
++            // SAFETY: 同上。
++            unsafe { DestroyWindow(hwnd) };
++            0
++        }
++        (WM_DESTROY, _) => {
++            // SAFETY: 结束本线程的消息循环。
++            unsafe { PostQuitMessage(0) };
++            0
++        }
++        // SAFETY: 其余消息交给系统默认处理。
++        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
++    }
++}
++
++fn restore_foreground(previous: Hwnd) {
++    if previous != 0 {
++        // SAFETY: 只是请求置前，句柄失效时系统返回失败。
++        unsafe { SetForegroundWindow(previous) };
++    }
++}
++
++/// 书名输入框是否开着。
++static NAMING: AtomicBool = AtomicBool::new(false);
++
++struct NameState {
++    input: Hwnd,
++    hint: Hwnd,
++    name: Option<String>,
++}
++
++/// 面板「新建小说」：问书名，建好后只勾这一本。立即返回。
++pub(super) fn new_book(coordinator: Weak<Coordinator>) {
++    let spawned = std::thread::Builder::new()
++        .name("novel-new-book".into())
++        .spawn(move || {
++            // SAFETY: 读取当前前台窗口。
++            let previous = unsafe { GetForegroundWindow() };
++            let Some(name) = ask_book_name(previous) else {
++                return;
++            };
++            let Some(c) = coordinator.upgrade() else {
++                return;
++            };
++            match c.novel_new_book(&name, true) {
++                Ok((book, existed)) => {
++                    let mut msg = if existed {
++                        format!("《{book}》已经有了，已勾选")
++                    } else {
++                        format!("已新建《{book}》并勾选")
++                    };
++                    if c.novel_chooser().is_none() {
++                        msg.push_str("；打开「小说人名模式」后生效");
++                    }
++                    c.toast_sheet_word(&msg, ToastKind::Success);
++                }
++                Err(why) => c.toast_sheet_word(&why, ToastKind::Error),
++            }
++        });
++    if let Err(e) = spawned {
++        warn!("sheet-word: 起书名窗口线程失败: {e}");
++    }
++}
++
++/// 弹小框问书名，阻塞到关闭；取消返回 `None`。关闭后把焦点还给 `previous`。
++fn ask_book_name(previous: Hwnd) -> Option<String> {
++    if NAMING.swap(true, Ordering::AcqRel) {
++        return None;
++    }
++    let name = run_name_dialog();
++    NAMING.store(false, Ordering::Release);
++    restore_foreground(previous);
++    name
++}
++
++fn run_name_dialog() -> Option<String> {
++    let class = wide("WindInputBookName");
++    let title = wide("新建小说");
++    const WIDTH: i32 = 320;
++    const HEIGHT: i32 = 140;
++    // SAFETY: 同 `run`：字符串活到调用结束，`state` 活到消息循环结束。
++    unsafe {
++        let instance = GetModuleHandleW(std::ptr::null());
++        let wc = WndClassW {
++            style: 0,
++            wnd_proc: Some(name_proc),
++            cls_extra: 0,
++            wnd_extra: 0,
++            instance,
++            icon: 0,
++            cursor: LoadCursorW(0, 32512 as *const u16), // IDC_ARROW
++            background: 16,                              // COLOR_BTNFACE + 1
++            menu_name: std::ptr::null(),
++            class_name: class.as_ptr(),
++        };
++        RegisterClassW(&wc);
++        let style = WS_CAPTION | WS_SYSMENU;
++        let hwnd = CreateWindowExW(
++            WS_EX_TOPMOST,
++            class.as_ptr(),
++            title.as_ptr(),
++            style,
++            0,
++            0,
++            WIDTH,
++            HEIGHT,
++            0,
++            0,
++            instance,
++            std::ptr::null(),
++        );
++        if hwnd == 0 {
++            warn!("sheet-word: 建书名窗口失败");
++            return None;
++        }
++        let dpi = GetDpiForWindow(hwnd).max(96);
++        let px = |v: i32| v * dpi as i32 / 96;
++        let mut frame = Rect {
++            left: 0,
++            top: 0,
++            right: px(WIDTH),
++            bottom: px(HEIGHT),
++        };
++        AdjustWindowRectExForDpi(&mut frame, style, 0, WS_EX_TOPMOST, dpi);
++        let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
++        let mut work = Rect::default();
++        SystemParametersInfoW(0x0030, 0, (&mut work as *mut Rect).cast(), 0); // SPI_GETWORKAREA
++        let x = (work.left + work.right - w) / 2;
++        let y = (work.top + work.bottom - h) / 2;
++        SetWindowPos(hwnd, -1, x, y, w, h, 0);
++
++        let face = wide("Microsoft YaHei UI");
++        let font = CreateFontW(-px(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
++        let child = |kind: &str, text: &str, style: u32, r: [i32; 4], id: usize| {
++            let (kind, text) = (wide(kind), wide(text));
++            let c = CreateWindowExW(
++                0,
++                kind.as_ptr(),
++                text.as_ptr(),
++                WS_CHILD | WS_VISIBLE | style,
++                px(r[0]),
++                px(r[1]),
++                px(r[2]),
++                px(r[3]),
++                hwnd,
++                id as isize,
++                instance,
++                std::ptr::null(),
++            );
++            SendMessageW(c, WM_SETFONT, font as usize, 1);
++            c
++        };
++        child("STATIC", "书名（可打字或粘贴）：", 0, [12, 10, 296, 20], 0);
++        let input = child(
++            "EDIT",
++            "",
++            WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
++            [12, 34, 296, 26],
++            0,
++        );
++        let hint = child("STATIC", "", 0, [12, 66, 296, 20], 0);
++        child(
++            "BUTTON",
++            "确定",
++            BS_DEFPUSHBUTTON | WS_TABSTOP,
++            [122, 96, 88, 28],
++            ID_OK,
++        );
++        child("BUTTON", "取消", WS_TABSTOP, [220, 96, 88, 28], ID_CANCEL);
++
++        let mut state = Box::new(NameState {
++            input,
++            hint,
++            name: None,
++        });
++        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut NameState as isize);
++        ShowWindow(hwnd, 5); // SW_SHOW
++        SetForegroundWindow(hwnd);
++        SetFocus(input);
++
++        let mut msg = Msg::default();
++        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
++            if IsDialogMessageW(hwnd, &msg) == 0 {
++                TranslateMessage(&msg);
++                DispatchMessageW(&msg);
++            }
++        }
++        DeleteObject(font);
++        state.name
++    }
++}
++
++unsafe extern "system" fn name_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
++    // SAFETY: 该指针要么为 0，要么指向 `run_name_dialog` 里活到消息循环结束的 NameState。
++    let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NameState).as_mut() };
++    match (msg, state) {
++        (WM_COMMAND, Some(s)) if wparam & 0xFFFF == ID_OK => {
++            match clean_book_name(&get_text(s.input)) {
++                Ok(name) => {
++                    s.name = Some(name);
++                    // SAFETY: 关闭本窗口。
++                    unsafe { DestroyWindow(hwnd) };
++                }
++                Err(why) => set_text(s.hint, &why),
++            }
++            0
++        }
++        (WM_COMMAND, _) if wparam & 0xFFFF == ID_CANCEL => {
++            // SAFETY: 同上。
 +            unsafe { DestroyWindow(hwnd) };
 +            0
 +        }
@@ -14393,10 +14886,10 @@ index 520b42c..5b6565c 100644
              8000..=8999 => MenuCmd::InputDiagToggleSection((id - 8000) as u8),
 diff --git a/wind_input/crates/wind-ui-types/src/sheet_panel.rs b/wind_input/crates/wind-ui-types/src/sheet_panel.rs
 new file mode 100644
-index 0000000..0fd4367
+index 0000000..aab7a44
 --- /dev/null
 +++ b/wind_input/crates/wind-ui-types/src/sheet_panel.rs
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,133 @@
 +//! 自改版：「码表工具」面板的视图数据与动作（窗口在 wind-ui 的 `sheet_panel_window`）。
 +//!
 +//! 同词频排行窗：窗口不存状态，协调器每次整份推 [`SheetPanelView`]，点击只回报动作。
@@ -14527,6 +15020,7 @@ index 0000000..0fd4367
 +    /// `novel_books` 的下标。
 +    ToggleNovelBook(u8),
 +    OpenNovelDir,
++    NewNovelBook,
 +    Close,
 +}
 diff --git a/wind_input/crates/wind-ui-types/src/word_freq.rs b/wind_input/crates/wind-ui-types/src/word_freq.rs
@@ -14738,10 +15232,10 @@ index a9fd82b..29f109f 100644
          MenuCmd::OpenLogDir,
 diff --git a/wind_input/crates/wind-ui/src/sheet_panel_window.rs b/wind_input/crates/wind-ui/src/sheet_panel_window.rs
 new file mode 100644
-index 0000000..0d48b50
+index 0000000..f6c7c8d
 --- /dev/null
 +++ b/wind_input/crates/wind-ui/src/sheet_panel_window.rs
-@@ -0,0 +1,1188 @@
+@@ -0,0 +1,1199 @@
 +//! 自改版：「码表工具」面板（左侧分类、右侧内容），框架同 [`crate::word_freq_window`]。
 +//!
 +//! 版面由纯函数 [`layout`] 生成一份控件清单，画图和点击命中都用它，可单测。
@@ -14796,7 +15290,7 @@ index 0000000..0d48b50
 +const FRAME_MS: u32 = 15;
 +const ANIM_TIMER: usize = 1;
 +/// 带动画的按钮个数：「码表」页 4 个 + 「调序」页 5 个 + 标题栏 2 个 + 「人名」页 1 个。
-+const ANIMATED: usize = 12;
++const ANIMATED: usize = 13;
 +const FOLD_SLOT: usize = 9;
 +const CLOSE_SLOT: usize = 10;
 +
@@ -14814,6 +15308,7 @@ index 0000000..0d48b50
 +        A::Ask(C::ClearTemp) | A::Confirm(C::ClearTemp) => 8,
 +        A::Close => CLOSE_SLOT,
 +        A::OpenNovelDir => 11,
++        A::NewNovelBook => 12,
 +        _ => return None,
 +    })
 +}
@@ -15002,7 +15497,7 @@ index 0000000..0d48b50
 +        Some(A::ToggleNovelMode),
 +    );
 +    let hint = if v.novel_books.is_empty() {
-+        "还没有小说：在文件夹里为每本书新建一个文件夹"
++        "还没有小说：点下面「新建小说」"
 +    } else {
 +        "勾选当前在写的小说（可多选）"
 +    };
@@ -15034,7 +15529,17 @@ index 0000000..0d48b50
 +        Kind::Animated,
 +        LEFT,
 +        y0 + 340.0,
-+        200.0,
++        100.0,
++        BTN_H,
++        "新建小说",
++        false,
++        Some(A::NewNovelBook),
++    ));
++    out.push(item(
++        Kind::Animated,
++        LEFT + 108.0,
++        y0 + 340.0,
++        180.0,
 +        BTN_H,
 +        "打开小说模式文件夹",
 +        false,
@@ -15932,10 +16437,10 @@ index 0000000..0d48b50
 +mod tests;
 diff --git a/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs b/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs
 new file mode 100644
-index 0000000..0d60de5
+index 0000000..15a3359
 --- /dev/null
 +++ b/wind_input/crates/wind-ui/src/sheet_panel_window_tests.rs
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,198 @@
 +use super::*;
 +
 +fn view(tab: T) -> SheetPanelView {
@@ -16132,6 +16637,7 @@ index 0000000..0d60de5
 +    let switches = items.iter().filter(|i| i.kind == Kind::Switch).count();
 +    assert_eq!(switches, 9);
 +    assert!(items.iter().any(|i| i.action == Some(A::OpenNovelDir)));
++    assert!(items.iter().any(|i| i.action == Some(A::NewNovelBook)));
 +}
 diff --git a/wind_input/crates/wind-ui/src/toolbar.rs b/wind_input/crates/wind-ui/src/toolbar.rs
 index 281b9eb..9e1cc1a 100644
