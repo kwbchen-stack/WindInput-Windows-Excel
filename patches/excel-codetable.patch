@@ -1160,10 +1160,10 @@ index d5a0ff3..0590055 100644
      /// # 为什么只在 `display` 为空时看开关
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
 new file mode 100644
-index 0000000..03bb2fe
+index 0000000..ea44f51
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
-@@ -0,0 +1,1013 @@
+@@ -0,0 +1,1029 @@
 +//! 自改版：小说人名模式。
 +//!
 +//! 主码表旁的「小说模式」文件夹里，一本书一个子文件夹：
@@ -1783,6 +1783,8 @@ index 0000000..03bb2fe
 +    /// 临时调序（只在内存，不写进任何文件）。
 +    temp: std::sync::Mutex<TempOrder>,
 +    stamp: std::sync::Mutex<Vec<(PathBuf, u64, Option<std::time::SystemTime>)>>,
++    /// 设置每改一次加一（持 `data` 锁时改）：重读期间变过就作废重来。
++    revision: std::sync::atomic::AtomicU64,
 +}
 +
 +struct EngineCoder<'a> {
@@ -1840,9 +1842,20 @@ index 0000000..03bb2fe
 +            engine: &self.engine_mgr,
 +            schema: &schema,
 +        };
-+        let data = Data::load(&root, &pc_name(), &schema, &coder);
-+        *self.novel.stamp.lock().unwrap_or_else(|e| e.into_inner()) = folder_stamp(&root);
-+        *self.novel_data() = data;
++        use std::sync::atomic::Ordering::SeqCst;
++        loop {
++            let revision = self.novel.revision.load(SeqCst);
++            let data = Data::load(&root, &pc_name(), &schema, &coder);
++            let stamp = folder_stamp(&root);
++            let mut current = self.novel_data();
++            // 读盘期间勾选或开关改过：手上这份是旧的，不能盖上去。
++            if self.novel.revision.load(SeqCst) != revision {
++                continue;
++            }
++            *self.novel.stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
++            *current = data;
++            break;
++        }
 +        self.push_sheet_panel();
 +    }
 +
@@ -1897,6 +1910,9 @@ index 0000000..03bb2fe
 +            let mut data = self.novel_data();
 +            data.books = books;
 +            data.settings = s;
++            self.novel
++                .revision
++                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 +            if !data.settings.enabled {
 +                data.index.clear();
 +                data.all.clear();
