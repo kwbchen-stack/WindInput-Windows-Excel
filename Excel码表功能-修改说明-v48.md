@@ -37,6 +37,7 @@
 - 本机（Linux）`wind-coordinator`、`wind-ui`、`wind-ui-types`、`wind-config`、`wind-dict` 测试 5075 项，1 项 `mode_comment_e2e_tests` 偶发失败、单独重跑通过；含新增的实际打字端到端测试。
 - Windows 代码在本机以 `x86_64-pc-windows-gnu` 目标做了编译检查（只检查，不是 MSVC 构建）。
 - `underline.ps1` 用 PowerShell 7 实跑过写入、重复运行、还原。
+- 已推送；云端构建 52663660826 成功（含 Windows 测试与编译）。
 - **未实机。**
 
 ---
