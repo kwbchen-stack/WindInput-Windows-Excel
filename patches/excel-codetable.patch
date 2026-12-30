@@ -1161,10 +1161,10 @@ index d5a0ff3..0590055 100644
      /// # 为什么只在 `display` 为空时看开关
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
 new file mode 100644
-index 0000000..6f254a9
+index 0000000..50453ba
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
-@@ -0,0 +1,1114 @@
+@@ -0,0 +1,1116 @@
 +//! 自改版：小说人名模式。
 +//!
 +//! 主码表旁的「小说模式」文件夹里，一本书一个文本文件：
@@ -1682,6 +1682,15 @@ index 0000000..6f254a9
 +        self.all.contains(text)
 +    }
 +
++    /// 启用中的书里，哪一本有这个名字。
++    pub(crate) fn book_holding(&self, text: &str) -> Option<&str> {
++        self.index
++            .values()
++            .flatten()
++            .find(|(_, n)| n == text)
++            .map(|(i, _)| self.loaded[*i].name.as_str())
++    }
++
 +    pub(crate) fn has_code(&self, code: &str) -> bool {
 +        self.index.contains_key(code)
 +    }
@@ -2106,34 +2115,27 @@ index 0000000..6f254a9
 +        };
 +        self.engine_mgr.prewarm_reverse_index(&schema);
 +        for raw in words {
-+            let checked = clean_name(raw).and_then(|name| {
-+                let code = self
-+                    .engine_mgr
-+                    .encode_word(&schema, &code_text(&name))
-+                    .map_err(|e| e.to_string())?;
-+                Ok::<_, String>((name, code))
-+            });
-+            match checked {
-+                Err(why) => batch.failed.push((raw.clone(), why)),
-+                Ok((name, code)) => {
-+                    let in_table = EngineCoder {
-+                        engine: &self.engine_mgr,
-+                        schema: &schema,
-+                    }
-+                    .in_table(&name, &code);
-+                    if in_table {
-+                        batch.exists.push((name, code));
-+                        continue;
-+                    }
-+                    match Data::add_name(&root, book, &name) {
-+                        Ok(true) => batch.added.push((name, code)),
-+                        Ok(false) => batch.exists.push((name, code)),
-+                        Err(e) => {
-+                            warn!("novel: 写人名文件失败: {e}");
-+                            batch.failed.push((name, format!("写人名文件失败：{e}")));
-+                        }
-+                    }
++            let name = match clean_name(raw) {
++                Ok(n) => n,
++                Err(why) => {
++                    batch.failed.push((raw.clone(), why));
++                    continue;
 +                }
++            };
++            if let Some(known) = self.known_word(&schema, &name) {
++                batch.exists.push((name, known));
++                continue;
++            }
++            match self.engine_mgr.encode_word(&schema, &code_text(&name)) {
++                Err(e) => batch.failed.push((raw.clone(), e.to_string())),
++                Ok(code) => match Data::add_name(&root, book, &name) {
++                    Ok(true) => batch.added.push((name, code)),
++                    Ok(false) => batch.exists.push((name, code)),
++                    Err(e) => {
++                        warn!("novel: 写人名文件失败: {e}");
++                        batch.failed.push((name, format!("写人名文件失败：{e}")));
++                    }
++                },
 +            }
 +        }
 +        if !batch.added.is_empty() {
@@ -5965,10 +5967,10 @@ index 0000000..a5859c8
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..d1fce7e
+index 0000000..3df877f
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,1266 @@
+@@ -0,0 +1,1283 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -6230,6 +6232,23 @@ index 0000000..d1fce7e
 +        c.add_words_to(Some("甲书"), &["张三".to_string()]);
 +        assert_eq!(c.novel_chooser().unwrap().books, ["甲书"]);
 +        c.novel_reload();
++
++        // 码表里已有（编码不必相同）或启用中的书里已有：不再弹窗，也不重复添加。
++        let words = ["甲词", "风三", "三张"].map(String::from);
++        let (known, rest) = c.split_known(&words);
++        assert_eq!(rest, ["三张"]);
++        assert_eq!(known[0], ("甲词".into(), "xtdg".into()));
++        assert_eq!(known[1], ("风三".into(), "《甲书》".into()));
++        let batch = c.add_words_to(None, &["风三".to_string()]);
++        assert!(
++            batch.added.is_empty() && batch.exists.len() == 1,
++            "{batch:?}"
++        );
++        let batch = c.add_words_to(Some("甲书"), &["甲词".to_string()]);
++        assert!(
++            batch.added.is_empty() && batch.exists.len() == 1,
++            "{batch:?}"
++        );
 +
 +        assert_eq!(type_code(&c, "xtdg"), ["甲词", "张三"]);
 +        // 同码有人名时不自动上屏，只有人名时不被当空码清掉。
@@ -8476,10 +8495,10 @@ index 0000000..78832ab
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
 new file mode 100644
-index 0000000..7e4d17c
+index 0000000..42d6ad8
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_word.rs
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,618 @@
 +//! 快捷加词到 Excel 码表（自改版）：在任意程序里选中文字按 `Ctrl+Alt+I`（系统全局热键），词记进 Excel 旁边的「待加词.txt」。
 +//!
 +//! 为什么不直接改 Excel：码表文件很大，每次打开都很慢，而且 Excel 开着时文件被占用。
@@ -8491,7 +8510,8 @@ index 0000000..7e4d17c
 +//! 1. 等用户松开 Ctrl / Alt / Shift（否则合成的 Ctrl+C 会被宿主当成 Ctrl+Alt+C）；
 +//! 2. 合成 `Ctrl+C`，靠剪贴板序列号变化判断复制成功，读出选中文字，再还原原来的剪贴板文本；
 +//!    复制不出来就读剪贴板里现有的文字；一次可含多个词（分隔规则见 [`split_words`]）；
-+//! 3. 校验（全汉字、2–10 字）→ 按方案 `[[encoder.rules]]` 取码 → 对已加载的全部工作表查重；
++//! 3. 查重（码表含待加词里有同一个词、或启用中的小说里有，就不弹窗不添加）；
++//!    校验（全汉字、2–10 字）→ 按方案 `[[encoder.rules]]` 取码；
 +//! 4. 追加到待加词文件，重建方案词库，toast 回显。
 +
 +use super::*;
@@ -8711,21 +8731,26 @@ index 0000000..7e4d17c
 +        // 上一次加词重建词库后反查索引会被清掉；这里是用户主动操作，直接等它建好。
 +        self.engine_mgr.prewarm_reverse_index(&schema);
 +        for raw in words {
-+            let checked = clean_selection(raw).and_then(|word| {
-+                let code = self
-+                    .engine_mgr
-+                    .encode_word(&schema, &word)
-+                    .map_err(|e| e.to_string())?;
-+                let codes = self
-+                    .engine_mgr
-+                    .word_codes_in(&schema, &word)
-+                    .ok_or("词库索引没建好，请稍后再试")?;
-+                Ok::<_, String>((word, codes.split('/').any(|c| c == code), code))
-+            });
-+            match checked {
-+                Err(why) => batch.failed.push((raw.clone(), why)),
-+                Ok((word, true, code)) => batch.exists.push((word, code)),
-+                Ok((word, false, code)) => match append_pending(&path, &code, &word) {
++            let word = match clean_selection(raw) {
++                Ok(w) => w,
++                Err(why) => {
++                    batch.failed.push((raw.clone(), why));
++                    continue;
++                }
++            };
++            // 先查重后取码：已有的词即使取不到码也按「已存在」报。
++            if self.engine_mgr.word_codes_in(&schema, &word).is_none() {
++                let why = "词库索引没建好，请稍后再试".to_string();
++                batch.failed.push((raw.clone(), why));
++                continue;
++            }
++            if let Some(known) = self.known_word(&schema, &word) {
++                batch.exists.push((word, known));
++                continue;
++            }
++            match self.engine_mgr.encode_word(&schema, &word) {
++                Err(e) => batch.failed.push((raw.clone(), e.to_string())),
++                Ok(code) => match append_pending(&path, &code, &word) {
 +                    Ok(()) => batch.added.push((word, code)),
 +                    Err(e) => {
 +                        // 日志不带词本身（隐私约定）。
@@ -8741,6 +8766,39 @@ index 0000000..7e4d17c
 +            self.engine_mgr.prewarm_reverse_index(&schema);
 +        }
 +        batch
++    }
++
++    /// 这个词已经有了就给出它在哪：码表（含待加词）里的编码（任意编码都算），
++    /// 或启用中的小说「《书》」。索引没建好时只查小说。
++    pub(crate) fn known_word(&self, schema: &str, word: &str) -> Option<String> {
++        match self.engine_mgr.word_codes_in(schema, word) {
++            Some(codes) if !codes.is_empty() => Some(codes),
++            _ => self
++                .novel_data()
++                .book_holding(word)
++                .map(|b| format!("《{b}》")),
++        }
++    }
++
++    /// 弹窗前的查重：分成（已有的词, 它在哪）和还没有的。同样会阻塞。
++    pub(crate) fn split_known(&self, words: &[String]) -> (Vec<(String, String)>, Vec<String>) {
++        let schema = self.engine_mgr.active_schema_id();
++        if self.engine_mgr.reverse_index_if_ready(&schema).is_none() {
++            self.toast_sheet_word("正在准备词库，请稍候…", ToastKind::Info);
++        }
++        self.engine_mgr.prewarm_reverse_index(&schema);
++        let (mut known, mut rest) = (Vec::new(), Vec::new());
++        for raw in words {
++            // 不合格的词留给后面的添加流程报原因。
++            let found = super::novel::clean_name(raw)
++                .ok()
++                .and_then(|w| self.known_word(&schema, &w).map(|at| (w, at)));
++            match found {
++                Some(f) => known.push(f),
++                None => rest.push(raw.clone()),
++            }
++        }
++        (known, rest)
 +    }
 +
 +    /// 面板「新建」按钮：提交书名框里的内容。
@@ -8930,7 +8988,17 @@ index 0000000..7e4d17c
 +        }
 +        // 小说模式开着：先弹窗选去处。
 +        if let Some(chooser) = self.novel_chooser() {
-+            self.choose_word_target(chooser, words);
++            let (known, rest) = self.split_known(&words);
++            if !known.is_empty() {
++                let msg = match &known[..] {
++                    [(w, at)] => format!("已存在：{w}  {at}"),
++                    _ => format!("已存在 {} 个，已跳过", known.len()),
++                };
++                self.toast_sheet_word(&msg, ToastKind::Info);
++            }
++            if !rest.is_empty() {
++                self.choose_word_target(chooser, rest);
++            }
 +            return;
 +        }
 +        self.add_words_and_toast(None, &words);
