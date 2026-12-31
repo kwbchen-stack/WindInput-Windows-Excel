@@ -1161,16 +1161,16 @@ index d5a0ff3..0590055 100644
      /// # 为什么只在 `display` 为空时看开关
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
 new file mode 100644
-index 0000000..50453ba
+index 0000000..e744160
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
-@@ -0,0 +1,1116 @@
+@@ -0,0 +1,1184 @@
 +//! 自改版：小说人名模式。
 +//!
 +//! 主码表旁的「小说模式」文件夹里，一本书一个文本文件：
 +//! ```text
 +//! 小说模式\
-+//! ├─ A小说.txt（一行一个名字）
++//! ├─ A小说.txt（一行一个 `编码<Tab>名字`，只写名字的行读取时补码写回）
 +//! ├─ 设置-<电脑名>.toml（模式开关、勾选了哪几本）
 +//! └─ 调序数据\A小说\调序-<电脑名>.tsv
 +//! ```
@@ -1237,6 +1237,93 @@ index 0000000..50453ba
 +        return Err("名字要 2–10 个汉字".to_string());
 +    }
 +    Ok(name)
++}
++
++/// 书里的一行拆成 (写明的编码, 名字部分)。首段全是字母、后面还有内容才算编码。
++fn split_line(line: &str) -> (Option<String>, &str) {
++    let line = line.trim().trim_start_matches('\u{feff}');
++    match line.split_once(char::is_whitespace) {
++        Some((head, rest)) if head.chars().all(|c| c.is_ascii_alphabetic()) => {
++            (Some(head.to_ascii_lowercase()), rest.trim())
++        }
++        _ => (None, line),
++    }
++}
++
++/// 这一行的名字（不管带不带编码）。
++fn name_of(line: &str) -> Result<String, String> {
++    clean_name(split_line(line).1)
++}
++
++fn join_lines(lines: &[String]) -> String {
++    let mut text = lines.join("\r\n");
++    if !text.is_empty() {
++        text.push_str("\r\n");
++    }
++    text
++}
++
++/// 书文件的读改写串行化：后台重读补码时不能盖掉刚加的名字。
++static BOOK_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
++fn lock_books() -> std::sync::MutexGuard<'static, ()> {
++    BOOK_FILES.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// 读一本书的 (名字, 编码)，并给只写了名字的行补上编码写回；其余行原样保留。
++/// 第二项是没能收进来的行数。
++fn load_names(path: &Path, coder: &dyn Coder) -> (Vec<(String, String)>, usize) {
++    let _files = lock_books();
++    let mut lines: Vec<String> = read_text(path).lines().map(str::to_string).collect();
++    // (第几行, 名字, 写明的编码)
++    let mut found = Vec::new();
++    let mut skipped = 0;
++    for (at, line) in lines.iter().enumerate() {
++        if line.trim().is_empty() {
++            continue;
++        }
++        match name_of(line) {
++            Ok(name) => found.push((at, name, split_line(line).0)),
++            Err(_) => skipped += 1,
++        }
++    }
++    let texts: Vec<String> = found
++        .iter()
++        .filter(|f| f.2.is_none())
++        .map(|f| code_text(&f.1))
++        .collect();
++    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
++    let mut computed = if refs.is_empty() {
++        Vec::new()
++    } else {
++        coder.encode(&refs)
++    }
++    .into_iter();
++    let mut names = Vec::new();
++    let mut seen = HashSet::new();
++    let mut changed = false;
++    for (at, name, written) in found {
++        let code = match written {
++            Some(c) => c,
++            None => {
++                let c = computed.next().unwrap_or_default();
++                if c.is_empty() {
++                    skipped += 1;
++                    continue;
++                }
++                lines[at] = format!("{c}\t{name}");
++                changed = true;
++                c
++            }
++        };
++        if seen.insert((name.clone(), code.clone())) {
++            names.push((name, code));
++        }
++    }
++    if changed && let Err(e) = write_atomic(path, &join_lines(&lines)) {
++        warn!("novel: 补编码写回失败: {e}");
++    }
++    (names, skipped)
 +}
 +
 +/// 取码用的字串：去掉间隔号。
@@ -1426,9 +1513,9 @@ index 0000000..50453ba
 +fn migrate_one(root: &Path, book: &str, dir: &Path, old: &Path) -> std::io::Result<()> {
 +    let new = book_file(root, book);
 +    let mut lines: Vec<String> = read_names(&new)?.lines().map(str::to_string).collect();
-+    let mut seen: HashSet<String> = lines.iter().filter_map(|l| clean_name(l).ok()).collect();
++    let mut seen: HashSet<String> = lines.iter().filter_map(|l| name_of(l).ok()).collect();
 +    for line in read_names(old)?.lines() {
-+        if !line.trim().is_empty() && clean_name(line).map_or(true, |n| seen.insert(n)) {
++        if !line.trim().is_empty() && name_of(line).map_or(true, |n| seen.insert(n)) {
 +            lines.push(line.to_string());
 +        }
 +    }
@@ -1637,31 +1724,10 @@ index 0000000..50453ba
 +            return d;
 +        }
 +        for book in d.settings.selected.clone() {
-+            let mut names = Vec::new();
-+            let mut seen = HashSet::new();
-+            for line in read_text(&book_file(root, &book)).lines() {
-+                if line.trim().is_empty() {
-+                    continue;
-+                }
-+                match clean_name(line) {
-+                    Ok(n) if seen.insert(n.clone()) => names.push(n),
-+                    Ok(_) => {}
-+                    Err(_) => d.skipped += 1,
-+                }
-+            }
-+            let texts: Vec<String> = names.iter().map(|n| code_text(n)).collect();
-+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-+            let codes = if refs.is_empty() {
-+                Vec::new()
-+            } else {
-+                coder.encode(&refs)
-+            };
++            let (names, skipped) = load_names(&book_file(root, &book), coder);
++            d.skipped += skipped;
 +            let i = d.loaded.len();
-+            for (name, code) in names.into_iter().zip(codes) {
-+                if code.is_empty() {
-+                    d.skipped += 1;
-+                    continue;
-+                }
++            for (name, code) in names {
 +                // 码表里已有的不重复收（排在码表和待加词之后、重复跳过）。
 +                if coder.in_table(&name, &code) {
 +                    continue;
@@ -1786,16 +1852,13 @@ index 0000000..50453ba
 +            return Ok(());
 +        };
 +        let path = book_file(&self.root, book);
++        let _files = lock_books();
 +        let kept: Vec<String> = read_names(&path)?
 +            .lines()
-+            .filter(|l| clean_name(l).map_or(true, |n| n != cand.text))
++            .filter(|l| name_of(l).map_or(true, |n| n != cand.text))
 +            .map(str::to_string)
 +            .collect();
-+        let mut text = kept.join("\r\n");
-+        if !text.is_empty() {
-+            text.push_str("\r\n");
-+        }
-+        write_atomic(&path, &text)
++        write_atomic(&path, &join_lines(&kept))
 +    }
 +
 +    /// 永久调序：用过一个词之后。`list` 是这个编码当前的候选；只挪人名，码表词之间不动。
@@ -1832,17 +1895,22 @@ index 0000000..50453ba
 +    }
 +
 +    /// 往某本书加名字，返回 `false` = 已经有了。
-+    pub(crate) fn add_name(root: &Path, book: &str, name: &str) -> std::io::Result<bool> {
++    pub(crate) fn add_name(
++        root: &Path,
++        book: &str,
++        name: &str,
++        code: &str,
++    ) -> std::io::Result<bool> {
 +        let path = book_file(root, book);
++        let _files = lock_books();
 +        let mut text = read_names(&path)?;
-+        if text.lines().any(|l| clean_name(l).is_ok_and(|n| n == name)) {
++        if text.lines().any(|l| name_of(l).is_ok_and(|n| n == name)) {
 +            return Ok(false);
 +        }
 +        if !text.is_empty() && !text.ends_with('\n') {
 +            text.push_str("\r\n");
 +        }
-+        text.push_str(name);
-+        text.push_str("\r\n");
++        text.push_str(&format!("{code}\t{name}\r\n"));
 +        write_atomic(&path, &text)?;
 +        Ok(true)
 +    }
@@ -2128,7 +2196,7 @@ index 0000000..50453ba
 +            }
 +            match self.engine_mgr.encode_word(&schema, &code_text(&name)) {
 +                Err(e) => batch.failed.push((raw.clone(), e.to_string())),
-+                Ok(code) => match Data::add_name(&root, book, &name) {
++                Ok(code) => match Data::add_name(&root, book, &name, &code) {
 +                    Ok(true) => batch.added.push((name, code)),
 +                    Ok(false) => batch.exists.push((name, code)),
 +                    Err(e) => {
@@ -3264,10 +3332,10 @@ index 0000000..b6561e2
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs
 new file mode 100644
-index 0000000..c828c71
+index 0000000..c7d1b3a
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/novel_tests.rs
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,235 @@
 +use super::*;
 +
 +/// 假的取码器：按字数给固定编码；`table` 里的词算「码表已有」。
@@ -3409,12 +3477,12 @@ index 0000000..c828c71
 +        true,
 +        &["甲书"],
 +    );
-+    assert!(Data::add_name(&dir, "甲书", "李四光").unwrap());
-+    assert!(!Data::add_name(&dir, "甲书", "李四光").unwrap());
++    assert!(Data::add_name(&dir, "甲书", "李四光", "abcd").unwrap());
++    assert!(!Data::add_name(&dir, "甲书", "李四光", "abcd").unwrap());
 +    let d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
 +    let list = shown(&d, &[]);
 +    d.remove_name(&list[0]).unwrap();
-+    assert_eq!(read_text(&book_file(&dir, "甲书")), "李四光\r\n");
++    assert_eq!(read_text(&book_file(&dir, "甲书")), "abcd\t李四光\r\n");
 +    assert_eq!(read_text(&book_file(&dir, "乙书")), "张三丰\n");
 +}
 +
@@ -3436,7 +3504,10 @@ index 0000000..c828c71
 +    let mut books = d.books.clone();
 +    books.sort();
 +    assert_eq!(books, ["乙书", "甲书"]);
-+    assert_eq!(read_text(&book_file(&dir, "甲书")), "张三丰\r\n李四光\r\n");
++    assert_eq!(
++        read_text(&book_file(&dir, "甲书")),
++        "abcd\t张三丰\r\nabcd\t李四光\r\n"
++    );
 +    assert!(order_dir(&dir, "甲书").join("调序-PC1.tsv").is_file());
 +    assert!(!dir.join("甲书").exists());
 +    // 还有别的文件的旧文件夹留着。
@@ -3444,11 +3515,26 @@ index 0000000..c828c71
 +}
 +
 +#[test]
++fn written_codes_win_and_bare_names_get_one() {
++    let text = "GATS\t青葱篮球梦\nawve 花姐\n张三丰\n坏人\ngats\n";
++    let dir = root("codes", &[("甲书", text)], true, &["甲书"]);
++    let d = Data::load(&dir, "PC1", "s", &Fake(vec![]));
++    assert!(d.has_code("gats") && d.has_code("awve") && d.has_code("abcd"));
++    assert_eq!(d.book_holding("花姐"), Some("甲书"));
++    assert_eq!(d.skipped, 2);
++    // 只给没写编码的行补码，取不到码和不合格的行原样留着。
++    assert_eq!(
++        read_text(&book_file(&dir, "甲书")),
++        "GATS\t青葱篮球梦\r\nawve 花姐\r\nabcd\t张三丰\r\n坏人\r\ngats\r\n"
++    );
++}
++
++#[test]
 +fn a_file_in_another_encoding_is_never_overwritten() {
 +    let dir = root("ansi", &[], false, &[]);
 +    let gbk = [0xD5u8, 0xC5, 0xC8, 0xFD, 0x0D, 0x0A];
 +    std::fs::write(book_file(&dir, "甲书"), gbk).unwrap();
-+    assert!(Data::add_name(&dir, "甲书", "李四光").is_err());
++    assert!(Data::add_name(&dir, "甲书", "李四光", "abcd").is_err());
 +    assert_eq!(std::fs::read(book_file(&dir, "甲书")).unwrap(), gbk);
 +}
 +
@@ -5967,7 +6053,7 @@ index 0000000..a5859c8
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..3df877f
+index 0000000..20186c9
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 @@ -0,0 +1,1283 @@
@@ -6299,7 +6385,7 @@ index 0000000..3df877f
 +        }
 +        assert_eq!(
 +            std::fs::read_to_string(novel.join("甲书.txt")).unwrap(),
-+            "风三\r\n"
++            "wfdg\t风三\r\n"
 +        );
 +        assert!(!shadow("xtdg"));
 +        assert_eq!(std::fs::read(&xlsx).unwrap(), original, "人名不进表格");
