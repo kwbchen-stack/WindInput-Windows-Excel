@@ -1161,10 +1161,10 @@ index d5a0ff3..0590055 100644
      /// # 为什么只在 `display` 为空时看开关
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/novel.rs b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
 new file mode 100644
-index 0000000..e744160
+index 0000000..e7f1b22
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/novel.rs
-@@ -0,0 +1,1184 @@
+@@ -0,0 +1,1235 @@
 +//! 自改版：小说人名模式。
 +//!
 +//! 主码表旁的「小说模式」文件夹里，一本书一个文本文件：
@@ -1180,11 +1180,18 @@ index 0000000..e744160
 +//!
 +//! 调序只记「人名排在第几位」（码表词之间的次序仍由码表决定），写在各书自己的调序文件里；
 +//! 多台电脑各写各的，读取时同一条取时间最新的。
++//!
++//! 临时调序与码表词共用一套先后（`sheet_temp.rs`）；按天清零的记录存在
++//! `调序数据\书名\sheet_temp-<电脑名>.tsv`。
 +
-+use super::sheet_temp::{Span, TempOrder, clamp_hits, promote_words, span_of};
++use super::sheet_long::LongOrder;
 +use super::*;
-+use std::collections::{HashMap, HashSet};
++use std::collections::{BTreeMap, HashMap, HashSet};
 +use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex};
++
++/// 一本书按天清零的临时调序记录。
++pub(crate) type SharedLong = Arc<Mutex<LongOrder>>;
 +
 +pub(crate) const DIR: &str = "小说模式";
 +/// 旧版文件夹里的名单。
@@ -1943,8 +1950,10 @@ index 0000000..e744160
 +#[derive(Default)]
 +pub(crate) struct Novel {
 +    data: std::sync::Mutex<Data>,
-+    /// 临时调序（只在内存，不写进任何文件）。
-+    temp: std::sync::Mutex<TempOrder>,
++    /// 每本书按天清零的临时调序记录（存在 `调序数据\书名\`）。
++    long: std::sync::Mutex<BTreeMap<String, SharedLong>>,
++    /// 内存记录里哪些词是人名、属于哪本书：换清零档位时要并回那本书。
++    origin: std::sync::Mutex<HashMap<String, String>>,
 +    stamp: std::sync::Mutex<Vec<(PathBuf, u64, Option<std::time::SystemTime>)>>,
 +    /// 设置每改一次加一（持 `data` 锁时改）：重读期间变过就作废重来。
 +    revision: std::sync::atomic::AtomicU64,
@@ -1979,8 +1988,82 @@ index 0000000..e744160
 +        self.novel.data.lock().unwrap_or_else(|e| e.into_inner())
 +    }
 +
-+    fn novel_temp(&self) -> std::sync::MutexGuard<'_, TempOrder> {
-+        self.novel.temp.lock().unwrap_or_else(|e| e.into_inner())
++    fn novel_long_map(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, SharedLong>> {
++        self.novel.long.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// 各书的长期记录（含没勾选的书）。
++    pub(crate) fn novel_books_long(&self) -> Vec<(String, SharedLong)> {
++        self.novel_long_map()
++            .iter()
++            .map(|(b, l)| (b.clone(), l.clone()))
++            .collect()
++    }
++
++    pub(crate) fn novel_longs(&self) -> Vec<SharedLong> {
++        self.novel_long_map().values().cloned().collect()
++    }
++
++    /// 这本书的长期记录；第一次用到时读本机文件。
++    pub(crate) fn novel_long(&self, book: &str) -> Option<SharedLong> {
++        if let Some(long) = self.novel_long_map().get(book) {
++            return Some(long.clone());
++        }
++        let (root, _) = self.novel_root()?;
++        let mut fresh = LongOrder::default();
++        fresh.attach(&order_dir(&root, book));
++        Some(
++            self.novel_long_map()
++                .entry(book.to_string())
++                .or_insert_with(|| Arc::new(Mutex::new(fresh)))
++                .clone(),
++        )
++    }
++
++    /// 启用中的书里，这个名字属于哪一本。
++    pub(crate) fn novel_book_of(&self, name: &str) -> Option<String> {
++        self.novel_data().book_holding(name).map(str::to_string)
++    }
++
++    pub(crate) fn novel_remember_origin(&self, word: &str, book: Option<&str>) {
++        let mut origin = self.novel.origin.lock().unwrap_or_else(|e| e.into_inner());
++        match book {
++            Some(b) => {
++                origin.insert(word.to_string(), b.to_string());
++            }
++            None => {
++                origin.remove(word);
++            }
++        }
++    }
++
++    pub(crate) fn novel_origin(&self, word: &str) -> Option<String> {
++        let origin = self.novel.origin.lock().unwrap_or_else(|e| e.into_inner());
++        origin.get(word).cloned()
++    }
++
++    /// 读进每本书的长期记录和别的电脑的。有改动时交给调序线程写盘（只有它写）。
++    /// 有读盘，只在后台线程调用。
++    fn novel_load_long(&self, root: &Path, books: &[String]) {
++        self.novel_long_map().retain(|b, _| books.contains(b));
++        let mut changed = false;
++        for book in books {
++            let Some(long) = self.novel_long(book) else {
++                continue;
++            };
++            let mut l = long.lock().unwrap_or_else(|e| e.into_inner());
++            changed |= l.sync(&order_dir(root, book));
++        }
++        if changed {
++            self.sheet_order_send(super::sheet_order::Msg::SaveTemp);
++        }
++    }
++
++    /// 各书的长期记录有改动就写盘。只在后台线程调用。
++    pub(crate) fn novel_save_temp(&self) {
++        for long in self.novel_longs() {
++            super::sheet_long::save(&long);
++        }
 +    }
 +
 +    /// 「小说模式」文件夹与它对应的方案：第一个表格词库旁边。
@@ -2019,6 +2102,8 @@ index 0000000..e744160
 +            *current = data;
 +            break;
 +        }
++        let books = self.novel_data().books.clone();
++        self.novel_load_long(&root, &books);
 +        self.push_sheet_panel();
 +    }
 +
@@ -2082,7 +2167,6 @@ index 0000000..e744160
 +                data.loaded.clear();
 +            }
 +        }
-+        self.novel_temp().clear();
 +        self.novel_reload_async();
 +    }
 +
@@ -2225,36 +2309,8 @@ index 0000000..e744160
 +        if !self.novel_has(&schema, &code) {
 +            return;
 +        }
++        // 临时调序随后由 `sheet_temp_apply` 和码表词一起叠加。
 +        self.novel_data().apply(&code, list);
-+        if self.sheet_temp_on() {
-+            let (minutes, hits, single_first) = self.novel_temp_settings();
-+            let key = (schema, code);
-+            let hot = {
-+                let mut temp = self.novel_temp();
-+                temp.expire(chrono::Local::now(), minutes);
-+                temp.hot(&key, hits)
-+            };
-+            promote_words(&key.1, list, &hot, single_first);
-+        }
-+    }
-+
-+    fn novel_temp_settings(&self) -> (u32, u32, bool) {
-+        let rt = self.rt();
-+        let keys = &rt.config.keys;
-+        let minutes = match span_of(keys) {
-+            Span::Minutes(m) => m,
-+            Span::Days(d) => d.saturating_mul(24 * 60),
-+        };
-+        (
-+            minutes,
-+            clamp_hits(keys.sheet_temp_hits),
-+            keys.sheet_single_first,
-+        )
-+    }
-+
-+    /// 清空临时调序时一并清掉人名的。
-+    pub(crate) fn novel_clear_temp(&self) {
-+        self.novel_temp().clear();
 +    }
 +
 +    /// 一个词上屏之后。返回 `true` = 上屏的是启用中的人名，码表那边的调序不用再记。
@@ -2272,9 +2328,7 @@ index 0000000..e744160
 +            data.apply(&code, &mut list);
 +            data.note_use(&code, word, &list, lead);
 +        } else if name && self.sheet_temp_on() {
-+            let (minutes, _, _) = self.novel_temp_settings();
-+            self.novel_temp()
-+                .note((schema, code), word, chrono::Local::now(), minutes);
++            self.sheet_temp_note_name(code, word);
 +        }
 +        name
 +    }
@@ -2334,9 +2388,6 @@ index 0000000..e744160
 +                }
 +            }
 +        }
-+        // 手动调过的编码，临时次序作废，免得盖掉刚调的结果。
-+        let schema = self.engine_mgr.active_schema_id();
-+        self.novel_temp().forget(&(schema, code), 1);
 +        let grid = Self::grid_snapshot(state);
 +        self.update_candidates(state);
 +        if let Some(snap) = grid {
@@ -3717,10 +3768,10 @@ index 0000000..777100a
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_long.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_long.rs
 new file mode 100644
-index 0000000..6a32c32
+index 0000000..ed2b3ab
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_long.rs
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,403 @@
 +//! 临时调序的长期记录（按天清零）：存盘，多台电脑各写各的、读时合并（自改版）。
 +//!
 +//! 文件在码表旁的「调序数据」文件夹，每台电脑一个 `sheet_temp-<电脑名>.tsv`：
@@ -3903,7 +3954,16 @@ index 0000000..6a32c32
 +    }
 +
 +    /// 用满 `hits` 次且没到期的词，最近用的在前。
++    #[cfg(test)]
 +    pub(crate) fn hot(&self, key: &Key, hits: u32, days: u32, now: u64) -> Vec<String> {
++        self.hot_at(key, hits, days, now)
++            .into_iter()
++            .map(|(_, w)| w)
++            .collect()
++    }
++
++    /// 同 [`Self::hot`]，带最后使用时间：几本账合并排序用。
++    pub(crate) fn hot_at(&self, key: &Key, hits: u32, days: u32, now: u64) -> Vec<(u64, String)> {
 +        let mut hot: Vec<(u64, &str)> = self
 +            .merged(key, days, now)
 +            .into_iter()
@@ -3911,7 +3971,16 @@ index 0000000..6a32c32
 +            .map(|(w, r)| (r.last, w))
 +            .collect();
 +        hot.sort_by(|a, b| b.cmp(a));
-+        hot.into_iter().map(|(_, w)| w.to_string()).collect()
++        hot.into_iter().map(|(t, w)| (t, w.to_string())).collect()
++    }
++
++    /// 这个编码里最晚的一次使用时间（没有记录 = 0）。
++    pub(crate) fn newest(&self, key: &Key, days: u32, now: u64) -> u64 {
++        self.merged(key, days, now)
++            .values()
++            .map(|r| r.last)
++            .max()
++            .unwrap_or(0)
 +    }
 +
 +    pub(crate) fn forget(&mut self, key: Key, now: u64) {
@@ -4232,10 +4301,10 @@ index 0000000..14c3085
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
 new file mode 100644
-index 0000000..a5859c8
+index 0000000..f87ea30
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order.rs
-@@ -0,0 +1,1815 @@
+@@ -0,0 +1,1818 @@
 +//! 调序写回 Excel 码表 + 词频自动调序（自改版）。
 +//!
 +//! 按键线程只做一件事：把「刚调过 / 刚上屏了哪个词」发给后台线程（一次通道发送）。
@@ -5038,7 +5107,10 @@ index 0000000..a5859c8
 +            Msg::WriteBack => self.write_back(c),
 +            Msg::Export => self.export(c),
 +            Msg::Discard => self.discard(c),
-+            Msg::SaveTemp => super::sheet_long::save(&self.long),
++            Msg::SaveTemp => {
++                super::sheet_long::save(&self.long);
++                c.novel_save_temp();
++            }
 +            Msg::Retry => {
 +                // 调序数据文件夹里别的电脑的文件变了（坚果云同步过来）：读进来合并。
 +                self.sync(c);
@@ -6053,10 +6125,10 @@ index 0000000..a5859c8
 +mod tests;
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
 new file mode 100644
-index 0000000..20186c9
+index 0000000..91a7f4a
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_order_tests.rs
-@@ -0,0 +1,1283 @@
+@@ -0,0 +1,1323 @@
 +use super::*;
 +
 +fn v(list: &[&str]) -> Vec<String> {
@@ -6378,6 +6450,46 @@ index 0000000..20186c9
 +        c.toggle_novel_mode();
 +        c.novel_reload();
 +        assert_eq!(type_code(&c, "xtdg"), ["张三", "甲词"]);
++
++        // v55 临时调序：人名和码表词共用一套先后，最后用的在最前。
++        c.refresh_config_in_memory(|k| {
++            k.keys.sheet_temp_sort = true;
++            k.keys.sheet_auto_sort = false;
++            k.keys.sheet_temp_minutes = 30;
++            k.keys.sheet_temp_days = 0;
++            k.keys.sheet_temp_hits = 1;
++            k.keys.sheet_single_first = true;
++        });
++        let used = |w: &str| {
++            c.sheet_order_note_use("xtdg", w);
++            type_code(&c, "xtdg")
++        };
++        assert_eq!(used("甲词"), ["甲词", "张三"]);
++        assert_eq!(used("张三"), ["张三", "甲词"]);
++        assert_eq!(used("甲词"), ["甲词", "张三"]);
++        used("张三");
++
++        // 换到按天清零：人名并进它那本书，码表词不跟过去。
++        let before = c.temp_span();
++        c.refresh_config_in_memory(|k| k.keys.sheet_temp_days = 15);
++        c.sheet_temp_carry(before);
++        c.novel_save_temp();
++        let on_disk = || {
++            let mut fresh = crate::coordinator::sheet_long::LongOrder::default();
++            fresh.attach(&novel.join("调序数据/甲书"));
++            let key = (c.sheet_order_schema().unwrap(), "xtdg".to_string());
++            fresh.hot(&key, 1, 15, crate::coordinator::sheet_long::now_ms())
++        };
++        assert_eq!(on_disk(), ["张三"], "重启后还在，且只记人名");
++        assert_eq!(type_code(&c, "xtdg"), ["张三", "甲词"]);
++        assert_eq!(used("甲词"), ["甲词", "张三"]);
++        assert_eq!(used("张三"), ["张三", "甲词"]);
++
++        // 清空临时调序：书里存盘的记录一起作废。
++        c.clear_sheet_temp();
++        c.novel_save_temp();
++        assert!(on_disk().is_empty());
++        assert!(!c.sheet_temp_has_records());
 +
 +        // 删除只删这本书里的那一行。
 +        {
@@ -7728,10 +7840,10 @@ index 0000000..589c57a
 +}
 diff --git a/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
 new file mode 100644
-index 0000000..bce4d34
+index 0000000..ef5e5b8
 --- /dev/null
 +++ b/wind_input/crates/wind-coordinator/src/coordinator/sheet_temp.rs
-@@ -0,0 +1,660 @@
+@@ -0,0 +1,740 @@
 +//! 临时调序（自改版）：记下本时段的使用，出候选时叠加。
 +//! 按分钟 / 当天清零的记录只在内存（本文件）；按天清零的存盘（[`super::sheet_long`]）。
 +//!
@@ -7740,6 +7852,7 @@ index 0000000..bce4d34
 +//! - 常用单字（开头连续的单字）和一简、二简首选不动；「词组不超过单字」关掉后单字不再固定。
 +//! - 分钟档：停打超过设定时间（或跨天）、重启、手动清空后清零。天数档：每个词单独计时。
 +//! - 不写调序记录、不写表格、不计入永久调序的次数。
++//! - 小说人名与码表词共用这一套先后次序；按天清零时人名记在它那本书里（v55）。
 +//! - 清零在下次打字时顺带判断，没有定时器。
 +
 +use super::sheet_long::{LongOrder, now_ms};
@@ -7818,6 +7931,10 @@ index 0000000..bce4d34
 +}
 +
 +type Key = (String, String);
++
++fn lock_long(l: &std::sync::Mutex<LongOrder>) -> std::sync::MutexGuard<'_, LongOrder> {
++    l.lock().unwrap_or_else(|e| e.into_inner())
++}
 +
 +/// 内存里一个词的使用记录。
 +#[derive(Default, Clone, Copy)]
@@ -8023,17 +8140,71 @@ index 0000000..bce4d34
 +
 +    /// 有没有可清空的记录（长短期都算）。
 +    pub(crate) fn sheet_temp_has_records(&self) -> bool {
-+        !self.temp_order().is_empty() || self.long_order().has_records()
++        !self.temp_order().is_empty()
++            || self.long_order().has_records()
++            || self
++                .novel_longs()
++                .iter()
++                .any(|l| lock_long(l).has_records())
++    }
++
++    /// 按天清零：这个编码里仍在生效的词（码表词与各书人名合在一起），最近用的在前。
++    fn long_hot(&self, key: &Key, hits: u32, days: u32) -> Vec<String> {
++        let now = now_ms();
++        let mut hot = self.long_order().hot_at(key, hits, days, now);
++        for book in self.novel_longs() {
++            hot.extend(lock_long(&book).hot_at(key, hits, days, now));
++        }
++        hot.sort_by(|a, b| b.cmp(a));
++        hot.into_iter().map(|(_, w)| w).collect()
++    }
++
++    /// 下一条长期记录的时间：要晚于各本账里同编码已有的，先后才分得清。
++    fn next_long_time(&self, key: &Key, days: u32) -> u64 {
++        let now = now_ms();
++        let mut newest = self.long_order().newest(key, days, now);
++        for book in self.novel_longs() {
++            newest = newest.max(lock_long(&book).newest(key, days, now));
++        }
++        now.max(newest + 1)
++    }
++
++    /// 小说人名上屏：和码表词同一套先后次序；按天清零时记进它那本书。
++    pub(crate) fn sheet_temp_note_name(&self, code: String, word: &str) {
++        let schema = self.engine_mgr.active_schema_id();
++        let Some(book) = self.novel_book_of(word) else {
++            return;
++        };
++        match self.temp_span() {
++            Span::Minutes(minutes) => {
++                self.novel_remember_origin(word, Some(&book));
++                self.temp_order()
++                    .note((schema, code), word, Local::now(), minutes)
++            }
++            Span::Days(days) => {
++                let key = (schema, code);
++                let at = self.next_long_time(&key, days);
++                let Some(long) = self.novel_long(&book) else {
++                    return;
++                };
++                lock_long(&long).note(key, word, at, days);
++                self.sheet_order_send(sheet_order::Msg::SaveTemp);
++            }
++        }
++        self.push_sheet_panel();
 +    }
 +
 +    pub(crate) fn sheet_temp_note(&self, schema: String, code: String, word: &str) {
++        self.novel_remember_origin(word, None);
 +        match self.temp_span() {
 +            Span::Minutes(minutes) => {
 +                self.temp_order()
 +                    .note((schema, code), word, Local::now(), minutes)
 +            }
 +            Span::Days(days) => {
-+                self.long_order().note((schema, code), word, now_ms(), days);
++                let key = (schema, code);
++                let at = self.next_long_time(&key, days);
++                self.long_order().note(key, word, at, days);
 +                self.sheet_order_send(sheet_order::Msg::SaveTemp);
 +            }
 +        }
@@ -8057,7 +8228,7 @@ index 0000000..bce4d34
 +                temp.expire(Local::now(), minutes);
 +                temp.hot(&key, hits)
 +            }
-+            Span::Days(days) => self.long_order().hot(&key, hits, days, now_ms()),
++            Span::Days(days) => self.long_hot(&key, hits, days),
 +        };
 +        promote_words(&key.1, list, &hot, single_first);
 +    }
@@ -8075,8 +8246,7 @@ index 0000000..bce4d34
 +        match self.temp_span() {
 +            Span::Minutes(_) => self.temp_order().is_hot(&key, cand.freq_text(), hits),
 +            Span::Days(days) => self
-+                .long_order()
-+                .hot(&key, hits, days, now_ms())
++                .long_hot(&key, hits, days)
 +                .iter()
 +                .any(|w| w == cand.freq_text()),
 +        }
@@ -8110,19 +8280,21 @@ index 0000000..bce4d34
 +                // 带过来的记录在长期那边也要作废，换回去才不会又被提前。
 +                if hot && carried {
 +                    self.long_order().forget(key.clone(), now_ms());
++                    for book in self.novel_longs() {
++                        lock_long(&book).forget(key.clone(), now_ms());
++                    }
 +                    self.sheet_order_send(sheet_order::Msg::SaveTemp);
 +                }
 +                hot
 +            }
 +            Span::Days(days) => {
 +                // 只在这个编码确实被提前过时删（别的电脑的记录一并作废）。
-+                let mut long = self.long_order();
-+                let hot = !long.hot(&key, hits, days, now_ms()).is_empty();
++                let hot = !self.long_hot(&key, hits, days).is_empty();
 +                if hot {
-+                    long.forget(key.clone(), now_ms());
-+                }
-+                drop(long);
-+                if hot {
++                    self.long_order().forget(key.clone(), now_ms());
++                    for book in self.novel_longs() {
++                        lock_long(&book).forget(key.clone(), now_ms());
++                    }
 +                    self.sheet_order_send(sheet_order::Msg::SaveTemp);
 +                }
 +                hot
@@ -8140,8 +8312,10 @@ index 0000000..bce4d34
 +    /// 「清空临时调序」：长短期记录、所有方案、所有电脑一起清。
 +    pub(crate) fn clear_sheet_temp(&self) {
 +        self.temp_order().clear();
-+        self.novel_clear_temp();
 +        self.long_order().clear_all(now_ms());
++        for book in self.novel_longs() {
++            lock_long(&book).clear_all(now_ms());
++        }
 +        self.sheet_order_send(sheet_order::Msg::SaveTemp);
 +        self.push_sheet_panel();
 +        self.toast_sheet_word("已清空临时调序", ToastKind::Success);
@@ -8260,7 +8434,7 @@ index 0000000..bce4d34
 +
 +    /// 换档后把记录带过去：短期（分钟 / 当天）换到按天 → 并入长期记录并存盘；
 +    /// 反向 → 今天用过的长期记录在短期档继续生效（长期记录不删）。
-+    fn sheet_temp_carry(&self, before: Span) {
++    pub(crate) fn sheet_temp_carry(&self, before: Span) {
 +        match (before, self.temp_span()) {
 +            (Span::Minutes(minutes), Span::Days(days)) => {
 +                let words = {
@@ -8271,16 +8445,34 @@ index 0000000..bce4d34
 +                if words.is_empty() {
 +                    return;
 +                }
-+                let mut long = self.long_order();
++                // 分在几本账里：时间要严格递增，同一毫秒的两次才分得出先后。
++                let mut prev = 0;
 +                for (key, word, n, at) in words {
-+                    long.add(key, &word, n, at, days);
++                    let at = at.max(prev + 1);
++                    prev = at;
++                    // 人名并回它那本书，不进码表这边的文件。
++                    match self.novel_origin(&word) {
++                        Some(book) => {
++                            if let Some(long) = self.novel_long(&book) {
++                                lock_long(&long).add(key, &word, n, at, days);
++                            }
++                        }
++                        None => self.long_order().add(key, &word, n, at, days),
++                    }
 +                }
-+                drop(long);
 +                self.sheet_order_send(sheet_order::Msg::SaveTemp);
 +            }
 +            (Span::Days(days), Span::Minutes(_)) => {
 +                let now = Local::now();
-+                let words = self.long_order().used_today(days, now);
++                let mut words = self.long_order().used_today(days, now);
++                for (book, long) in self.novel_books_long() {
++                    let names = lock_long(&long).used_today(days, now);
++                    for name in &names {
++                        self.novel_remember_origin(&name.1, Some(&book));
++                    }
++                    words.extend(names);
++                }
++                words.sort_by_key(|r| r.3);
 +                let mut temp = self.temp_order();
 +                temp.clear();
 +                for (key, word, n, at) in words {
