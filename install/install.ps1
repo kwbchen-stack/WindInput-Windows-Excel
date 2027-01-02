@@ -1,6 +1,6 @@
 ﻿# 清风输入法 · Excel 码表版核心程序 —— 替换 / 还原脚本（v29；v26 起新增替换 wind_tsf.dll，修复我爱打字网极速战场成绩异常）
 #
-# 用法（一般直接双击同目录的 .bat 即可）：
+# 用法（一般直接双击上一层目录的 .bat 即可；v56 起下载包里本脚本在「程序文件」子文件夹）：
 #   install.ps1                    替换为本目录的 wind_input.exe（自动备份原版）
 #   install.ps1 -Restore           还原为备份的原版 wind_input.exe
 #   install.ps1 -InstallDir <目录>  手动指定安装目录

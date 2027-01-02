@@ -59,13 +59,19 @@ if ($Step -eq 'test') {
 
 # pack：只收集明确列出的文件（仓库里残留的旧文件不会混进下载包）
 New-Item -ItemType Directory $Out -Force | Out-Null
-Copy-Item $Exe $Out
+# 解压后外层只有两个入口批处理，其余放进「程序文件」（v56）
+$files = Join-Path $Out '程序文件'
+New-Item -ItemType Directory $files -Force | Out-Null
+Copy-Item $Exe $files
 if (-not $Dll -or -not (Test-Path $Dll)) { throw '缺少 wind_tsf.dll（-Dll）' }
-Copy-Item $Dll $Out
+Copy-Item $Dll $files
 $installDir = Join-Path $PSScriptRoot '..\install'
-foreach ($f in 'install.ps1', 'wubi86.schema.toml', '双击-替换核心程序.bat', '双击-还原原版.bat', 'underline.ps1', '双击-去掉下划线.bat', '双击-还原下划线设置.bat') {
+foreach ($f in '双击-替换核心程序.bat', '双击-还原原版.bat') {
     Copy-Item (Join-Path $installDir $f) $Out
 }
-$v = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path (Join-Path $Out 'wind_input.exe')).Path)
+foreach ($f in 'install.ps1', 'wubi86.schema.toml', 'underline.ps1') {
+    Copy-Item (Join-Path $installDir $f) $files
+}
+$v = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path (Join-Path $files 'wind_input.exe')).Path)
 Write-Host "产物版本：$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)"
-Get-ChildItem $Out | Format-Table Name, Length
+Get-ChildItem $Out -Recurse | Format-Table FullName, Length
